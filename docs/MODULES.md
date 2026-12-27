@@ -224,7 +224,7 @@ when the user says so, or when they use something in the module that asks for it
 (`Open::Setup`), and the system asks for the password each time. A line it
 prints that starts with `NOTE:` is shown to the user. Removing the module
 removes its helper first. The module reaches the socket with `Open::Service`; its name
-has to be like this one, `/run/fileshare-NAME.sock`.
+has to be like this one, `/run/fileshare-NAME.sock`. (FileShare 0.2 took any.)
 Linux with systemd only.
 
 ### Working together

@@ -52,14 +52,6 @@ pub struct DaemonOptions {
     pub bundled_modules: Option<PathBuf>,
 }
 
-/// Start the daemon and block until shutdown (SIGTERM, SIGINT, or IPC `shutdown`).
-#[cfg(any(unix, windows))]
-pub async fn run_daemon(
-    opts: DaemonOptions,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    run_daemon_with(opts, Vec::new()).await
-}
-
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// A daemon running inside another process (the apps), with every
@@ -139,7 +131,8 @@ struct Started {
     cfg: Arc<RwLock<DaemonConfig>>,
 }
 
-/// [`run_daemon`] with more modules than the built-in ones.
+/// Start the daemon, with more modules than the built-in ones if there are any
+/// `extra`, and block until shutdown (SIGTERM, SIGINT, or IPC `shutdown`).
 #[cfg(any(unix, windows))]
 pub async fn run_daemon_with(
     opts: DaemonOptions,

@@ -451,18 +451,12 @@ impl Side {
             agent: "liar".into(),
             features: features.iter().map(|f| f.to_string()).collect(),
         };
-        lies.push(hello(
-            PROTOCOL_VERSION,
-            &[
-                "have",
-                crate::FEATURE_CDC,
-                FEATURE_CUTS,
-                "pause-why",
-                "pause-failed",
-                "zstd",
-                "pack:x=y",
-            ],
-        ));
+        // Who offers an older version is one.
+        let can: &[&str] = match version {
+            VERSION => &[FEATURE_0_3, "zstd", "pack:x=y"],
+            _ => &[crate::FEATURE_CDC, "zstd", "pack:x=y"],
+        };
+        lies.push(hello(PROTOCOL_VERSION, can));
         lies.push(hello(9, &[]));
         lies.push(Msg::Profile {
             name: Some("\u{202e}".repeat(200)),
@@ -551,7 +545,9 @@ impl Side {
 
     fn state(&self) -> String {
         let _in = self.rt.enter();
-        let feats = self.me.ends[0].as_ref().map(|e| e.ctx.feats.all());
+        let feats = self.me.ends[0]
+            .as_ref()
+            .map(|e| (e.ctx.feats.said_hello(), e.ctx.feats.is_newer()));
         // How much was bad, and what the chunks still to come should be.
         let bad = {
             let st = self.me.node.inner.st.lock().unwrap();
@@ -865,8 +861,9 @@ impl Device {
                 };
                 rt.block_on(async {
                     self.node.on_packed(&end.ctx, id, packed);
+                    // The clock only goes on while nobody has anything to do.
                     while self.node.with(&id, |t| t.line.is_unpacking()) == Some(true) {
-                        tokio::task::yield_now().await;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 });
                 Ok(())

@@ -280,7 +280,7 @@ async fn a_running_transfer_shows_how_it_is_getting_on() {
     until("progress", || desktop.get(1).is_some()).await;
     let shown = desktop.get(1).unwrap();
     assert_eq!(shown.title, "Receiving from Alice");
-    assert!(shown.body.contains(" of 6.0 MB"), "{shown:?}");
+    assert!(shown.body.contains(" of 5.72 MB"), "{shown:?}");
     assert!(shown.percent.is_some_and(|p| p < 100), "{shown:?}");
     assert_eq!((shown.expire, shown.actions[1].as_str()), (0, "Pause"));
 
@@ -308,7 +308,7 @@ async fn a_running_transfer_shows_how_it_is_getting_on() {
     until("result", || desktop.count() == 3).await;
     let shown = desktop.get(3).unwrap();
     assert_eq!(shown.title, "Received from Alice");
-    assert_eq!(shown.body, "film.bin · 6.0 MB");
+    assert_eq!(shown.body, "film.bin · 5.72 MB");
     assert_eq!(shown.actions[0], format!("open:{id}"));
     assert_eq!(shown.actions[2], format!("show:{id}"));
     assert_eq!((shown.percent, shown.expire), (None, -1));

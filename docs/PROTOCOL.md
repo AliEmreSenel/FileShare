@@ -141,7 +141,7 @@ keys and addresses only, and the name is added solely to records on the
 local network (the Nearby list). A received name is display-only and never
 replaces a nickname the user gave the contact.
 
-To peers that list `cuts`, chunks of up to 256 KiB that were asked for one after
+To peers that list `0.3`, chunks of up to 256 KiB that were asked for one after
 the other go together, as `Several { id, chunks, zstd, data }`: at most 1,024 of
 them and 1 MiB, also of several files. They're compressed as one, which makes up
 for what short chunks cost otherwise. The receiver checks each one's hash.
@@ -154,7 +154,7 @@ gives the same chunks then, and is sent once. `version` in the manifest says how
 
 | version | chunks | for |
 | --- | --- | --- |
-| 4 | Up to 1 GiB 16 to 256 KiB, most around 64. Up to 1 TiB 256 KiB to 1 MiB, most around 512 KiB. Above that all 1 MiB. | peers that list `cuts` |
+| 4 | Up to 1 GiB 16 to 256 KiB, most around 64. Up to 1 TiB 256 KiB to 1 MiB, most around 512 KiB. Above that all 1 MiB. | peers that list `0.3` |
 | 3 | 16 to 256 KiB, most around 64 | peers that don't (0.2) |
 | 2 | all of `chunk_size`, but for the last | the same peers, for files above 1 TiB |
 
@@ -226,7 +226,7 @@ anyone else, and asks nobody else. The sender leaves `Share` out for those who
 didn't agree, and where a module changes the chunks.
 
 All of it goes over sessions like any other, as `Shares { id, what }`, to peers
-that list `shares`. Chunks are counted through all files here, each file with as
+that list `0.3`. Chunks are counted through all files here, each file with as
 many as it can have at most, and its last one stands for the rest.
 
 | `what` | from | |
@@ -382,7 +382,7 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
     pauses, or, if it isn't waiting for any file by now, says `Resume`. After a
     `Later` of its own and a `Resume`, the receiver asks for those files again.
     If it wants another one while the sender waits, it says `Later` for that one,
-    and the sender goes on. Only peers that list `later` are told that: others
+    and the sender goes on. Only peers that list `0.3` are told that: others
     get `FileFailed` at once.
   * In parts, the next one would have to wait for that. So instead of pausing,
     the sender gives up on such files with `FileFailed`, and tells its user which.

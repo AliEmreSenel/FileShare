@@ -586,10 +586,10 @@ impl PeerEntry {
             && self.limits.is_unlimited()
     }
 
-    /// What it sends is accepted without asking; `all`: so is what other
-    /// contacts send. Only from one that's sure to be who it says.
-    pub fn accepts(&self, all: bool) -> bool {
-        self.verified && (self.auto_accept || all && !self.asks)
+    /// What it sends is accepted without asking. Only from one that's sure to be
+    /// who it says.
+    pub fn accepts(&self) -> bool {
+        self.verified && self.auto_accept
     }
 
     /// The user decided it for this one.
@@ -716,6 +716,9 @@ pub struct PendingSend {
     /// Others are sent the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<Share>,
+    /// Its own limit, as soon as it's sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

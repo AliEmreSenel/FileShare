@@ -8,7 +8,8 @@
 use fileshare_app::BackendMode;
 use fileshare_daemon::EmbeddedDaemon;
 use fileshare_ipc::{
-    lock::{endpoint_of, state_dir},
+    lock::{self, endpoint_of, state_dir},
+    module::older,
     Backend, IpcBackend, IpcClientConfig,
 };
 use std::{
@@ -176,7 +177,17 @@ pub const AUTOSTART_WAIT: Duration = Duration::from_secs(60);
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn connect_or_autostart() -> Option<IpcBackend> {
     match connect_daemon().await {
-        Ok(client) => return Some(client),
+        Ok(client) => {
+            let new = find_fileshared_binary();
+            let folder = state_dir(None).unwrap_or_default();
+            let gone = match new {
+                Some(new) => made_way(&client, &new, &folder).await,
+                None => false,
+            };
+            if !gone {
+                return Some(client);
+            }
+        }
         Err(e) if e.is_not_running() => {
             tracing::info!("fileshared isn't running; attempting auto-start");
         }
@@ -204,6 +215,36 @@ async fn connect_or_autostart() -> Option<IpcBackend> {
 
     tracing::warn!("timed out waiting for auto-started fileshared; running FileShare in the app");
     None
+}
+
+/// FileShare may have been updated while its service ran on: that ends if the
+/// `new` one is newer. Not while files are on their way: then the next time the
+/// app starts.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn made_way(runs: &dyn Backend, new: &Path, folder: &Path) -> bool {
+    let (status, all) = (runs.status().await, runs.transfers_list().await);
+    let (Ok(status), Ok(all)) = (status, all) else {
+        return false;
+    };
+    let says = tokio::process::Command::new(new).arg("--version").output();
+    let says = tokio::time::timeout(Duration::from_secs(5), says).await;
+    let Ok(Ok(says)) = says else { return false };
+    let says = String::from_utf8_lossy(&says.stdout);
+    let mut moving = crate::background::Tracker::default();
+    moving.catch_up(&all);
+    if !older(&status.version, &says) || moving.totals().active > 0 {
+        return false;
+    }
+    tracing::info!(
+        "fileshared {} makes way for {}",
+        status.version,
+        says.trim()
+    );
+    let stopped = lock::stop(runs, folder).await;
+    if let Err(e) = &stopped {
+        tracing::warn!("the old fileshared doesn't end: {e}");
+    }
+    stopped.is_ok()
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -306,5 +347,49 @@ fn spawn_fileshared_detached() -> Option<std::process::Child> {
             tracing::warn!(path = %bin.display(), "failed to spawn fileshared: {e}");
             None
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use fileshare_core::{
+        engine::{NodeBuilder, NodeConfig},
+        Identity,
+    };
+    use fileshare_ipc::{lock::InstanceLock, EmbeddedBackend};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn a_service_from_before_an_update_makes_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = |says: &str| {
+            let at = dir.path().join(says);
+            std::fs::write(&at, format!("#!/bin/sh\necho fileshared {says}")).unwrap();
+            std::fs::set_permissions(&at, PermissionsExt::from_mode(0o755)).unwrap();
+            at
+        };
+        let config = NodeConfig::new(dir.path().join("state"), dir.path().join("in"));
+        let node = NodeBuilder::new(Identity::generate(), config).start();
+        let node = node.await.unwrap();
+        // It ends a moment after it was told to.
+        let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let runs = EmbeddedBackend::new(node)
+            .with_version("0.2.0")
+            .with_shutdown_hook(move || {
+                let _ = tell.send(());
+            });
+        let its = InstanceLock::acquire(dir.path()).unwrap();
+        let ends = tokio::spawn(async move {
+            told.recv().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(its);
+        });
+        for not_newer in [new("0.1.9"), new("0.2.0"), dir.path().join("none")] {
+            assert!(!made_way(&runs, &not_newer, dir.path()).await);
+        }
+        assert!(!ends.is_finished());
+        assert!(made_way(&runs, &new("0.3.0"), dir.path()).await);
+        assert!(InstanceLock::acquire(dir.path()).is_ok());
     }
 }

@@ -90,7 +90,7 @@ use crate::{
         ChunkRange, Control, ErrorCode, Msg, OfferReply, OneOf, PauseWhy, Role, MAX_HASHES_PER_MSG,
         MAX_RANGES,
     },
-    Error, Identity, Result, FEATURE_CUTS, FEATURE_SHARES, PROTOCOL_VERSION, PROTOCOL_VERSION_CDC,
+    Error, Identity, Result, FEATURE_0_3, PROTOCOL_VERSION, PROTOCOL_VERSION_CDC,
     PROTOCOL_VERSION_CUTS,
 };
 use futures::{
@@ -102,7 +102,7 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, RwLock, Weak,
     },
     time::Duration,
@@ -274,10 +274,6 @@ impl NodeBuilder {
     /// compression.
     pub fn changers(mut self, c: Arc<Changers>) -> Self {
         self.changers = c;
-        self
-    }
-    pub fn dedup(mut self, on: bool) -> Self {
-        self.cfg.dedup = on;
         self
     }
     /// Follow these app-wide rules (speed limits, metered network) instead
@@ -924,7 +920,7 @@ impl State {
     /// out which are the best. An older version closes its oldest for each new one,
     /// however good that is.
     fn looks_around(&self, p: &PeerId) -> bool {
-        self.sessions(p).iter().any(|s| s.feats.has(FEAT_SHARES))
+        self.sessions(p).iter().any(|s| s.feats.is_newer())
     }
 
     /// Of who has more paths than usual, close the slowest, once it's known which
@@ -951,7 +947,7 @@ impl State {
 
     /// Whether `p` is connected and said what it can do.
     fn knows(&self, p: &PeerId) -> bool {
-        self.sessions(p).iter().any(|s| s.feats.has(FEAT_KNOWN))
+        self.sessions(p).iter().any(|s| s.feats.said_hello())
     }
 
     /// Devices to look for more paths to: those with files on the move.
@@ -1202,7 +1198,7 @@ impl State {
     /// Then how those ended that the peer may not know of, and why others
     /// wait. That depends on what it understands, so its Hello has to be there.
     fn explain(&self, p: &PeerId, feats: &Feats, say: impl Fn(Msg)) {
-        if !feats.has(FEAT_KNOWN) {
+        if !feats.said_hello() {
             return;
         }
         for t in self.transfers.going().filter(|t| t.rec.peer == *p) {
@@ -1212,12 +1208,12 @@ impl State {
             };
             // Also of one that failed: it may be tried again.
             let tried = matches!(t.rec.status, Status::Active | Status::Failed { .. });
-            if tried && feats.has(FEAT_HAVE) {
+            if tried {
                 said.extend(t.have());
             }
             if !t.rec.status.is_final() {
                 said.extend(t.unplaced());
-                if feats.has(FEAT_LATER) {
+                if feats.is_newer() {
                     said.extend(t.not_now());
                 }
                 said.push(t.hold(feats));
@@ -1232,7 +1228,7 @@ impl State {
             return;
         };
         let sessions = self.sessions(&t.rec.peer).iter();
-        for s in sessions.filter(|s| s.feats.has(FEAT_KNOWN)) {
+        for s in sessions.filter(|s| s.feats.said_hello()) {
             for m in t.last_word(&s.feats) {
                 s.ctl.send(m);
             }
@@ -1253,7 +1249,7 @@ impl State {
         let failed = matches!(t.rec.status, Status::Failed { .. });
         // Older ones don't listen when they're told which files failed.
         let session = self.sessions(&t.rec.peer).first();
-        let old = session.is_some_and(|s| !s.feats.has(FEAT_LATER));
+        let old = session.is_some_and(|s| !s.feats.is_newer());
         let doubts = old || t.live_files().next().is_some();
         if failed && t.rec.role == Role::Receiver && doubts {
             self.send_pause(&t.rec.peer, *id, Some(PauseWhy::Failed));
@@ -1266,7 +1262,7 @@ impl State {
         let t = &self.transfers[id];
         let waits = t.rec.paused_remote && t.rec.remote_pause == Some(PauseWhy::CantSave);
         let mut there = self.sessions(&t.rec.peer).iter();
-        let there = there.find(|s| waits && s.feats.has(FEAT_LATER));
+        let there = there.find(|s| waits && s.feats.is_newer());
         if let Some((s, m)) = there.and_then(|s| Some((s, t.wants_another()?))) {
             s.ctl.send(m);
         }
@@ -1279,7 +1275,7 @@ impl State {
         };
         let control = match why {
             None => Control::Resume,
-            Some(why) => pause_control(why, s.feats.all()),
+            Some(why) => s.feats.pause(why),
         };
         s.ctl.send(Msg::Control { id, control });
         true
@@ -1516,9 +1512,6 @@ impl Node {
                 self.warn(peer, format!("Not connected yet: {why}"));
             }
         }
-    }
-    pub fn remove_discovery(&self, name: &str) {
-        self.inner.discovery.write().unwrap().remove(name);
     }
 
     /// Stop for good. Progress is saved, sessions close, and from here on
@@ -2455,7 +2448,7 @@ impl Node {
     fn signal(&self, to: PeerId, what: &serde_json::Value) -> Result<()> {
         let data = what.to_string().into_bytes();
         let st = self.inner.st.lock().unwrap();
-        let session = st.sessions(&to).iter().find(|s| s.feats.has(FEAT_SIGNALS));
+        let session = st.sessions(&to).iter().find(|s| s.feats.is_newer());
         let session = session.ok_or(Error::Closed)?;
         // It may well be an answer.
         session.ctl.reply(Msg::Signal { data });
@@ -2504,7 +2497,7 @@ impl Node {
         let agreeing = {
             let st = self.inner.st.lock().unwrap();
             let mut sessions = st.sessions(&peer).iter();
-            sessions.any(|s| s.feats.has(FEAT_SIGNALS))
+            sessions.any(|s| s.feats.is_newer())
         };
         for t in self.inner.transports.all().iter().filter(|_| agreeing) {
             if let Some(address) = t.address_over_signals(&peer) {
@@ -2853,7 +2846,7 @@ impl Node {
             };
             writer.abort();
             server.abort();
-            let met = ctx.feats.bits.load(Ordering::Relaxed) & FEAT_KNOWN != 0;
+            let met = ctx.feats.said_hello();
             node.on_session_down(remote, sid, reason, met);
         });
     }
@@ -2960,35 +2953,15 @@ impl Node {
                         "peer speaks protocol {version}"
                     )));
                 }
-                let mut bits = FEAT_KNOWN;
-                if features.iter().any(|f| f == "have") {
-                    bits |= FEAT_HAVE;
-                }
-                if features.iter().any(|f| f == FEATURE_CUTS) {
-                    bits |= FEAT_CUTS;
-                }
-                if features.iter().any(|f| f == "pause-why") {
-                    bits |= FEAT_PAUSE_WHY;
-                }
-                if features.iter().any(|f| f == "pause-failed") {
-                    bits |= FEAT_PAUSE_FAILED;
-                }
-                if features.iter().any(|f| f == "signals") {
-                    bits |= FEAT_SIGNALS;
-                }
-                if features.iter().any(|f| f == "later") {
-                    bits |= FEAT_LATER;
-                }
-                if features.iter().any(|f| f == FEATURE_SHARES) {
-                    bits |= FEAT_SHARES;
-                }
+                let newer = features.iter().any(|f| f == FEATURE_0_3);
                 let there: HashMap<_, _> =
                     features.iter().filter_map(|f| change::feature(f)).collect();
                 let mut changers = ctx.feats.changers.lock().unwrap();
                 let same = *changers == there;
                 *changers = there;
                 drop(changers);
-                let known = ctx.feats.bits.swap(bits, Ordering::Relaxed) & FEAT_KNOWN != 0;
+                ctx.feats.newer.store(newer, Ordering::Relaxed);
+                let known = ctx.feats.hello.swap(true, Ordering::Relaxed);
                 if !known || !same {
                     self.agree_anew(ctx.peer);
                 }
@@ -2999,10 +2972,9 @@ impl Node {
                     st.backoff.remove(&ctx.peer);
                 }
                 // For what's sent to it while it isn't there.
-                let cuts = bits & FEAT_CUTS != 0;
-                let peer = st.peers.get_mut(&ctx.peer).filter(|p| p.cuts != cuts);
+                let peer = st.peers.get_mut(&ctx.peer).filter(|p| p.cuts != newer);
                 if let Some(peer) = peer {
-                    peer.cuts = cuts;
+                    peer.cuts = newer;
                     st.unsaved_peers = true;
                 }
                 st.explain(&ctx.peer, &ctx.feats, |m| match known {
@@ -3012,7 +2984,7 @@ impl Node {
                 });
                 self.share_with(&mut st, ctx);
                 drop(st);
-                if !known && bits & FEAT_SIGNALS != 0 {
+                if !known && newer {
                     self.inner
                         .signals
                         .heard(ctx.peer, serde_json::Value::Null, 0);
@@ -3323,7 +3295,7 @@ impl Node {
         let how = AcceptOptions::default();
         let Some(trust) = policy.trust().cloned() else {
             let p = st.peers.get(peer);
-            if p.is_some_and(|p| p.accepts(policy.accept_from_contacts())) {
+            if p.is_some_and(|p| p.accepts()) {
                 drop(st);
                 return self.accept_inner(id, how, false).map(|_| true);
             }
@@ -3609,7 +3581,7 @@ impl Node {
                 return Served::default();
             }
         };
-        let more = match chain.iter().all(|c| c.name() == ZSTD) && feats.has(FEAT_CUTS) {
+        let more = match chain.iter().all(|c| c.name() == ZSTD) && feats.is_newer() {
             true => self.together(peer, &req, asked),
             false => Vec::new(),
         };
@@ -3847,7 +3819,7 @@ impl Node {
             let worth = t.worth_compressing(f);
             // Known before the first Have: counting what was sent until then
             // would jump ahead by all that's buffered on the way, and back.
-            t.peer_acks |= feats.has(FEAT_HAVE);
+            t.peer_acks |= feats.said_hello();
             (t.rec.sources[f].clone(), off, len, expect, offered, worth)
         };
         let mut buf = vec![0u8; len as usize];
@@ -3858,7 +3830,7 @@ impl Node {
             Ok(()) => std::io::ErrorKind::UnexpectedEof.into(),
             Err(e) => e,
         };
-        if let Some(said) = self.waits_for(req, &path, &e, feats.has(FEAT_LATER)) {
+        if let Some(said) = self.waits_for(req, &path, &e, feats.is_newer()) {
             return said.map_or(Ok(None), Err);
         }
         let reason = match e.kind() {
@@ -4761,7 +4733,7 @@ impl Node {
                 ctx.ctl.reply(t.hold(&ctx.feats));
             }
             let why = PauseWhy::CantSave;
-            if c == (Control::PauseFor { why }) && ctx.feats.has(FEAT_LATER) {
+            if c == (Control::PauseFor { why }) && ctx.feats.is_newer() {
                 t.wants_another().into_iter().for_each(|m| ctx.ctl.reply(m));
             }
             match c {
@@ -5180,7 +5152,7 @@ impl Node {
         }
         t.tells_asked(&asks, |who, m| {
             let mut all = st.sessions.get(who).into_iter().flatten();
-            if let Some(s) = all.find(|s| s.feats.has(FEAT_SHARES)) {
+            if let Some(s) = all.find(|s| s.feats.is_newer()) {
                 s.ctl.send(m);
             }
         });
@@ -5585,7 +5557,7 @@ impl Node {
                     continue;
                 }
                 let batch = std::mem::take(&mut t.unreported);
-                let Some(s) = sessions.iter().find(|s| s.feats.has(FEAT_HAVE)) else {
+                let Some(s) = sessions.iter().find(|s| s.feats.said_hello()) else {
                     continue;
                 };
                 for m in have_messages(t.rec.id, batch) {
@@ -5711,6 +5683,7 @@ impl Node {
             anyway: false,
             drives: Vec::new(),
             share: opts.share,
+            rate_limit: None,
         }
     }
 
@@ -5859,7 +5832,7 @@ impl Node {
                 let (peer, sizes) = (p.pending.peer, p.files.iter().map(|f| f.2));
                 let (all, largest) = (sizes.clone().sum(), sizes.max().unwrap_or(0));
                 let knows = st.peers.get(&peer).is_some_and(|p| p.cuts);
-                let said = knows || st.sessions(&peer).iter().any(|s| s.feats.has(FEAT_KNOWN));
+                let said = knows || st.sessions(&peer).iter().any(|s| s.feats.said_hello());
                 if said || cdc::is_small(all) || Instant::now() > until {
                     let how = self.inner.cfg.cut.for_whom(knows, largest);
                     return how.fits(largest).then_some(how).ok_or_else(|| {
@@ -6045,6 +6018,10 @@ impl Node {
     /// Offer what was prepared and saved.
     fn offer(&self, st: &mut State, mut t: Transfer) -> Result<()> {
         let (tid, peer, store) = (t.rec.id, t.rec.peer, self.inner.store.as_ref());
+        let first = st.preparing.get(&tid).filter(|p| !p.pending.later());
+        if let Some(p) = first {
+            t.rec.rate_limit = p.pending.rate_limit;
+        }
         // Last: from then on it doesn't start over after a crash.
         store.save_transfer(&t.rec)?;
         st.preparing.remove(&tid);
@@ -6947,13 +6924,20 @@ impl Node {
 
     /// One transfer's own limit (upload if we send, download if we receive).
     pub fn set_transfer_rate_limit(&self, id: TransferId, limit: Option<u64>) -> Result<()> {
+        let limit = limit.filter(|&l| l > 0);
         let peer = {
             let mut st = self.inner.st.lock().unwrap();
             let id = self.now(id);
-            let t = st.transfers.get_mut(&id).ok_or_else(no_transfer)?;
-            t.rec.rate_limit = limit.filter(|&l| l > 0);
-            t.touch(self.inner.store.as_ref());
-            t.rec.peer
+            if let Some(p) = st.preparing.get_mut(&id) {
+                p.pending.rate_limit = limit;
+                self.inner.store.save_pending_send(&p.pending)?;
+                p.pending.peer
+            } else {
+                let t = st.transfers.get_mut(&id).ok_or_else(no_transfer)?;
+                t.rec.rate_limit = limit;
+                t.touch(self.inner.store.as_ref());
+                t.rec.peer
+            }
         };
         self.emit_update(&id);
         self.pump_peer(&peer);
@@ -7025,10 +7009,6 @@ impl Node {
 
     pub fn is_metered(&self) -> bool {
         self.inner.policy.metered()
-    }
-
-    pub fn accept_from_contacts(&self) -> bool {
-        self.inner.policy.accept_from_contacts()
     }
 
     /// Whether transfers wait for an unmetered network.
@@ -7772,7 +7752,7 @@ impl Node {
             paused_reason: p.waits.as_ref().and_then(|wait| wait.why.clone()),
             waiting_for_unmetered: false,
             allow_metered: false,
-            rate_limit: None,
+            rate_limit: p.pending.rate_limit,
             checking: false,
             checking_progress: None,
             preparing: p.hashing(),
@@ -7916,24 +7896,34 @@ struct SessCtx {
     sid: u64,
     ctl: Ctl,
     asked: Arc<Asked>,
-    /// What the peer said it supports in its Hello (FEAT_* bits).
+    /// What its Hello says it can do.
     feats: Arc<Feats>,
     probe_ack: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
 struct Feats {
-    bits: AtomicU8,
+    /// It came.
+    hello: AtomicBool,
+    /// [`FEATURE_0_3`].
+    newer: AtomicBool,
     /// Its modules that change chunks, and what each says.
     changers: Mutex<HashMap<String, String>>,
 }
 
 impl Feats {
-    fn all(&self) -> u8 {
-        self.bits.load(Ordering::Relaxed)
+    fn said_hello(&self) -> bool {
+        self.hello.load(Ordering::Relaxed)
     }
-    fn has(&self, bit: u8) -> bool {
-        self.bits.load(Ordering::Relaxed) & bit != 0
+    fn is_newer(&self) -> bool {
+        self.newer.load(Ordering::Relaxed)
+    }
+    /// A pause, with the reason if it's known by then that they can read it.
+    fn pause(&self, why: PauseWhy) -> Control {
+        match self.said_hello() {
+            true => Control::PauseFor { why },
+            false => Control::Pause,
+        }
     }
 }
 
@@ -7954,25 +7944,6 @@ const SILENCE: &str = "idle timeout";
 /// How long a Bluetooth link stays after its last transfer.
 const NEARBY_IDLE: Duration = Duration::from_secs(30);
 
-/// Its Hello came.
-const FEAT_KNOWN: u8 = 1;
-const FEAT_HAVE: u8 = 2;
-const FEAT_CUTS: u8 = 4;
-const FEAT_PAUSE_WHY: u8 = 8;
-const FEAT_PAUSE_FAILED: u8 = 16;
-const FEAT_SIGNALS: u8 = 32;
-const FEAT_LATER: u8 = 64;
-const FEAT_SHARES: u8 = 128;
-
-/// A pause, with as much of the reason as a peer with `feats` can read.
-fn pause_control(why: PauseWhy, feats: u8) -> Control {
-    match why {
-        PauseWhy::Failed if feats & FEAT_PAUSE_FAILED == 0 => Control::Pause,
-        _ if feats & FEAT_PAUSE_WHY == 0 => Control::Pause,
-        why => Control::PauseFor { why },
-    }
-}
-
 /// The first up to `n` that `is` true for, as it is for all that follow.
 fn first(n: u64, is: impl Fn(u64) -> bool) -> u64 {
     let (mut from, mut to) = (0, n);
@@ -7986,6 +7957,20 @@ fn first(n: u64, is: impl Fn(u64) -> bool) -> u64 {
     from
 }
 
+/// Add the one after these, unless they'd be more than `most` ranges.
+fn add_chunk(ranges: &mut Vec<ChunkRange>, index: u64, most: usize) -> bool {
+    let many = ranges.len();
+    match ranges.last_mut() {
+        Some(r) if r.start + r.count as u64 == index && r.count < u32::MAX => r.count += 1,
+        _ if many < most => ranges.push(ChunkRange {
+            start: index,
+            count: 1,
+        }),
+        _ => return false,
+    }
+    true
+}
+
 /// Group confirmed chunks into Have messages (sorted runs, bounded size).
 fn have_messages(id: TransferId, mut batch: Vec<(u32, u64)>) -> Vec<Msg> {
     batch.sort_unstable();
@@ -7996,30 +7981,13 @@ fn have_messages(id: TransferId, mut batch: Vec<(u32, u64)>) -> Vec<Msg> {
             file: f, ranges, ..
         }) = out.last_mut()
         {
-            if *f == file {
-                if let Some(r) = ranges.last_mut() {
-                    if r.start + r.count as u64 == index && r.count < u32::MAX {
-                        r.count += 1;
-                        continue;
-                    }
-                }
-                if ranges.len() < MAX_RANGES {
-                    ranges.push(ChunkRange {
-                        start: index,
-                        count: 1,
-                    });
-                    continue;
-                }
+            if *f == file && add_chunk(ranges, index, MAX_RANGES) {
+                continue;
             }
         }
-        out.push(Msg::Have {
-            id,
-            file,
-            ranges: vec![ChunkRange {
-                start: index,
-                count: 1,
-            }],
-        });
+        let mut ranges = Vec::new();
+        add_chunk(&mut ranges, index, 1);
+        out.push(Msg::Have { id, file, ranges });
     }
     out
 }
@@ -8588,14 +8556,7 @@ fn requests(id: TransferId, asks: &[Vec<(u32, u64)>]) -> Vec<(usize, Msg)> {
                 if by_file.last().is_none_or(|(last, _)| *last != f) {
                     by_file.push((f, Vec::new()));
                 }
-                let ranges = &mut by_file.last_mut().unwrap().1;
-                match ranges.last_mut() {
-                    Some(r) if r.start + r.count as u64 == idx => r.count += 1,
-                    _ => ranges.push(ChunkRange {
-                        start: idx,
-                        count: 1,
-                    }),
-                }
+                add_chunk(&mut by_file.last_mut().unwrap().1, idx, usize::MAX);
             }
             for (file, ranges) in by_file {
                 out.push((si, Msg::Request { id, file, ranges }));
@@ -8779,7 +8740,12 @@ impl Transfer {
             let going = t.staging_dir().filter(|_| t.rec.status == Status::Active);
             if let Some(staging) = going {
                 let drives = t.staging.drives.clone();
-                t.find(&Found::at(&drives, (&staging, t.nth()), None), store);
+                let mut found = Found::at(&drives, (&staging, t.nth()), None);
+                if t.rec.staged.is_none() && t.to_get().is_empty() {
+                    // Version 0.2 deletes it, and only then notes that all is there.
+                    found.folder |= t.rec.finished.iter().flatten().any(|at| at.exists());
+                }
+                t.find(&found, store);
                 if let (Some(_), Folder::There) = (&t.rec.paused_reason, &t.folder) {
                     t.folder = Folder::New;
                     t.checking.clear();
@@ -9227,7 +9193,7 @@ impl Transfer {
             Status::Failed { .. } => Some(PauseWhy::Failed),
             _ => self.pause_why(),
         };
-        let control = why.map_or(Control::Resume, |why| pause_control(why, feats.all()));
+        let control = why.map_or(Control::Resume, |why| feats.pause(why));
         let id = self.rec.id;
         Msg::Control { id, control }
     }
@@ -9312,7 +9278,7 @@ impl Transfer {
                     files: self.rec.accepted.clone(),
                 },
             });
-            if feats.has(FEAT_HAVE) {
+            if feats.said_hello() {
                 out.extend(self.have());
             }
             out.extend(self.unplaced());
@@ -10490,7 +10456,10 @@ impl Transfer {
             .iter()
             .map(|&f| self.file_chunk_count(f as usize).unwrap_or(1))
             .sum();
+        let swarm = self.swarm.as_ref();
         let mut m = TransferMap {
+            from_others: swarm.map_or(0, |s| s.got),
+            to_others: swarm.map_or(0, |s| s.given),
             total_bytes: total,
             chunks,
             wire_bytes: self.wire_bytes,

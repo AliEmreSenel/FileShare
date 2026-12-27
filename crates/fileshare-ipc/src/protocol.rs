@@ -1,8 +1,7 @@
 //! JSON-RPC 2.0 wire types and method request/response payloads matching `docs/IPC.md`.
 
 use fileshare_core::{
-    discovery::PeerRecord,
-    engine::{Event, TransferSummary},
+    engine::Event,
     id::PeerId,
     manifest::{without_mark, Share, TransferId},
     store::{path, FilePriority, PeerEntry, RateLimits},
@@ -665,10 +664,6 @@ pub struct ConfigSetParams {
     pub key: String,
     pub value: serde_json::Value,
 }
-
-pub type TransfersListResult = Vec<TransferSummary>;
-pub type PeersListResult = Vec<PeerEntry>;
-pub type PeersNearbyResult = Vec<PeerRecord>;
 
 #[cfg(all(test, unix))]
 mod tests {

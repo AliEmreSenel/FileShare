@@ -3,11 +3,12 @@
 //! reached. In a browser the page sees to that, as another tab has the same
 //! files.
 
-use crate::{endpoint::default_endpoint_with_state, Endpoint};
+use crate::{endpoint::default_endpoint_with_state, Backend, Endpoint, IpcError};
 use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 pub struct InstanceLock {
@@ -71,6 +72,25 @@ pub fn endpoint_of(state_dir: &Path) -> Endpoint {
 /// Another FileShare has the folder. Anything else is a problem with it.
 pub fn is_taken(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::WouldBlock
+}
+
+/// Have the one that `runs` end. After that another can take its place: it has
+/// saved everything, and let go of its folder, which is `folder` if it doesn't
+/// say.
+pub async fn stop(runs: &dyn Backend, folder: &Path) -> crate::Result<()> {
+    // Version 0.2 doesn't.
+    let says = runs.status().await?.folder;
+    let folder = says.as_deref().unwrap_or(folder);
+    runs.shutdown().await?;
+    let since = Instant::now();
+    while InstanceLock::acquire(folder).is_err_and(|e| is_taken(&e)) {
+        if since.elapsed() > Duration::from_secs(15) {
+            let still = "It was told to stop, but is still running.";
+            return Err(IpcError::Protocol(still.into()));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
 }
 
 impl InstanceLock {

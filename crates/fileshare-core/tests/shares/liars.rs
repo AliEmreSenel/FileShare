@@ -7,7 +7,7 @@ use fileshare_core::{
     crypto::{self, noise, HandshakeParams, SecureChannel},
     manifest::Manifest,
     wire::{ChunkRange, Msg, Sharing},
-    PROTOCOL_VERSION,
+    FEATURE_0_3, PROTOCOL_VERSION,
 };
 
 /// All there is.
@@ -143,9 +143,7 @@ async fn connect(plug: &Plug, me: &Identity, g: &Group, to: usize) -> Result<Sec
     let hello = Msg::Hello {
         version: PROTOCOL_VERSION,
         agent: "liar".into(),
-        features: ["resume", "have", "cuts", "later", "shares"]
-            .map(String::from)
-            .to_vec(),
+        features: vec![FEATURE_0_3.into()],
     };
     ch.tx.send(&hello.encode()?).await?;
     Ok(ch)

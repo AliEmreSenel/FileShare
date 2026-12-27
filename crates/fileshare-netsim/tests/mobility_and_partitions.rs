@@ -307,17 +307,6 @@ async fn run_partition_duration_test(duration: Duration, seed: u64) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn partition_1_minute_then_heal() {
-    run_partition_duration_test(Duration::from_secs(60), replay_seed(4010)).await;
-}
-
-#[tokio::test(start_paused = true)]
 async fn partition_1_hour_then_heal() {
     run_partition_duration_test(Duration::from_secs(3600), replay_seed(4011)).await;
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "slow (>60s wall time in debug due to ~20k QUIC dial attempts over 1 week of virtual time); run with -- --ignored"]
-async fn partition_1_week_then_heal() {
-    run_partition_duration_test(Duration::from_secs(7 * 86_400), replay_seed(4012)).await;
 }

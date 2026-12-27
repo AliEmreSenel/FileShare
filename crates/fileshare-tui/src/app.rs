@@ -1,6 +1,7 @@
 //! TUI application state, key handling, speed/ETA tracking, and backend actions.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use fileshare_cli::format::{human_bytes, render_qr_unicode};
 use fileshare_core::{
     discovery::PeerRecord,
     engine::{Event, TransferSummary},
@@ -9,7 +10,6 @@ use fileshare_core::{
     store::{PeerEntry, Status},
 };
 use fileshare_ipc::{Group, GroupPerson, StatusResult};
-use qrcode::{render::unicode, QrCode};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -1114,25 +1114,11 @@ impl App {
     }
 }
 
-pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut v = bytes as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i + 1 < UNITS.len() {
-        v /= 1024.0;
-        i += 1;
-    }
-    format!("{v:.1} {}", UNITS[i])
-}
-
 pub fn format_speed(bps: f64) -> String {
     if bps < 1.0 {
         "—".to_string()
     } else {
-        format!("{}/s", format_bytes(bps as u64))
+        format!("{}/s", human_bytes(bps as u64))
     }
 }
 
@@ -1147,15 +1133,8 @@ pub fn format_eta(secs: Option<u64>) -> String {
 }
 
 pub fn qr_lines(uri: &str) -> Vec<String> {
-    let Ok(code) = QrCode::new(uri.as_bytes()) else {
-        return vec!["<QR unavailable>".to_string()];
-    };
-    code.render::<unicode::Dense1x2>()
-        .dark_color(unicode::Dense1x2::Light)
-        .light_color(unicode::Dense1x2::Dark)
-        .quiet_zone(true)
-        .build()
-        .lines()
-        .map(str::to_string)
-        .collect()
+    match render_qr_unicode(uri) {
+        Ok(code) => code.lines().map(str::to_string).collect(),
+        Err(_) => vec!["<QR unavailable>".to_string()],
+    }
 }

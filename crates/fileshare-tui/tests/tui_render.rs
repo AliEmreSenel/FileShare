@@ -176,7 +176,7 @@ fn renders_dashboard_with_devices_transfers_speed_eta_and_paths() {
     assert!(text.contains("[Nearby]"));
     assert!(text.contains("Direct (quic)"));
     assert!(text.contains("Relayed (relay-ws)"));
-    assert!(text.contains("256.0 KiB/s"));
+    assert!(text.contains("256.00 KiB/s"));
     assert!(text.contains("ETA 3s"));
 }
 

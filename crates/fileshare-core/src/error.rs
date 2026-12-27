@@ -48,13 +48,6 @@ impl Error {
     pub fn protocol(m: impl Into<String>) -> Self {
         Self::Protocol(m.into())
     }
-    /// Whether retrying on a fresh connection can plausibly succeed.
-    pub fn is_transient(&self) -> bool {
-        !matches!(
-            self,
-            Error::Auth(_) | Error::Cancelled(_) | Error::Unsupported(_)
-        )
-    }
 }
 
 impl From<postcard::Error> for Error {

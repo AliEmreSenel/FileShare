@@ -15,7 +15,7 @@ use crate::{
     },
     store::Status,
     wire::{Msg, OneOf, Role},
-    Error, Result, FEATURE_CDC, FEATURE_CUTS, FEATURE_SHARES, PROTOCOL_VERSION,
+    Error, Result, FEATURE_0_3, FEATURE_CDC, PROTOCOL_VERSION,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -371,6 +371,7 @@ impl Node {
     }
 
     pub(super) fn hello(&self) -> Msg {
+        // The first of them only for FileShare 0.2, which asks for them.
         let ours = [
             "resume",
             "pause",
@@ -379,11 +380,8 @@ impl Node {
             "file-failed",
             "profile",
             "have",
-            "signals",
-            "later",
             FEATURE_CDC,
-            FEATURE_CUTS,
-            FEATURE_SHARES,
+            FEATURE_0_3,
         ];
         let mut features = ours.map(String::from).to_vec();
         features.extend(self.inner.changers.features());

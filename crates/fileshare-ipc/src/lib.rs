@@ -12,7 +12,7 @@ pub mod protocol;
 pub mod qr;
 pub mod server;
 
-pub use backend::{dispatch_rpc, Backend};
+pub use backend::Backend;
 pub use client::{IpcBackend, IpcClientConfig};
 pub use embedded::{
     ConfigHandler, EmbeddedBackend, IdentityBackend, MethodHandler, TransferBridge,

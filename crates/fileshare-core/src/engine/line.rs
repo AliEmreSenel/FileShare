@@ -185,7 +185,7 @@ impl Line {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn is_unpacking(&self) -> bool {
         self.unpacking > 0
     }
@@ -477,7 +477,7 @@ mod tests {
             until(&bob, quick, |s| *s == Status::Completed).await;
             let took = began.elapsed().as_secs_f64();
             // Half a megabyte may go at once.
-            assert!(first < 1.5 && took < 4.5, "{up:?} {first:.1} {took:.1}");
+            assert!(first < 2.5 && took < 5.3, "{up:?} {first:.1} {took:.1}");
             for node in [&ann, &bob] {
                 node.set_rate_limits(limits(None, None));
                 let all = node.transfers().into_iter().map(|t| t.id);

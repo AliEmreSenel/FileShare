@@ -541,8 +541,6 @@ pub fn apply_live(cfg: &DaemonConfig, node: &fileshare_core::engine::Node) {
     }
     node.set_rate_limits(cfg.rate_limits());
     node.set_pause_on_metered(cfg.pause_on_metered());
-    let policy = node.policy();
-    policy.set_accept_from_contacts(cfg.node.accept_from_contacts);
     match cfg.node.metered {
         crate::metered::MeteredMode::Always => node.set_metered(true),
         crate::metered::MeteredMode::Never => node.set_metered(false),
@@ -704,8 +702,6 @@ mod tests {
             handler.set(key, "0.0.0.0:0".into()).unwrap();
         }
         let set = |key: &str, value| handler.set(key, value).unwrap();
-        set("node.accept_from_contacts", true.into());
-        assert!(node.accept_from_contacts());
         set("node.display_name", "Ann's phone".into());
         assert_eq!(node.display_name().as_deref(), Some("Ann's phone"));
         set("node.download_dir", at("now").to_str().unwrap().into());

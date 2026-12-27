@@ -53,19 +53,23 @@ pub trait Backend: Send + Sync + 'static {
     }
     async fn transfers_get(&self, id: TransferId) -> Result<TransferSummary>;
     /// The transfer as one bar of chunk states (empty if unknown, e.g. a module's).
-    async fn transfers_map(&self, _id: TransferId) -> Result<TransferMap> {
-        Ok(TransferMap::default())
-    }
+    async fn transfers_map(&self, id: TransferId) -> Result<TransferMap>;
     async fn send(
         &self,
         to: String,
         paths: Vec<PathBuf>,
         message: Option<String>,
-    ) -> Result<TransferId>;
-    /// [`Self::send`] with all there is to choose.
-    async fn send_as(&self, p: SendParams) -> Result<TransferId> {
-        self.send(p.to, p.paths, p.message).await
+    ) -> Result<TransferId> {
+        let p = SendParams {
+            to,
+            paths,
+            message,
+            ..SendParams::default()
+        };
+        self.send_as(p).await
     }
+    /// [`Self::send`] with all there is to choose.
+    async fn send_as(&self, p: SendParams) -> Result<TransferId>;
     async fn accept(
         &self,
         id: TransferId,
@@ -77,28 +81,16 @@ pub trait Backend: Send + Sync + 'static {
     async fn resume(&self, id: TransferId) -> Result<()>;
     async fn retry(&self, id: TransferId) -> Result<()>;
     /// This transfer's own speed limit (bytes per second; `None` = none).
-    async fn transfers_set_limit(&self, _id: TransferId, _limit: Option<u64>) -> Result<()> {
-        Err(IpcError::Protocol(
-            "speed limits aren't available here".into(),
-        ))
-    }
+    async fn transfers_set_limit(&self, id: TransferId, limit: Option<u64>) -> Result<()>;
     /// Download priority of some files of an incoming transfer.
     async fn transfers_set_priority(
         &self,
-        _id: TransferId,
-        _files: Vec<u32>,
-        _priority: FilePriority,
-    ) -> Result<()> {
-        Err(IpcError::Protocol(
-            "file priorities aren't available here".into(),
-        ))
-    }
+        id: TransferId,
+        files: Vec<u32>,
+        priority: FilePriority,
+    ) -> Result<()>;
     /// Let a transfer use a metered network (or stop letting it).
-    async fn transfers_allow_metered(&self, _id: TransferId, _allow: bool) -> Result<()> {
-        Err(IpcError::Protocol(
-            "metered network settings aren't available here".into(),
-        ))
-    }
+    async fn transfers_allow_metered(&self, id: TransferId, allow: bool) -> Result<()>;
     /// Network and disk activity of the process doing the transfers,
     /// one sample per second, the last `seconds` of them.
     async fn activity(
@@ -119,21 +111,13 @@ pub trait Backend: Send + Sync + 'static {
     ) -> Result<()>;
     async fn peers_nearby(&self) -> Result<Vec<PeerRecord>>;
     /// Forget a contact (see [`fileshare_core::engine::Node::remove_peer`]).
-    async fn peers_remove(&self, _peer: PeerId) -> Result<()> {
-        Err(IpcError::Protocol(
-            "removing contacts isn't available here".into(),
-        ))
-    }
+    async fn peers_remove(&self, peer: PeerId) -> Result<()>;
     /// Block or unblock a device.
-    async fn peers_block(&self, _peer: PeerId, _blocked: bool) -> Result<()> {
-        Err(IpcError::Protocol("blocking isn't available here".into()))
-    }
+    async fn peers_block(&self, peer: PeerId, blocked: bool) -> Result<()>;
     async fn code_create(&self, ttl_secs: Option<u64>) -> Result<CodeCreateResult>;
     async fn code_pair(&self, code: String) -> Result<PeerId>;
     /// Withdraw a code from `code_create` that is no longer wanted.
-    async fn code_revoke(&self, _code: String) -> Result<()> {
-        Ok(())
-    }
+    async fn code_revoke(&self, code: String) -> Result<()>;
     async fn qr_mine(&self) -> Result<String>;
     async fn qr_import(&self, uri: String) -> Result<PeerId>;
     async fn config_get(&self, key: Option<String>) -> Result<serde_json::Value>;
@@ -164,14 +148,6 @@ pub(crate) fn parse_params<T: serde::de::DeserializeOwned>(val: &serde_json::Val
 }
 
 /// Dispatch a parsed JSON-RPC request against a [`Backend`].
-pub async fn dispatch_rpc(
-    backend: &dyn Backend,
-    req: &RpcRequest,
-) -> std::result::Result<serde_json::Value, (i64, String)> {
-    let res = dispatch_inner(backend, req).await;
-    res.map_err(|e| e.to_rpc_code_and_message())
-}
-
 pub(crate) async fn dispatch_inner(
     backend: &dyn Backend,
     req: &RpcRequest,

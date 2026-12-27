@@ -60,6 +60,9 @@ export interface TransferMap {
   wire_bytes: number;
   raw_bytes: number;
   dedup_bytes: number;
+  /** Of what others are sent as well: bytes that came from them, and went to them. */
+  from_others: number;
+  to_others: number;
 }
 
 /** About a transfer that several are sent at once. */
@@ -69,9 +72,6 @@ export interface Shared {
   /** Receiving: how many others can pass on what they have, and how many do now. */
   others: number;
   here: number;
-  /** Bytes that came from them, and went to them. */
-  got: number;
-  given: number;
 }
 
 export interface TransferSummary {

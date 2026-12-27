@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 
@@ -79,7 +79,6 @@ hex = "0.4"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 rcgen = "0.14"
 rand_chacha = "0.9"
-proptest = "1"
 
 [profile.release]
 lto = "thin"

@@ -194,7 +194,10 @@ async fn a_group_is_asked_agrees_and_shares() {
         assert!(std::fs::read(d.dir.join("got/film")).unwrap() == data);
         match d.id == zoe.id {
             true => assert_eq!(t.shared, None),
-            false => assert!(t.shared.unwrap().got > 1 << 20, "{:?}", t.shared),
+            false => {
+                let from_others = d.is.node.transfer_map(&t.id).unwrap().from_others;
+                assert!(t.shared.is_some() && from_others > 1 << 20, "{from_others}");
+            }
         }
         let shown = ann.is.node.transfer(&id(d)).unwrap();
         together.push(shown.shared.unwrap().id);
@@ -299,14 +302,14 @@ async fn who_is_blocked_is_left_out() {
             loop {
                 let t = d.is.node.transfer(&id).unwrap();
                 if t.status == Status::Completed {
-                    return t.shared;
+                    let map = d.is.node.transfer_map(&id).unwrap();
+                    return (t.shared.unwrap().here, map.from_others, map.to_others);
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
-        let shared = tokio::time::timeout(Duration::from_secs(60), done).await;
-        let shared = shared.unwrap().unwrap();
-        assert_eq!((shared.here, shared.got, shared.given), (0, 0, 0));
+        let others = tokio::time::timeout(Duration::from_secs(60), done).await;
+        assert_eq!(others.unwrap(), (0, 0, 0));
     }
 }
 

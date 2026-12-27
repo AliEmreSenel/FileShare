@@ -45,7 +45,7 @@ describe('what was sent to several', () => {
       files: [{ path: 'a.mov' }],
       bytes_total: 100,
       bytes_done: 0,
-      shared: shared && { id: shared, others: 0, here: 0, got: 0, given: 0 },
+      shared: shared && { id: shared, others: 0, here: 0 },
       ...o,
     }) as TransferSummary;
 

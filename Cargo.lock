@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fileshare-core",
  "fileshare-daemon",
@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-bluetooth"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2373,7 +2373,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "assert_cmd",
  "async-trait",
@@ -2394,7 +2394,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-daemon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2473,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "core-foundation-sys",
@@ -2501,7 +2501,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-discovery"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2533,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-ipc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-module"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "fileshare-core",
@@ -2567,7 +2567,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-nat"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2598,7 +2598,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-netsim"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2607,7 +2607,6 @@ dependencies = [
  "fileshare-core",
  "futures",
  "postcard",
- "proptest",
  "quinn",
  "rand 0.9.2",
  "rand_chacha 0.9.0",
@@ -2622,7 +2621,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-rendezvous"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2655,7 +2654,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "fileshare-core",
@@ -2675,14 +2674,13 @@ dependencies = [
 
 [[package]]
 name = "fileshare-tui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "crossterm",
  "fileshare-cli",
  "fileshare-core",
  "fileshare-ipc",
- "qrcode",
  "ratatui",
  "serde_json",
  "tempfile",
@@ -2692,7 +2690,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-web"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2712,7 +2710,7 @@ dependencies = [
 
 [[package]]
 name = "fileshare-webrtc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",

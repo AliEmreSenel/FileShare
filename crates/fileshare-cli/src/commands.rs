@@ -20,7 +20,7 @@ use fileshare_core::{
 };
 use fileshare_ipc::{
     error::codes,
-    lock::{self, endpoint_of, InstanceLock},
+    lock::{self, endpoint_of},
     parse_qr_uri, Backend, Endpoint, Group, IpcBackend, IpcError, Known, PeersUpdateParams,
     SendParams, Sent,
 };
@@ -2182,19 +2182,8 @@ async fn handle_daemon(
             let client = IpcBackend::connect(endpoint.clone())
                 .await
                 .map_err(|e| format!("cannot connect to daemon at {endpoint}: {e}"))?;
-            let says = client.status().await.map_err(|e| e.to_string())?.folder;
-            // An older one doesn't.
-            let folder = says.unwrap_or_else(|| folder.clone());
-            client.shutdown().await.map_err(|e| e.to_string())?;
-            // It still has to save and to let go of the folder, for another to start.
-            let since = Instant::now();
-            let taken = |e| lock::is_taken(&e);
-            while InstanceLock::acquire(&folder).is_err_and(taken) {
-                if since.elapsed() > Duration::from_secs(15) {
-                    return Err("It was told to stop, but is still running.".into());
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            let stopped = lock::stop(&client, &folder).await;
+            stopped.map_err(|e| e.to_string())?;
             print_ok(
                 json,
                 &serde_json::json!({ "stopped": true, "endpoint": endpoint.to_string() }),

@@ -104,7 +104,6 @@ struct RelayHealth {
     ewma_rtt_ms: Option<f64>,
     consecutive_failures: u32,
     quarantined_until: Option<Instant>,
-    last_success: Option<Instant>,
     starred: bool,
 }
 
@@ -129,7 +128,6 @@ impl RelayHealth {
         if ok {
             self.consecutive_failures = 0;
             self.quarantined_until = None;
-            self.last_success = Some(now);
             if let Some(d) = rtt {
                 let sample = d.as_secs_f64() * 1000.0;
                 self.ewma_rtt_ms = Some(match self.ewma_rtt_ms {
@@ -369,41 +367,25 @@ impl RelayPool {
             book.all().iter().map(info).collect()
         };
         let health = self.inner.health.lock().unwrap();
-        let mut out = Vec::new();
-        for (key, (url, connected)) in &client_info {
+        let of = |key: &String, url: &String, up: Option<bool>| {
             let h = health.get(key).cloned().unwrap_or_default();
-            let scheme = key.split_once("://").map(|(s, _)| s).unwrap_or("relay+ws");
-            out.push(RelayHealthSnapshot {
+            let scheme = key.split_once("://").map_or("relay+ws", |(s, _)| s);
+            let rtt = h.ewma_rtt_ms;
+            RelayHealthSnapshot {
                 key: key.clone(),
                 url: url.clone(),
-                connected: *connected,
-                ewma_rtt_ms: h
-                    .ewma_rtt_ms
-                    .map(|v| v.round().clamp(0.0, u32::MAX as f64) as u32),
+                connected: up == Some(true),
+                ewma_rtt_ms: rtt.map(|v| v.round().clamp(0.0, u32::MAX as f64) as u32),
                 consecutive_failures: h.consecutive_failures,
                 quarantined: h.is_quarantined(now),
                 starred: h.starred,
-                priority: h.priority_for(scheme, !*connected, now),
-            });
-        }
-        for (key, h) in health.iter() {
-            if client_info.contains_key(key) {
-                continue;
+                priority: h.priority_for(scheme, up == Some(false), now),
             }
-            let scheme = key.split_once("://").map(|(s, _)| s).unwrap_or("relay+ws");
-            out.push(RelayHealthSnapshot {
-                key: key.clone(),
-                url: key.clone(),
-                connected: false,
-                ewma_rtt_ms: h
-                    .ewma_rtt_ms
-                    .map(|v| v.round().clamp(0.0, u32::MAX as f64) as u32),
-                consecutive_failures: h.consecutive_failures,
-                quarantined: h.is_quarantined(now),
-                starred: h.starred,
-                priority: h.priority_for(scheme, false, now),
-            });
-        }
+        };
+        let ours = client_info.iter();
+        let ours = ours.map(|(key, (url, up))| of(key, url, Some(*up)));
+        let others = health.keys().filter(|key| !client_info.contains_key(*key));
+        let mut out: Vec<_> = ours.chain(others.map(|key| of(key, key, None))).collect();
         out.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.key.cmp(&b.key)));
         out
     }
@@ -458,10 +440,6 @@ fn health_key(url_or_key: &str) -> Result<String> {
 
 /// Read a relay's challenge without authenticating: its key and limits
 /// (access mode, trusted pass issuers, rates).
-pub async fn describe_relay(ws_url: &str, timeout: Duration) -> Result<(PeerId, Limits)> {
-    describe_relay_pinned(ws_url, None, timeout).await
-}
-
 /// Read a relay's challenge without authenticating, optionally pinning an
 /// expected server [`PeerId`] and checking self-signed Ed25519 TLS certs
 /// against the challenge identity.

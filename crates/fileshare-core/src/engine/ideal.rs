@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::{manifest::Part, store::PendingSend};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::atomic::AtomicU8};
 
 mod liar;
 mod shared;
@@ -276,7 +276,7 @@ impl App {
                         (f.bytes_done, f.waits) = (0, None);
                     }
                     if let Some(s) = &mut t.shared {
-                        (s.here, s.got, s.given) = (0, 0, 0);
+                        s.here = 0;
                     }
                 }
                 format!("{t:?}")
@@ -4196,7 +4196,7 @@ fn an_older_receiver() {
     let mut world = World::new(tmp.path().join("w"), &[SMALL; 3], false);
     world.all_said();
     let ctx = &world.from.ends[0].as_ref().unwrap().ctx;
-    ctx.feats.bits.fetch_and(!FEAT_LATER, Ordering::SeqCst);
+    ctx.feats.newer.store(false, Ordering::SeqCst);
     for what in [Do::First, Do::File, Do::Accept] {
         world.act(Step(what, None));
     }

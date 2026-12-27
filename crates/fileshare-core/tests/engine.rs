@@ -293,6 +293,43 @@ async fn long_outage_then_resume() {
     check_received(&b, &files);
 }
 
+/// Version 0.2 deleted its folder first, and then noted that all was there. If
+/// it ended in between, nothing is missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_there_but_not_noted() {
+    let (net, disc, a, mut b, src, files) = setup().await;
+    let id = offer_and_accept(&a, &b, &src).await;
+    let done = |t: &TransferSummary| t.status == Status::Completed;
+    wait(&b.node, id, 30, "complete", done).await;
+    b.node.shutdown();
+    let at = b.dir.join("state/transfers").join(id.to_string());
+    let at = at.join("record.json");
+    let was = std::fs::read(&at).unwrap();
+    let mut was: serde_json::Value = serde_json::from_slice(&was).unwrap();
+    let rec = was.as_object_mut().unwrap();
+    rec.insert("status".into(), "Active".into());
+    for new in ["staged", "there"] {
+        rec.remove(new);
+    }
+    std::fs::write(&at, was.to_string()).unwrap();
+    b.restart(&net, &disc).await;
+    let t = wait(&b.node, id, 30, "complete again", done).await;
+    assert_eq!(t.paused_reason, None);
+    check_received(&b, &files);
+
+    // Unless they're really away.
+    b.node.shutdown();
+    std::fs::write(&at, was.to_string()).unwrap();
+    std::fs::rename(b.dir.join("downloads"), b.dir.join("away")).unwrap();
+    b.restart(&net, &disc).await;
+    let t = b.node.transfer(&id).unwrap();
+    assert!(
+        t.paused_local && t.paused_reason.is_some(),
+        "{:?}",
+        t.status
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn receiver_and_sender_crash_restart_resume() {
     let (net, disc, mut a, mut b, src, files) = setup().await;
@@ -547,48 +584,6 @@ async fn trusted_contact_auto_accepts_into_its_folder() {
     .await;
     for (rel, data) in &files {
         assert_eq!(&std::fs::read(folder.join(rel)).unwrap(), data);
-    }
-}
-
-/// All contacts' files are taken if the user wants that: of those who are sure
-/// to be who they say, and not of those the user wants to be asked about.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn files_of_all_contacts_are_taken_without_asking() {
-    let (_net, _d, a, b, src, _files) = setup().await;
-    let who = a.node.peer_id();
-    b.node.policy().set_accept_from_contacts(true);
-    let mut events = b.node.subscribe();
-    for (verified, own, taken) in [
-        (false, None, false),
-        (true, None, true),
-        (true, Some(false), false),
-        (true, Some(true), true),
-    ] {
-        let set = b.node.set_peer(who, |p| {
-            p.verified = verified;
-            if let Some(own) = own {
-                p.set_accepts(own);
-            }
-        });
-        set.unwrap();
-        let whom = b.node.peer_id();
-        let id = a.node.send(whom, vec![src.clone()], SendOptions::default());
-        let id = id.await.unwrap();
-        let asked = async {
-            loop {
-                match events.recv().await.unwrap() {
-                    Event::OfferReceived { transfer: t } if t.id == id => return true,
-                    Event::TransferUpdated { transfer: t }
-                        if t.id == id && t.status == Status::Completed =>
-                    {
-                        return false
-                    }
-                    _ => {}
-                }
-            }
-        };
-        let asked = tokio::time::timeout(Duration::from_secs(30), asked).await;
-        assert_eq!(asked, Ok(!taken), "verified: {verified}, own: {own:?}");
     }
 }
 

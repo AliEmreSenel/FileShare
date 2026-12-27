@@ -1,6 +1,7 @@
 //! Several devices that are sent the same files pass on to each other what they
 //! have. Each can only send so much per second, as at home.
 
+mod chaos;
 mod liars;
 
 use async_trait::async_trait;
@@ -17,7 +18,7 @@ use fileshare_core::{
     Error, Identity, PeerId, Result,
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -27,7 +28,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
-    sync::{mpsc, watch},
+    sync::{broadcast, mpsc, watch},
     time::Instant,
 };
 

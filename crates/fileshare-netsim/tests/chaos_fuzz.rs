@@ -274,7 +274,7 @@ async fn chaos_schedule_fuzz_suite() {
         return;
     }
 
-    let seeds: [u64; 10] = [
+    let known = [
         0x1111_2222_3333_4444,
         0xABCD_EF01_2345_6789,
         0xCAFE_BABE_0000_0001,
@@ -285,23 +285,12 @@ async fn chaos_schedule_fuzz_suite() {
         0xFEED_FACE_B00C_0007,
         0x3141_5926_5358_9793,
         0x2718_2818_2845_9045,
+        // This one failed once.
+        0xE04D_3F09_37D4_A8DD,
     ];
-    for seed in seeds {
+    let new = std::iter::repeat_with(rand::random::<u64>).take(5);
+    for seed in known.into_iter().chain(new) {
         let _guard = SeedGuard(seed);
         run_fuzz_schedule(seed).await;
-    }
-}
-
-proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(5))]
-    #[test]
-    fn proptest_random_chaos_seed(seed in proptest::prelude::any::<u64>()) {
-        let _guard = SeedGuard(seed);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .expect("build paused runtime");
-        rt.block_on(run_fuzz_schedule(seed));
     }
 }

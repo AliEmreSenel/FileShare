@@ -38,7 +38,6 @@ pub struct SharedPolicy {
     pub(crate) buckets: Mutex<(Bucket, Bucket)>,
     metered: AtomicBool,
     pause_on_metered: AtomicBool,
-    accept_from_contacts: AtomicBool,
     trust: OnceLock<Arc<dyn Trust>>,
     /// Devices that have agreed to pass on what one of them sends the others.
     groups: RwLock<Vec<HashSet<PeerId>>>,
@@ -73,20 +72,10 @@ impl SharedPolicy {
     pub(crate) fn set_pause_on_metered(&self, on: bool) {
         self.pause_on_metered.store(on, Ordering::Relaxed)
     }
-    pub(crate) fn accept_from_contacts(&self) -> bool {
-        self.accept_from_contacts.load(Ordering::Relaxed)
-    }
-    /// What verified contacts send is accepted without asking, except from
-    /// those the user wants to be asked about. Counts for what's offered from
-    /// now on.
-    pub fn set_accept_from_contacts(&self, on: bool) {
-        self.accept_from_contacts.store(on, Ordering::Relaxed)
-    }
     pub(crate) fn trust(&self) -> Option<&Arc<dyn Trust>> {
         self.trust.get()
     }
-    /// From now on it says whose files are taken, whatever is set here. Once, as
-    /// long as this lasts.
+    /// From now on it says whose files are taken. Once, as long as this lasts.
     pub fn set_trust(&self, t: Arc<dyn Trust>) {
         let _ = self.trust.set(t);
     }

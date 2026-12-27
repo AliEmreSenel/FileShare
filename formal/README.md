@@ -17,6 +17,7 @@ tries every input there is, within the limits given here.
 | Only modules made for a version of the interface that this FileShare has all of run. | All versions | same |
 | The chunks of a file follow each other without a gap, and end where it does. | Files of any size, in the chunk size FileShare uses and the smallest and largest allowed. In chunks of any size: files of up to 64 KiB | `fileshare-core`, `manifest.rs` |
 | As long as something is missing there's a connection to ask for it on, or something is on its way already. One that was given up on is asked only if all were, and none for more than it answers. What's stuck goes to another one that works. | Up to three connections of any speed, with anything on its way. How long a chunk takes counts as any time there is | `fileshare-core`, `engine/paths.rs` |
+| What's asked for, or waits for a slow disk or module, is never more than there's room for, plus one chunk of each transfer. Who has nothing on its way can always ask for something. | Any sizes, and any number of transfers | `fileshare-core`, `engine/line.rs` |
 | What's noted of the chunks that are there is a set: noting one changes that one only, and the next one missing is the first that isn't there. | 65 to 128 chunks | `fileshare-core`, `store.rs` |
 
 Kani is slow at text and at anything with many steps. There, ordinary tests go
@@ -40,6 +41,7 @@ should be so, whatever the code does:
 | Where making oneself known fails, it's done again soon, and the last that's said is the latest: however often it fails, and whenever there's something new to say. | `fileshare-core`, `discovery.rs` |
 | A relay that slows a transfer down, or keeps everything to itself from some point on, in one direction or both, stops nothing as long as another one works: cut off at 15 places from the first bytes of the handshake on, silent, slow or hung up. Nor does it cost more than a few connections, and a direct path gets its place however many relays there are. | `fileshare-core`, `tests/paths.rs` |
 | Someone in a group who says what isn't so, takes it back, or asks without end costs the others some seconds and three times the upload at most. | `fileshare-core`, `tests/shares/liars.rs` |
+| Whatever happens to several transfers at once between three devices, all that was said yes to is there in the end, once and as it was sent, and nothing is left over: started anew, cut off, paused, limited, cancelled, sent again or on a metered network, 60 times in a random order. `FILESHARE_CHAOS_RUNS=n` tries more of them. | `fileshare-core`, `tests/shares/chaos.rs` |
 | Nobody keeps others out with connections that don't say whose they are: eight of them from three addresses, in every order. | `fileshare-core`, `transport.rs` |
 | No list of files, true or not, makes a device keep more than it has memory for. Too many files are refused when they're picked, with the reason. | `fileshare-core`, `manifest.rs` and `engine/ideal/liar.rs` |
 | Whatever happens to the list of devices on disk, FileShare starts, forgets none that can still be read, and keeps the rest: every byte changed, and the file cut off after each. | `fileshare-core`, `store.rs` |
@@ -300,4 +302,5 @@ a pairing code. The checks don't run them.
   the same key, because someone copied FileShare's folder.
 * That it always finishes with modules: one can always make a transfer fail.
 * Relays, compression and what modules do to chunks are only tested, not gone
-  through in every order. Neither are more than two transfers at a time.
+  through in every order. Neither are more than two transfers at a time: those
+  only in many random ones.

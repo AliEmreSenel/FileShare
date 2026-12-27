@@ -45,9 +45,9 @@ const data: Record<string, unknown> = {
       { peer: 'p1', peer_name: 'Maya', bytes_done: 610_000_000, status: 'Completed' },
       { peer: 'p3', peer_name: 'Jonas', bytes_done: 240_000_000 },
       { peer: 'k7q2zz9', peer_name: 'Elif', status: 'Offered', unheard: true },
-    ].map((o, i) => transfer({ id: `${i}`.repeat(32).replace(/^./, 'c'), role: 'Sender', shared: { id: 'f'.repeat(32), others: 0, here: 0, got: 0, given: 0 },
+    ].map((o, i) => transfer({ id: `${i}`.repeat(32).replace(/^./, 'c'), role: 'Sender', shared: { id: 'f'.repeat(32), others: 0, here: 0 },
       files: [file(0, 'Climbing/day one.mov', 610_000_000, o.bytes_done)], bytes_total: 610_000_000, paths: [link], ...o })),
-    transfer({ id: '6'.repeat(32), peer: 'p1', peer_name: 'Maya', shared: { id: 'e'.repeat(32), others: 3, here: 2, got: 88_000_000, given: 41_000_000 },
+    transfer({ id: '6'.repeat(32), peer: 'p1', peer_name: 'Maya', shared: { id: 'e'.repeat(32), others: 3, here: 2 },
       files: [file(0, 'Film club/reel.mp4', 310_000_000, 120_000_000)], bytes_total: 310_000_000, bytes_done: 120_000_000, paths: [link] }),
     transfer({ id: '3'.repeat(32), status: 'Completed', peer_name: 'Maya', created_at: now - 300,
       files: [file(0, 'boarding-pass.pdf', 220_000, 220_000)], bytes_total: 220_000, bytes_done: 220_000 }),
@@ -249,7 +249,7 @@ let cb = 0;
         done: Array.from({ length: n }, (_, i) => (i < 96 || (i > 120 && i < 128) ? 255 : i === 96 ? 128 : 0)),
         flags: Array.from({ length: n }, (_, i) => (i > 96 && i < 106 ? 1 : i > 120 && i < 124 ? 4 : 0)),
         files: [{ index: 0, offset: 0, size: 12_000_000 }],
-        wire_bytes: 3_100_000, raw_bytes: 7_000_000, dedup_bytes: 1_048_576,
+        wire_bytes: 3_100_000, raw_bytes: 7_000_000, dedup_bytes: 1_048_576, from_others: 88_000_000, to_others: 41_000_000,
       };
     }
     if (cmd in data) return structuredClone(data[cmd]);

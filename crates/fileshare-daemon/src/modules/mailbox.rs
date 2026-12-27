@@ -251,14 +251,19 @@ async fn deposit(
         {
             continue;
         }
+        // Version 0.2 forgets what it already had from there once that's off its
+        // user's list.
+        let forgets = !node
+            .peers()
+            .iter()
+            .any(|p| p.peer == Some(t.peer) && p.cuts);
         // Later it isn't taken any more.
         let lasts = (t.created_at + ENDED_FOR).saturating_sub(now);
         let lasts = lasts.min(cfg.ttl_secs);
         let there = sent.get(&t.id);
         let has = |url: &String| {
-            there
-                .and_then(|all| all.get(url))
-                .is_some_and(|at| *at > now)
+            let until = there.and_then(|all| all.get(url));
+            until.is_some_and(|at| forgets || *at > now)
         };
         let waits = |url: &String| {
             later.waits(Not::For(url.clone(), t.peer)) || later.waits(Not::This(url.clone(), t.id))
@@ -364,9 +369,12 @@ mod tests {
             deposit(&node, &all, &cfg, &mut sent, &mut later).await;
             assert!(later.0.values().all(|w| w.1.as_secs() == wait));
         }
-        // As if they had taken those.
+        // As if they had taken those. With 0.2 they may not remember.
         sent.values_mut()
             .for_each(|on| *on = BTreeMap::from([(url.clone(), 1)]));
+        soon(&mut later);
+        assert!(!deposit(&node, &all, &cfg, &mut sent, &mut later).await);
+        node.set_peer(friend, |p| p.cuts = true).unwrap();
         soon(&mut later);
         assert!(deposit(&node, &all, &cfg, &mut sent, &mut later).await);
     }
@@ -441,6 +449,7 @@ mod tests {
         let mut old = read_sent(&old, &mine);
         assert!(old[&id].keys().eq(sent[&id].keys()));
         // What the server has thrown away by now is left there again.
+        node.set_peer(to, |p| p.cuts = true).unwrap();
         assert!(deposit(&node, &mine, &cfg, &mut old, &mut later).await);
         assert!(!deposit(&node, &mine, &cfg, &mut old, &mut later).await);
         let sender = node;

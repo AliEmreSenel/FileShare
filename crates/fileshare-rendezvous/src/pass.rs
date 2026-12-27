@@ -341,17 +341,6 @@ impl SignedRelayPass {
             .map_err(|_| PassError::Signature)
     }
 
-    /// Full check by a relay with identity `relay` that trusts `issuers` and no groups.
-    pub fn verify_for(
-        &self,
-        subject: &PeerId,
-        relay: &PeerId,
-        issuers: &[PeerId],
-        now: u64,
-    ) -> Result<(), PassError> {
-        self.verify_for_groups(subject, relay, issuers, &[], now)
-    }
-
     /// Full check by a relay with identity `relay`, trusted `issuers`, and operator `groups`.
     pub fn verify_for_groups(
         &self,
@@ -467,21 +456,24 @@ mod tests {
         );
 
         let trusted = [issuer.peer_id()];
-        assert_eq!(pass.verify_for(&alice, &relay, &trusted, now), Ok(()));
         assert_eq!(
-            pass.verify_for(&relay, &relay, &trusted, now),
+            pass.verify_for_groups(&alice, &relay, &trusted, &[], now),
+            Ok(())
+        );
+        assert_eq!(
+            pass.verify_for_groups(&relay, &relay, &trusted, &[], now),
             Err(PassError::WrongSubject)
         );
         assert_eq!(
-            pass.verify_for(&alice, &relay, &[relay], now),
+            pass.verify_for_groups(&alice, &relay, &[relay], &[], now),
             Err(PassError::UntrustedIssuer)
         );
         assert_eq!(
-            pass.verify_for(&alice, &relay, &trusted, now + 86_400),
+            pass.verify_for_groups(&alice, &relay, &trusted, &[], now + 86_400),
             Err(PassError::Expired)
         );
         assert_eq!(
-            pass.verify_for(&alice, &relay, &trusted, now - CLOCK_SLACK_SECS - 1),
+            pass.verify_for_groups(&alice, &relay, &trusted, &[], now - CLOCK_SLACK_SECS - 1),
             Err(PassError::NotYetValid)
         );
 
@@ -489,7 +481,7 @@ mod tests {
         let mut forged = pass.clone();
         forged.body.daily_bytes = None;
         assert_eq!(
-            forged.verify_for(&alice, &relay, &trusted, now),
+            forged.verify_for_groups(&alice, &relay, &trusted, &[], now),
             Err(PassError::Signature)
         );
 
@@ -497,9 +489,12 @@ mod tests {
         let mut bound = RelayPassBody::new(issuer.peer_id(), alice, now, 60);
         bound.relay = Some(relay);
         let bound = bound.sign(&issuer).unwrap();
-        assert_eq!(bound.verify_for(&alice, &relay, &trusted, now), Ok(()));
         assert_eq!(
-            bound.verify_for(&alice, &alice, &trusted, now),
+            bound.verify_for_groups(&alice, &relay, &trusted, &[], now),
+            Ok(())
+        );
+        assert_eq!(
+            bound.verify_for_groups(&alice, &alice, &trusted, &[], now),
             Err(PassError::WrongRelay)
         );
     }
@@ -551,7 +546,7 @@ mod tests {
             Err(PassError::WrongGroup)
         );
         assert_eq!(
-            pass.verify_for(&alice, &relay, &trusted, now),
+            pass.verify_for_groups(&alice, &relay, &trusted, &[], now),
             Err(PassError::WrongGroup)
         );
     }

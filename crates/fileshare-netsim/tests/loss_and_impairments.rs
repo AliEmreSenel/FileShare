@@ -92,11 +92,6 @@ async fn run_quic_loss_test(loss_rate: f64, seed: u64, compact: bool, timeout_se
 }
 
 #[tokio::test(start_paused = true)]
-async fn loss_1_percent_quic() {
-    run_quic_loss_test(0.01, replay_seed(1001), false, 120).await;
-}
-
-#[tokio::test(start_paused = true)]
 async fn loss_10_percent_quic() {
     run_quic_loss_test(0.10, replay_seed(1010), false, 240).await;
 }

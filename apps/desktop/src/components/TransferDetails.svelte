@@ -210,7 +210,7 @@
       <div class="cell">
         <span class="cell-main">
           <span class="cell-title">Others in the group · {t.shared.here} of {t.shared.others} connected</span>
-          <span class="cell-sub">{formatBytes(t.shared.got)} came from them, {formatBytes(t.shared.given)} went to them</span>
+          {#if map}<span class="cell-sub">{formatBytes(map.from_others)} came from them, {formatBytes(map.to_others)} went to them</span>{/if}
         </span>
       </div>
     {/if}

@@ -69,6 +69,10 @@ pub struct TransferMap {
     pub raw_bytes: u64,
     /// Bytes the receiver copied from identical chunks it already had.
     pub dedup_bytes: u64,
+    /// Of what others are sent as well: bytes that came from them, and went to
+    /// them, since this device started.
+    pub from_others: u64,
+    pub to_others: u64,
 }
 
 /// A chunk in the cell is requested and on its way.
@@ -165,9 +169,6 @@ pub struct Shared {
     /// this one only has it from the sender.
     pub others: u32,
     pub here: u32,
-    /// Bytes that came from them, and went to them, since this device started.
-    pub got: u64,
-    pub given: u64,
 }
 
 /// A transfer in parts, as a whole.

@@ -46,8 +46,8 @@ pub const PROTOCOL_VERSION: u16 = 2;
 pub const PROTOCOL_VERSION_CDC: u16 = 3;
 /// The same, with chunks whose lengths depend on the file's: see [`cdc`].
 pub const PROTOCOL_VERSION_CUTS: u16 = 4;
-/// What a device says in its Hello if it takes version 3, and 4.
+/// What a device says in its Hello if it takes version 3.
 pub const FEATURE_CDC: &str = "cdc";
-pub const FEATURE_CUTS: &str = "cuts";
-/// And if it passes on what it's sent to others who are sent the same.
-pub const FEATURE_SHARES: &str = "shares";
+/// And if it knows all that came with FileShare 0.3: version 4, `Several`, `Later`,
+/// `Signal` and `Shares`.
+pub const FEATURE_0_3: &str = "0.3";

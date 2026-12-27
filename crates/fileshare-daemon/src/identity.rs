@@ -11,10 +11,6 @@
 use fileshare_core::{Error, Identity, Result};
 use std::path::Path;
 
-pub fn load_identity(path: &Path, keychain: bool) -> Result<Identity> {
-    load_identity_named(path, "default", keychain)
-}
-
 pub fn load_identity_named(path: &Path, account: &str, keychain: bool) -> Result<Identity> {
     #[cfg(any(target_os = "macos", target_os = "ios", windows))]
     if keychain {

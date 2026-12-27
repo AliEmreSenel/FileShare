@@ -366,19 +366,21 @@ fn what(t: &TransferSummary) -> String {
     }
 }
 
+/// As the app shows them (`formatBytes` in `format.ts`).
 fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = n as f64;
     let mut unit = 0;
-    while value >= 1000.0 && unit < UNITS.len() - 1 {
-        value /= 1000.0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
         unit += 1;
     }
-    if unit == 0 {
-        format!("{n} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+    let decimals = match (unit, value) {
+        (0, _) | (_, 100.0..) => 0,
+        (_, 10.0..) => 1,
+        _ => 2,
+    };
+    format!("{value:.decimals$} {}", UNITS[unit])
 }
 
 #[cfg(target_os = "linux")]
@@ -1222,8 +1224,10 @@ mod tests {
     #[test]
     fn sizes_read_like_the_app() {
         assert_eq!(human_bytes(681), "681 B");
-        assert_eq!(human_bytes(681_000), "681.0 KB");
-        assert_eq!(human_bytes(25_400_000_000), "25.4 GB");
+        assert_eq!(human_bytes(1536), "1.50 KB");
+        assert_eq!(human_bytes(12 << 20), "12.0 MB");
+        assert_eq!(human_bytes(681_000), "665 KB");
+        assert_eq!(human_bytes(5 << 29), "2.50 GB");
     }
 
     fn to_ann() -> TransferSummary {
@@ -1336,8 +1340,6 @@ mod tests {
                 id: share,
                 others: 2,
                 here: 0,
-                got: 0,
-                given: 0,
             }),
             ..to_ann()
         };

@@ -9,7 +9,7 @@ use crate::{
 use async_trait::async_trait;
 use fileshare_core::{
     crypto::PakeCode,
-    discovery::{Discovery, DiscoverySet, PeerRecord},
+    discovery::{DiscoverySet, PeerRecord},
     engine::{AcceptOptions, Event, Node, SendOptions, TransferMap, TransferSummary},
     id::PeerId,
     manifest::{without_mark, TransferId},
@@ -20,10 +20,7 @@ use fileshare_core::{
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{Arc, Mutex, Once, OnceLock},
     time::Duration,
 };
 use tokio::sync::{broadcast, watch};
@@ -188,11 +185,9 @@ pub struct EmbeddedBackend {
     bridges: Vec<Arc<dyn TransferBridge>>,
     identity_backend: Option<Arc<dyn IdentityBackend>>,
     method_handlers: Vec<(String, Arc<dyn MethodHandler>)>,
+    /// Everyone's events, forwarded from when somebody listens.
     merged_events: broadcast::Sender<Event>,
-    node_bridge_started: AtomicBool,
-    /// How many of `bridges` have their events forwarded.
-    bridges_forwarded: AtomicUsize,
-    identity_bridge_started: AtomicBool,
+    forwards: Once,
     bridge_stop_tx: watch::Sender<bool>,
     shutdown_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     version: String,
@@ -322,9 +317,7 @@ impl EmbeddedBackend {
             identity_backend: None,
             method_handlers: Vec::new(),
             merged_events,
-            node_bridge_started: AtomicBool::new(false),
-            bridges_forwarded: AtomicUsize::new(0),
-            identity_bridge_started: AtomicBool::new(false),
+            forwards: Once::new(),
             bridge_stop_tx,
             shutdown_hook: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -347,30 +340,28 @@ impl EmbeddedBackend {
     /// Show and control another kind of transfer (see [`TransferBridge`]).
     pub fn with_transfer_bridge(mut self, bridge: Arc<dyn TransferBridge>) -> Self {
         self.bridges.push(bridge);
-        self.ensure_event_bridge();
         self
     }
 
     pub fn with_identity_backend(mut self, handler: Arc<dyn IdentityBackend>) -> Self {
         self.identity_backend = Some(handler);
-        self.ensure_event_bridge();
         self
     }
 
-    fn spawn_forwarder(
-        handle: &tokio::runtime::Handle,
-        mut rx: broadcast::Receiver<Event>,
-        tx: broadcast::Sender<Event>,
-        mut stop: watch::Receiver<bool>,
-        // Of another transfer, which is the one shown (see `holder`).
+    /// Those of another transfer than the one shown (see [`Self::holder`]) are
+    /// `hidden`.
+    fn forward(
+        &self,
+        mut from: broadcast::Receiver<Event>,
         hidden: impl Fn(TransferId) -> bool + Send + 'static,
-        names: Names,
     ) {
-        handle.spawn(async move {
+        let (tx, names) = (self.merged_events.clone(), self.names.clone());
+        let mut stop = self.bridge_stop_tx.subscribe();
+        tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
-                    ev = Event::next(&mut rx) => match ev {
+                    ev = Event::next(&mut from) => match ev {
                         Some(ev) if ev.transfer().is_some_and(&hidden) => {}
                         Some(mut ev) => {
                             if let Some(t) = ev.summary() {
@@ -386,57 +377,21 @@ impl EmbeddedBackend {
         });
     }
 
-    fn ensure_event_bridge(&self) {
-        if self.bridges.is_empty() && self.identity_backend.is_none() {
-            return;
+    fn forward_events(&self) {
+        self.forward(self.node.subscribe(), |_| false);
+        let node = self.node.clone();
+        let ours = move |id| node.transfer(&id).is_some();
+        if let Some(others) = &self.identity_backend {
+            self.forward(others.subscribe(), ours.clone());
         }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        if !self.node_bridge_started.swap(true, Ordering::AcqRel) {
-            Self::spawn_forwarder(
-                &handle,
-                self.node.subscribe(),
-                self.merged_events.clone(),
-                self.bridge_stop_tx.subscribe(),
-                |_| false,
-                self.names.clone(),
-            );
-        }
-        let started = self
-            .bridges_forwarded
-            .swap(self.bridges.len(), Ordering::AcqRel);
-        for (i, bridge) in self.bridges.iter().enumerate().skip(started) {
-            let node = self.node.clone();
-            let others = self.identity_backend.clone();
+        for (i, bridge) in self.bridges.iter().enumerate() {
+            let (ours, others) = (ours.clone(), self.identity_backend.clone());
             let before = self.bridges[..i].to_vec();
-            Self::spawn_forwarder(
-                &handle,
-                bridge.subscribe(),
-                self.merged_events.clone(),
-                self.bridge_stop_tx.subscribe(),
-                move |id| {
-                    node.transfer(&id).is_some()
-                        || others.as_ref().is_some_and(|o| o.owner_node(id).is_some())
-                        || before.iter().any(|b| b.owns(id))
-                },
-                self.names.clone(),
-            );
-        }
-        if let Some(ref idb) = self.identity_backend {
-            if !self.identity_bridge_started.swap(true, Ordering::AcqRel) {
-                Self::spawn_forwarder(
-                    &handle,
-                    idb.subscribe(),
-                    self.merged_events.clone(),
-                    self.bridge_stop_tx.subscribe(),
-                    {
-                        let node = self.node.clone();
-                        move |id| node.transfer(&id).is_some()
-                    },
-                    self.names.clone(),
-                );
-            }
+            self.forward(bridge.subscribe(), move |id| {
+                ours(id)
+                    || others.as_ref().is_some_and(|o| o.owner_node(id).is_some())
+                    || before.iter().any(|b| b.owns(id))
+            });
         }
     }
 
@@ -449,10 +404,6 @@ impl EmbeddedBackend {
             }
         }
         self
-    }
-
-    pub fn add_discovery(&self, d: Arc<dyn Discovery>) {
-        self.node.add_discovery(d);
     }
 
     pub fn with_config_handler(mut self, handler: Arc<dyn ConfigHandler>) -> Self {
@@ -658,12 +609,9 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn subscribe(&self) -> Result<broadcast::Receiver<Event>> {
-        if !self.bridges.is_empty() || self.identity_backend.is_some() {
-            self.ensure_event_bridge();
-            Ok(self.merged_events.subscribe())
-        } else {
-            Ok(self.node.subscribe())
-        }
+        let events = self.merged_events.subscribe();
+        self.forwards.call_once(|| self.forward_events());
+        Ok(events)
     }
 
     fn pauses(&self, id: TransferId) -> bool {
@@ -712,21 +660,6 @@ impl Backend for EmbeddedBackend {
         self.names.look_again().await;
         self.names.put(&mut t);
         Ok(t)
-    }
-
-    async fn send(
-        &self,
-        to: String,
-        paths: Vec<PathBuf>,
-        message: Option<String>,
-    ) -> Result<TransferId> {
-        let p = SendParams {
-            to,
-            paths,
-            message,
-            ..SendParams::default()
-        };
-        self.send_as(p).await
     }
 
     async fn send_as(&self, mut p: SendParams) -> Result<TransferId> {

@@ -23,7 +23,7 @@ use fileshare_core::{
     transport::{Address, Link, LinkInfo, Listener, Transport},
     Error, Identity, Result,
 };
-use futures::{channel::mpsc as fmpsc, Sink, SinkExt, Stream, StreamExt};
+use futures::{channel::mpsc as fmpsc, Sink, SinkExt, StreamExt};
 use std::{
     collections::HashMap,
     pin::Pin,
@@ -114,31 +114,6 @@ impl SignalStream {
     }
 }
 
-impl Stream for SignalStream {
-    type Item = (PeerId, serde_json::Value);
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        loop {
-            let fut = self.rx.recv();
-            tokio::pin!(fut);
-            match fut.poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(item)) => return Poll::Ready(Some(item)),
-                Poll::Ready(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                Poll::Ready(Err(broadcast::error::RecvError::Closed)) => return Poll::Ready(None),
-            }
-        }
-    }
-}
-
-use std::future::Future;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ConnState {
-    Disconnected,
-    Connected(u64),
-}
-
 struct SessionSenders {
     ctl_tx: mpsc::Sender<HubFrame>,
     data_tx: mpsc::Sender<HubFrame>,
@@ -162,7 +137,6 @@ struct PendingDial {
 struct ClientState {
     session: Option<SessionSenders>,
     limits: Option<Limits>,
-    observed: Option<String>,
     turn: Vec<TurnCredential>,
     /// When it came, and whether the server knows the request for another.
     turn_since: u64,
@@ -198,7 +172,8 @@ struct Inner {
     state: Mutex<ClientState>,
     next_id: AtomicU64,
     next_odd_chan: AtomicU32,
-    conn_tx: watch::Sender<ConnState>,
+    /// Whether it's connected.
+    up: watch::Sender<bool>,
     signals_tx: broadcast::Sender<(PeerId, serde_json::Value)>,
     shutdown: watch::Sender<bool>,
     held: Weak<Held>,
@@ -235,9 +210,8 @@ impl RendezvousClient {
     pub async fn connect_with_config(cfg: ClientConfig, identity: Identity) -> Result<Self> {
         let (client, own) = Self::new(cfg, identity)?;
         let initial = own.open_and_auth_session().await?;
-        let epoch = 1u64;
-        let run_handle = own.spawn_session_tasks(initial, epoch);
-        tokio::spawn(own.connection_loop(run_handle, epoch));
+        let run_handle = own.spawn_session_tasks(initial);
+        tokio::spawn(own.connection_loop(run_handle));
         Ok(client)
     }
 
@@ -257,7 +231,7 @@ impl RendezvousClient {
             state: Mutex::new(ClientState::default()),
             next_id: AtomicU64::new(1),
             next_odd_chan: AtomicU32::new(1),
-            conn_tx: watch::channel(ConnState::Disconnected).0,
+            up: watch::channel(false).0,
             signals_tx: broadcast::channel(SIGNAL_BROADCAST_CAP).0,
             shutdown,
             held: Arc::downgrade(&held),
@@ -279,7 +253,7 @@ impl RendezvousClient {
         client.inner.hurry.notify_one();
         // An already-finished "session" sends the loop straight into its
         // reconnect path.
-        tokio::spawn(own.connection_loop(tokio::spawn(async {}), 0));
+        tokio::spawn(own.connection_loop(tokio::spawn(async {})));
         Ok(client)
     }
 
@@ -299,11 +273,6 @@ impl RendezvousClient {
         self.inner.state.lock().unwrap().limits.clone()
     }
 
-    /// Observed `ip:port` reported by the server in `welcome`.
-    pub fn observed_addr(&self) -> Option<String> {
-        self.inner.state.lock().unwrap().observed.clone()
-    }
-
     /// Authenticated server [`PeerId`].
     pub fn server_peer_id(&self) -> Option<PeerId> {
         self.inner.state.lock().unwrap().server_peer
@@ -311,7 +280,7 @@ impl RendezvousClient {
 
     /// Whether the session to this server is currently open and authenticated.
     pub fn is_connected(&self) -> bool {
-        matches!(*self.inner.conn_tx.borrow(), ConnState::Connected(_))
+        *self.inner.up.borrow()
     }
 
     /// Shut down the client and stop background reconnection.
@@ -640,24 +609,13 @@ impl RendezvousClient {
     }
 
     async fn wait_connected(&self, timeout: Duration) -> Result<()> {
-        let mut rx = self.inner.conn_tx.subscribe();
-        if matches!(*rx.borrow(), ConnState::Connected(_)) {
-            return Ok(());
-        }
+        let mut up = self.inner.up.subscribe();
         let mut shut = self.inner.shutdown.subscribe();
         tokio::time::timeout(timeout, async move {
-            loop {
-                tokio::select! {
-                    _ = shut.wait_for(|s| *s) => return Err(Error::Closed),
-                    r = rx.changed() => {
-                        if r.is_err() {
-                            return Err(Error::Closed);
-                        }
-                        if matches!(*rx.borrow(), ConnState::Connected(_)) {
-                            return Ok(());
-                        }
-                    }
-                }
+            tokio::select! {
+                biased;
+                up = up.wait_for(|up| *up) => up.map(drop).map_err(|_| Error::Closed),
+                _ = shut.wait_for(|s| *s) => Err(Error::Closed),
             }
         })
         .await
@@ -834,37 +792,35 @@ impl RendezvousClient {
             .map_err(|e| Error::Io(std::io::Error::other(e)))?;
 
         // 3. Read welcome
-        let (observed, turn) =
-            match tokio::time::timeout(self.inner.cfg.connect_timeout, stream.next()).await {
-                Ok(Some(Ok(HubFrame::Text(t)))) => {
-                    match ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES)
-                        .map_err(|e| Error::Protocol(e.to_string()))?
-                    {
-                        ServerMsg::Welcome { observed, turn } => (observed, turn),
-                        ServerMsg::Error { code, message, .. } => {
-                            return Err(map_server_err(&code, &message));
-                        }
-                        _ => return Err(Error::Protocol("expected welcome".into())),
+        let turn = match tokio::time::timeout(self.inner.cfg.connect_timeout, stream.next()).await {
+            Ok(Some(Ok(HubFrame::Text(t)))) => {
+                match ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES)
+                    .map_err(|e| Error::Protocol(e.to_string()))?
+                {
+                    ServerMsg::Welcome { turn, .. } => turn,
+                    ServerMsg::Error { code, message, .. } => {
+                        return Err(map_server_err(&code, &message));
                     }
+                    _ => return Err(Error::Protocol("expected welcome".into())),
                 }
-                Ok(Some(Ok(_))) => return Err(Error::Protocol("expected welcome frame".into())),
-                Ok(Some(Err(e))) => return Err(Error::Io(std::io::Error::other(e))),
-                Ok(None) => return Err(Error::Closed),
-                Err(_) => return Err(Error::Timeout),
-            };
+            }
+            Ok(Some(Ok(_))) => return Err(Error::Protocol("expected welcome frame".into())),
+            Ok(Some(Err(e))) => return Err(Error::Io(std::io::Error::other(e))),
+            Ok(None) => return Err(Error::Closed),
+            Err(_) => return Err(Error::Timeout),
+        };
 
         Ok(AuthedSession {
             stream,
             via,
             server_peer,
             limits,
-            observed,
             turn,
             login,
         })
     }
 
-    fn spawn_session_tasks(&self, sess: AuthedSession, epoch: u64) -> tokio::task::JoinHandle<()> {
+    fn spawn_session_tasks(&self, sess: AuthedSession) -> tokio::task::JoinHandle<()> {
         let (ctl_tx, mut ctl_rx) = mpsc::channel::<HubFrame>(DEFAULT_OUTBOUND_QUEUE);
         let (data_tx, mut data_rx) = mpsc::channel::<HubFrame>(DEFAULT_OUTBOUND_QUEUE);
         let (heard, gone) = (Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()));
@@ -878,14 +834,13 @@ impl RendezvousClient {
                 gone: gone.clone(),
             });
             st.limits = Some(sess.limits);
-            st.observed = Some(sess.observed);
             st.turn = sess.turn;
             st.turn_since = fileshare_core::store::now_secs();
             st.asks_turn = sess.login >= LOGIN_BY_KEY;
             st.server_peer = Some(sess.server_peer);
             st.via = sess.via;
         }
-        self.inner.conn_tx.send_replace(ConnState::Connected(epoch));
+        self.inner.up.send_replace(true);
 
         // Re-publish the last record and re-claim active nameplates whenever a
         // session comes up, including the first one: a publish made while the
@@ -987,14 +942,14 @@ impl RendezvousClient {
         })
     }
 
-    async fn connection_loop(self, active_task: tokio::task::JoinHandle<()>, epoch: u64) {
-        self.reconnect(active_task, epoch).await;
+    async fn connection_loop(self, active_task: tokio::task::JoinHandle<()>) {
+        self.reconnect(active_task).await;
         // It may have been let in just as it was shut down.
         self.shutdown();
     }
 
     /// Until it's shut down.
-    async fn reconnect(&self, mut active_task: tokio::task::JoinHandle<()>, mut epoch: u64) {
+    async fn reconnect(&self, mut active_task: tokio::task::JoinHandle<()>) {
         let mut backoff = Backoff::new(self.inner.cfg.reconnect_base, self.inner.cfg.reconnect_max);
         let mut shut = self.inner.shutdown.subscribe();
 
@@ -1025,8 +980,7 @@ impl RendezvousClient {
                 };
                 match session {
                     Ok(sess) => {
-                        epoch += 1;
-                        active_task = self.spawn_session_tasks(sess, epoch);
+                        active_task = self.spawn_session_tasks(sess);
                         break;
                     }
                     Err(e) => {
@@ -1038,7 +992,7 @@ impl RendezvousClient {
     }
 
     fn cleanup_session_state(&self) {
-        self.inner.conn_tx.send_replace(ConnState::Disconnected);
+        self.inner.up.send_replace(false);
         let (pending_reqs, pending_dials, channels) = {
             let mut st = self.inner.state.lock().unwrap();
             st.session = None;
@@ -1131,13 +1085,18 @@ impl RendezvousClient {
                 if let Some(p) = pending {
                     let _ = p.tx.send(Err(why));
                 }
-                let entry = self.inner.state.lock().unwrap().channels.remove(&chan);
-                if let Some(entry) = entry {
-                    entry.closed.store(true, Ordering::Release);
-                    entry.forwarder.abort();
-                }
+                self.drop_channel(chan);
             }
             ServerMsg::Challenge { .. } | ServerMsg::Welcome { .. } => {}
+        }
+    }
+
+    /// Nothing comes over it any more.
+    fn drop_channel(&self, chan: u32) {
+        let entry = self.inner.state.lock().unwrap().channels.remove(&chan);
+        if let Some(e) = entry {
+            e.closed.store(true, Ordering::Release);
+            e.forwarder.abort();
         }
     }
 
@@ -1163,11 +1122,7 @@ impl RendezvousClient {
             return;
         };
         if listener_tx.try_send(link).is_err() {
-            let entry = self.inner.state.lock().unwrap().channels.remove(&chan);
-            if let Some(e) = entry {
-                e.closed.store(true, Ordering::Release);
-                e.forwarder.abort();
-            }
+            self.drop_channel(chan);
             let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
             return;
         }
@@ -1263,11 +1218,7 @@ impl RendezvousClient {
             .hand_over(&in_tx, Bytes::copy_from_slice(payload))
             .await
         {
-            let entry = self.inner.state.lock().unwrap().channels.remove(&chan);
-            if let Some(e) = entry {
-                e.closed.store(true, Ordering::Release);
-                e.forwarder.abort();
-            }
+            self.drop_channel(chan);
             let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
         }
     }
@@ -1328,7 +1279,6 @@ struct AuthedSession {
     via: Option<String>,
     server_peer: PeerId,
     limits: Limits,
-    observed: String,
     turn: Vec<TurnCredential>,
     login: u8,
 }

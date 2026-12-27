@@ -79,7 +79,7 @@ impl Module for Relay {
             path: setup.config_path.clone(),
             identity: identity.clone(),
             pool: pool.clone(),
-            serving: Some(status.clone()),
+            serving: status.clone(),
             node: setup.node.clone(),
             lan: lan.clone(),
             others: setup.others.clone(),
@@ -236,7 +236,7 @@ struct RelayMethods {
     path: Option<PathBuf>,
     identity: Identity,
     pool: Option<RelayPool>,
-    serving: Option<find::ServeStatus>,
+    serving: find::ServeStatus,
     node: NodeSlot,
     lan: Option<LanHandle>,
     others: OthersSlot,
@@ -361,7 +361,7 @@ impl RelayMethods {
             }
             servers.push(entry);
         }
-        let serving = self.serving.as_ref().map(|s| s.snapshot());
+        let serving = self.serving.snapshot();
         Ok(
             json!({ "device": self.identity.peer_id(), "passes": passes, "servers": servers, "serving": serving }),
         )
@@ -425,20 +425,18 @@ impl RelayMethods {
                 }
             }
         }
-        if let Some(serving) = &self.serving {
-            for d in serving.snapshot().discovered {
-                let e = ensure_entry(&mut map, &starred_keys, &d.url);
-                if e.source == "discovered" {
-                    e.source = d.source;
-                }
-                e.access = d.access;
-                if d.peer_id.is_some() {
-                    e.peer_id = d.peer_id;
-                }
-                for g in d.groups {
-                    if !e.groups.contains(&g) {
-                        e.groups.push(g);
-                    }
+        for d in self.serving.snapshot().discovered {
+            let e = ensure_entry(&mut map, &starred_keys, &d.url);
+            if e.source == "discovered" {
+                e.source = d.source;
+            }
+            e.access = d.access;
+            if d.peer_id.is_some() {
+                e.peer_id = d.peer_id;
+            }
+            for g in d.groups {
+                if !e.groups.contains(&g) {
+                    e.groups.push(g);
                 }
             }
         }
@@ -504,10 +502,8 @@ impl RelayMethods {
 
     async fn discover(&self) -> Result<Value> {
         let cfg = self.cfg.read().unwrap().clone();
-        let fallback_status = find::ServeStatus::default();
-        let st = self.serving.as_ref().unwrap_or(&fallback_status);
-        let discovered =
-            find::discover_once(&cfg, &self.identity, self.node.get(), self.lan.as_ref(), st).await;
+        let (node, lan) = (self.node.get(), self.lan.as_ref());
+        let discovered = find::discover_once(&cfg, &self.identity, node, lan, &self.serving).await;
         Ok(json!({ "discovered": discovered }))
     }
 
@@ -778,7 +774,7 @@ mod tests {
             path,
             identity,
             pool: None,
-            serving: None,
+            serving: find::ServeStatus::default(),
             node: NodeSlot::default(),
             lan: None,
             others: OthersSlot::default(),

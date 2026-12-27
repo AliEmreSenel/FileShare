@@ -469,8 +469,6 @@ impl Shared {
             id: share.id,
             others: 0,
             here: 0,
-            got: 0,
-            given: 0,
         }
     }
 }
@@ -590,8 +588,6 @@ impl Transfer {
                     true => 0,
                     false => s.told,
                 },
-                got: s.got,
-                given: s.given,
                 ..shared
             },
         })
@@ -933,7 +929,7 @@ impl State {
 
     fn say_to(&self, who: &PeerId, m: Msg) {
         let mut all = self.sessions(who).iter();
-        if let Some(s) = all.find(|s| s.feats.has(FEAT_SHARES)) {
+        if let Some(s) = all.find(|s| s.feats.is_newer()) {
             s.ctl.send(m);
         }
     }
@@ -1172,9 +1168,7 @@ impl Node {
         let Some(t) = st.transfers.get_mut(own) else {
             return;
         };
-        t.inflight.gives_up(|_, c| theirs.contains(&c.sess));
-        t.hash_inflight
-            .retain(|_, (_, sess, size)| *size == KEPT || !theirs.contains(sess));
+        t.nothing_comes(|on| theirs.contains(&on));
         t.leaves(who, wrong);
     }
 
@@ -1263,7 +1257,7 @@ impl Node {
                 all.of = Some(share.id);
                 all.open |= !t.rec.status.is_final() && t.rec.status != Status::PartDone;
                 let paused = t.rec.paused_local || t.held || t.rec.paused_remote;
-                let shares = |s: &Sess| s.feats.has(FEAT_SHARES);
+                let shares = |s: &Sess| s.feats.is_newer();
                 let there = st.sessions.get(&peer);
                 let there = there.is_some_and(|all| all.iter().any(shares));
                 if there && t.rec.status == Status::Active && !paused {

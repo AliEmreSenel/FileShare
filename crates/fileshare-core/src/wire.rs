@@ -177,8 +177,7 @@ pub enum Msg {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
-    /// Receiver: these chunks are verified and stored (sent in batches to
-    /// peers whose Hello lists "have"). Lets the sender show what really
+    /// Receiver: these chunks are verified and stored (sent in batches). Lets the sender show what really
     /// arrived, not just what it sent.
     Have {
         id: TransferId,
@@ -212,7 +211,7 @@ pub enum Msg {
     },
     /// What a transport says to the same one of the other device, to agree on
     /// a better connection than this (JSON). Sent only to peers whose Hello
-    /// lists "signals".
+    /// lists "0.3".
     Signal {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
@@ -220,13 +219,13 @@ pub enum Msg {
     /// Sender: this file can't be read right now, and may be later. The
     /// receiver gets all others first. Receiver: it has all others. Or, once
     /// the sender waits for those: this is another one, and wanted. Sent only to
-    /// peers whose Hello lists "later".
+    /// peers whose Hello lists "0.3".
     Later {
         id: TransferId,
         file: u32,
     },
     /// Small chunks of a transfer, one after the other in `data`, which `zstd`
-    /// made smaller or not. Sent only to peers whose Hello lists "cuts".
+    /// made smaller or not. Sent only to peers whose Hello lists "0.3".
     Several {
         id: TransferId,
         chunks: Vec<OneOf>,
@@ -237,7 +236,7 @@ pub enum Msg {
     /// About passing on what several are sent (see `Share`). Between those `id`
     /// is the one they have in common, also in `Request`, `Several`,
     /// `GetChunkMap`, `ChunkMap` and `FileFailed`. Sent only to peers whose Hello
-    /// lists "shares".
+    /// lists "0.3".
     Shares {
         id: TransferId,
         what: Sharing,

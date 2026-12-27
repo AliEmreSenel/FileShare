@@ -1308,8 +1308,8 @@ async fn what_was_picked_may_be_gone_for_good() {
     }
 }
 
-/// Its user can stop one that's being prepared, also over a restart. Nothing's
-/// sent if all of it can't be read.
+/// Its user can stop one that's being prepared, or limit it, also over a restart.
+/// Nothing's sent if all of it can't be read.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preparing_can_be_paused() {
@@ -1331,8 +1331,10 @@ async fn preparing_can_be_paused() {
     a.node.resume(id).unwrap();
     wait(&a.node, id, 10, "the same", waits).await;
     a.node.pause(id).unwrap();
+    a.node.set_transfer_rate_limit(id, Some(7_000)).unwrap();
     set(0o644);
     let rests = |t: TransferSummary| {
+        assert_eq!(t.rate_limit, Some(7_000));
         assert!(t.preparing.is_some() && t.paused_local && t.paused_reason.is_none());
         assert!(t.files[0]
             .path
@@ -1345,6 +1347,7 @@ async fn preparing_can_be_paused() {
     a.node.resume(id).unwrap();
     let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
     wait(&b.node, id, 30, "offered", asked).await;
+    assert_eq!(a.node.transfer(&id).unwrap().rate_limit, Some(7_000));
     b.node.accept(id, AcceptOptions::default()).unwrap();
     let done = |t: &TransferSummary| t.status == Status::Completed;
     wait(&b.node, id, 20, "complete", done).await;

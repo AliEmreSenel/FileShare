@@ -1,10 +1,10 @@
 //! Pure ratatui rendering for `fileshare-tui`.
 
 use crate::app::{
-    format_bytes, format_eta, format_speed, qr_lines, App, CodePairState, CodeTab, DeviceRowKind,
+    format_eta, format_speed, qr_lines, App, CodePairState, CodeTab, DeviceRowKind,
     IdentitiesModalState, Modal, OfferModalState, Pane, RelaysModalState, SendFlowState, SendStep,
 };
-use fileshare_cli::format::transfer_state;
+use fileshare_cli::format::{human_bytes, transfer_state};
 use fileshare_core::{store::Status, wire::Role};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -295,8 +295,8 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
                 let line2 = Line::from(vec![Span::raw(format!(
                     "    [{bar}] {:>5.1}%  {}/{}  {}  ETA {}",
                     pct,
-                    format_bytes(t.bytes_done),
-                    format_bytes(t.bytes_total),
+                    human_bytes(t.bytes_done),
+                    human_bytes(t.bytes_total),
                     speed,
                     eta
                 ))]);
@@ -346,8 +346,8 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
             .ratio(ratio)
             .label(format!(
                 "{} / {} ({:.1}%)",
-                format_bytes(t.bytes_done),
-                format_bytes(t.bytes_total),
+                human_bytes(t.bytes_done),
+                human_bytes(t.bytes_total),
                 ratio * 100.0
             ));
         frame.render_widget(gauge, dchunks[0]);
@@ -479,8 +479,8 @@ fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
             "Selected:    {} / {} files ({} / {})",
             m.selected_indices().len(),
             m.transfer.file_count(),
-            format_bytes(m.selected_bytes()),
-            format_bytes(m.transfer.bytes_total),
+            human_bytes(m.selected_bytes()),
+            human_bytes(m.transfer.bytes_total),
         )),
     ];
     frame.render_widget(Paragraph::new(info_lines), parts[0]);
@@ -519,7 +519,7 @@ fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
             let l1 = Line::from(format!(
                 "{cursor} {box_str} {}  ({})  blake3:{hash_pfx}…",
                 f.path,
-                format_bytes(f.size)
+                human_bytes(f.size)
             ));
             let l2 = Line::from(Span::styled(
                 format!("      -> {dest}"),
@@ -623,7 +623,7 @@ fn render_send_modal(frame: &mut Frame, app: &App, s: &SendFlowState) {
             let sz = if e.is_dir {
                 "".into()
             } else {
-                format!(" ({})", format_bytes(e.size))
+                format!(" ({})", human_bytes(e.size))
             };
             let cursor = if i == s.file_cursor && s.step == SendStep::PickFiles {
                 "▸"
