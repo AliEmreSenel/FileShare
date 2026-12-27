@@ -23,21 +23,21 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `transfers.set_priority` | `{id, files: [u32], priority}` | `true`; `"high"`, `"normal"`, `"low"` or `"skip"` |
 | `transfers.allow_metered` | `{id, allow}` | `true`; lets one transfer use a metered network |
 | `activity.get` | `{seconds?}` | `ActivitySnapshot` (network and disk rates) |
-| `send` | `{to: peer id or handle or code, paths: [abs path], message?, from_identity?, modules?: [id], share?}` | `{id}`; `modules` are those that may change what's sent, instead of the ones that always do. `share` (`{id, with}`) is for those who are sent the same: [`groups.send`](#groups) sets it |
+| `send` | `{to: peer id, handle, name, code or link, paths: [abs path], message?, from_identity?, modules?: [id], share?}` | `{id}`; `modules` are those that may change what's sent, instead of the ones that always do. `share` (`{id, with}`) is for those who are sent the same: [`groups.send`](#groups) sets it |
 | `accept` | `{id, files?: [u32], dest_dir?}` | `true` |
 | `reject` | `{id, reason?}` | `true` |
 | `pause` / `resume` | `{id}` | `true` |
 | `retry` | `{id}` | `true`; one that was declined or cancelled is sent again as a new one, with what was picked then |
 | `cancel` | `{id, reason?}` | `true` |
 | `remove` | `{id}` | `true` |
-| `peers.list` | – | `[PeerEntry]` (includes blocked devices, `blocked: true`). `added: false` are those the user has done nothing about: they only connected, or offered something that wasn't taken |
+| `peers.list` | – | `[PeerEntry]` (includes blocked devices, `blocked: true`). `added: false` are those the user has done nothing about: they only connected, or offered something that wasn't taken. A `name` ends with the start of the ID in brackets if someone the user is surer of is called the same |
 | `peers.update` | `{peer, name?, verified?, auto_accept?, asks?, dest_dir?, preferred_identity?, limits?}` | `true`. `auto_accept: true` needs a verified device (`InvalidParams` otherwise), `asks` is never to accept without asking; `verified: false` turns the one off and the other on. Both are what was said about this device alone: [`people.list`](#people) tells whose files are taken in the end, and `people.accept` changes that |
 | `peers.add` | `{peer, addresses: [addr], name?}` | `true` |
 | `peers.remove` | `{peer}` | `true`; forgets the device, its name, trust and settings (it can reach us again as a new device) |
 | `peers.block` | `{peer, blocked?}` (default `true`) | `true`; a blocked device can't connect, send offers or mailbox deliveries; blocking drops its trust and auto-accept and closes its sessions |
 | `peers.nearby` | – | `[PeerRecord]` |
 | `code.create` | `{ttl_secs?}` | `{code, qr_uri}`; one device can pair with it |
-| `code.pair` | `{code}` | `{peer}` |
+| `code.pair` | `{code}` | `{peer}`; a link, also one with a code in it, is as good as with `link.open` |
 | `code.revoke` | `{code}` | `true`; withdraws an unused code |
 | `qr.mine` | – | `{uri}`: `fileshare://peer/<peer id>?a=<addr>&a=...&n=<name>` |
 | `qr.import` | `{uri}` | `{peer}`, verified: only for what the user's own camera saw |
@@ -103,7 +103,7 @@ what `send` takes: a peer id, or a module's `to`.
 
 | method | params | result |
 | --- | --- | --- |
-| `people.list` | – | `[{name?, accepts, ways: [{to, name?, sure}]}]`: everyone who can be sent to now, with all ways to them. The first is the one to use. If they're `accepts`, files that come by a way that's `sure` are taken without asking |
+| `people.list` | – | `[{name?, plain?, accepts, ways: [{to, name?, sure}]}]`: everyone who can be sent to now, with all ways to them. `plain` is the name without the start of the ID, where it has that because another one is called the same. The first is the one to use. If they're `accepts`, files that come by a way that's `sure` are taken without asking |
 | `people.join` | `{ways: [way]}` | `true`; they're one person, with everything that leads to the same as any of them, and reached the first way. With one of someone's ways it's the one to use from now on |
 | `people.split` | `{way}` | `true`; it's a person of its own, whatever a module says, and isn't sure for the other one's sake |
 | `people.accept` | `{way, accept}` | `true`; take their files without asking, or ask. It's for the person, with all ways to them |
@@ -117,7 +117,9 @@ contact has it there too, of whom it's switched off.
 Who is known by a device that runs FileShare is still reached there when a module
 names it: another way comes first once the user says so (`people.join`). A person
 goes by the name the user gave to one of their devices, or else a module's. All
-transfers have it as `peer_name`, and `send` takes it as `to` if it's only one's.
+transfers have it as `peer_name`, and `send` takes it as `to`, with or without the
+start of the ID, if it's only one's, or only one of them was verified.
+`groups_changed` also tells that something here did.
 
 ## Groups
 

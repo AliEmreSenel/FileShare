@@ -18,8 +18,8 @@ use crate::{
     commands::{AppState, BackendService},
 };
 use fileshare_app::BackendMode;
-use fileshare_core::{engine::Event, manifest::TransferId, store::Status};
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use fileshare_core::{engine::Event, store::Status};
+use std::{path::PathBuf, sync::Arc};
 use tauri::{Emitter, Manager};
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_notification::NotificationExt;
@@ -181,7 +181,6 @@ fn spawn_event_stream(
         };
 
         // Groups whose question may still be on screen.
-        let mut invited = HashSet::new();
         let mut news = fileshare_daemon::notify::News::default();
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let mut tray_says = String::new();
@@ -229,15 +228,11 @@ fn spawn_event_stream(
                     if matches!(ev, Event::Missed | Event::GroupsChanged) {
                         let all = fileshare_ipc::Group::all(&**service.backend()).await;
                         let all = all.unwrap_or_default();
-                        let asked = news.asked(&all).into_iter();
-                        for g in asked.filter(|_| service.should_notify_offer()) {
-                            invited.extend(offer_notice::invite(&app, g));
+                        let (new, over) = news.asked(&all);
+                        for g in new.into_iter().filter(|_| service.should_notify_offer()) {
+                            offer_notice::invite(&app, g);
                         }
-                        let asks = |id: &TransferId| {
-                            let id = id.to_string();
-                            all.iter().any(|g| g.asks && g.to.contains(&id))
-                        };
-                        for id in invited.extract_if(|id| !asks(id)) {
+                        for id in over {
                             offer_notice::clear(&app, &id);
                         }
                     }

@@ -87,8 +87,10 @@ pub(super) struct Found {
     pub within: bool,
     /// Files that aren't in their place yet.
     pub parts: BTreeSet<u32>,
-    /// Those that were, and aren't any more.
+    /// Those that were, and aren't any more. It's only looked at if they go on
+    /// `without` what's away.
     pub moved: Vec<u32>,
+    pub without: bool,
 }
 
 /// What a file is called until it has its place. All parts of a transfer have
@@ -101,16 +103,22 @@ pub(super) fn part_name(nth: u32, file: u32) -> String {
 }
 
 impl Found {
-    /// What's there of the `nth` part, and whether these are still in their
-    /// places.
-    pub fn at(drives: &Drives, (staging, nth): (&Path, u32), placed: Vec<(u32, PathBuf)>) -> Self {
+    /// What's there of the `nth` part, and whether those that were `placed` are
+    /// still there, if that matters.
+    pub fn at(
+        drives: &Drives,
+        (staging, nth): (&Path, u32),
+        placed: Option<Vec<(u32, PathBuf)>>,
+    ) -> Self {
         #[cfg(all(test, target_os = "linux"))]
         super::disk::waits();
         let within = || {
             let there = |dir: &Path| dir.exists() && drives.away(dir).is_none();
             staging.parent().is_some_and(there)
         };
-        let moved = placed.into_iter().filter(|(_, at)| !at.exists());
+        let without = placed.is_some();
+        let placed = placed.into_iter().flatten();
+        let moved = placed.filter(|(_, at)| !at.exists());
         let moved = moved.map(|(f, _)| f).collect();
         let all = std::fs::read_dir(staging).and_then(|all| {
             // Nothing if only some of them can be seen.
@@ -122,10 +130,11 @@ impl Found {
             let file = file.parse::<u32>().ok()?;
             (part_name(nth, file) == name).then_some(file)
         };
-        match all {
+        let found = match all {
             Err(_) => Self {
                 within: within(),
                 moved,
+                without,
                 ..Self::default()
             },
             Ok(all) => Self {
@@ -133,8 +142,12 @@ impl Found {
                 within: true,
                 parts: all.iter().filter_map(|e| part(e.to_str()?)).collect(),
                 moved,
+                without,
             },
-        }
+        };
+        #[cfg(all(test, target_os = "linux"))]
+        super::disk::waits();
+        found
     }
 }
 
@@ -271,6 +284,13 @@ impl Staged {
         }
     }
 
+    /// Have the volume it's on start with what was written to it.
+    fn hand_over(&self, file: &File, volume: &Volume) -> io::Result<()> {
+        #[cfg(all(test, target_os = "linux"))]
+        super::disk::handed_over(&self.at)?;
+        volume.takes(file)
+    }
+
     fn sync(&self, file: &File) -> io::Result<()> {
         file.sync_data()?;
         #[cfg(all(test, target_os = "linux"))]
@@ -325,9 +345,10 @@ pub(super) struct Unsafe {
     /// What they were written to, or something new if that was closed.
     pub to: Arc<Staged>,
     pub chunks: Vec<Span>,
-    /// Some were written to it before it was closed and opened again. If the
-    /// disk failed them it may never say so: they have to be read.
-    pub again: bool,
+    /// Some were written to it before it was closed and opened again, or the disk
+    /// has already said that something's wrong. If it failed them it may never say
+    /// so: they have to be read.
+    pub again: AtomicBool,
     /// This says so, whichever of them it was.
     pub volume: Option<Arc<Volume>>,
     /// All of it is here, and this is how long it is.
@@ -407,7 +428,7 @@ impl Unsafe {
                 return Ok(bad);
             }
             self.to.sync(file)?;
-            if self.again {
+            if self.again.load(Ordering::SeqCst) {
                 let mut buf = Vec::new();
                 // If it can't be read now it's not here either.
                 let is_in = |c: &Span, buf: &mut _| c.is_in(file, buf).unwrap_or(false);
@@ -441,8 +462,10 @@ fn are_safe(all: &[&Unsafe]) -> bool {
         return false;
     };
     let there = fsio::at_once(all, |of| {
-        let takes = |file: &File| of.look(file).and_then(|()| volume.takes(file));
-        of.is_nothing() || of.to.once(takes).is_ok()
+        let takes = |file: &File| of.look(file).and_then(|()| of.to.hand_over(file, volume));
+        let takes = of.is_nothing() || of.to.once(takes).is_ok();
+        of.again.fetch_or(!takes, Ordering::SeqCst);
+        takes
     });
     // Some file systems don't have the disk itself write what it holds back: that's
     // only done for a file.

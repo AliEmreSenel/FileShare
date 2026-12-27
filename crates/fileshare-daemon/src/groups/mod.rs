@@ -239,7 +239,10 @@ impl Groups {
             _ => Some(calls.to_string()),
         };
         let person = |to: String, calls: &Option<String>, shares, unheard| GroupPerson {
-            name: (self.people.name(&to)).or_else(|| called(&to, calls.as_deref()?)),
+            name: {
+                let calls = calls.as_deref().and_then(|calls| called(&to, calls));
+                self.people.name(&to, calls.as_deref()).or(calls)
+            },
             to,
             shares,
             unheard,
@@ -282,7 +285,8 @@ impl Groups {
                 asks: g.yes.is_none(),
                 people: people
                     .map(|(p, calls)| GroupPerson {
-                        new: g.is_new(p),
+                        // Who's blocked isn't sent anything.
+                        new: g.is_new(p) && !self.is_blocked(p),
                         ..person(p.to_string(), calls, Some(true), false)
                     })
                     .collect(),
@@ -307,9 +311,9 @@ impl Groups {
             (None, _) => return Err(IpcError::NotFound("There's no such group.".into())),
         };
         drop(all);
-        let id = g.to.trim_start_matches(Group::SCHEME).split('/').next();
-        let id = id.and_then(|id| id.parse().ok());
-        let new = id.map(|id| self.change(|book| book.newcomers(id, g.me)));
+        let new = g
+            .id()
+            .map(|id| self.change(|book| book.newcomers(id, g.me)));
         let new = new.transpose()?.unwrap_or_default();
         let maker = g.owner.as_ref().and_then(|p| p.name.clone());
         let mut people: Vec<_> = g.owner.into_iter().chain(g.people).collect();
@@ -415,6 +419,7 @@ impl MethodHandler for Groups {
             there.ok_or_else(|| wrong("There's no such group."))
         };
         let now = now_secs();
+        self.people.look_again().await;
         match method {
             "groups.list" => return Ok(serde_json::to_value(self.list())?),
             "groups.send" => return Ok(serde_json::to_value(self.send(params(p)?).await?)?),

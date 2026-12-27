@@ -373,6 +373,9 @@ enum Do {
     /// The receiver's disk can't write any more, also what it was given since
     /// it was last asked to keep it. Or it can again.
     DiskFails,
+    /// It loses what's in the next file that it's to write, and only says so to who
+    /// has it do that. Or it won't.
+    DiskDrops,
     /// It's on mobile data now, or no longer, and waits for something better.
     Metered(Who),
     /// The last file to send disappears, or is back.
@@ -600,6 +603,9 @@ const AMID: &[Do] = &[
     Do::Quit(To),
 ];
 
+/// Where received files can be; the last is a drive that isn't there.
+const PLACES_OF_FILES: [&str; 3] = ["taken", "got", "away"];
+
 /// What was received.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Got {
@@ -640,7 +646,7 @@ fn asks(node: &Node) -> Vec<TransferId> {
     asks.map(|t| t.rec.id).collect()
 }
 
-fn got(at: &Path, sent: &[usize], without: bool) -> Got {
+fn got(at: &Path, dirs: &[&str], sent: &[usize], without: bool) -> Got {
     let mut got = Got::default();
     let sent: Vec<_> = sent
         .iter()
@@ -649,7 +655,7 @@ fn got(at: &Path, sent: &[usize], without: bool) -> Got {
         .collect();
     let mut here = vec![false; sent.len()];
     let mut twice = vec![false; sent.len()];
-    for dir in ["taken", "got", "away"] {
+    for &dir in dirs {
         // It may be on both drives.
         if dir == "away" {
             twice.fill(false);
@@ -908,7 +914,7 @@ impl Device {
 
     /// What's in the folder for received files, when these were `sent`.
     fn got(&self, sent: &[usize], without: bool) -> Got {
-        got(&self.dir, sent, without)
+        got(&self.dir, &PLACES_OF_FILES, sent, without)
     }
 
     /// Forget what makes no difference any more.
@@ -1730,7 +1736,7 @@ impl World {
         self.drive = has(&[Do::Unplug, Do::Unmount]);
         self.share = has(&[Do::Share]);
         self.off = has(&[Do::Off(From), Do::Off(To)]);
-        let bad = has(&[Do::DiskFails, Do::DiskFull, Do::Bar]);
+        let bad = has(&[Do::DiskFails, Do::DiskDrops, Do::DiskFull, Do::Bar]);
         let bad = bad || has(&[Do::During(0, 0, &Do::Quit(To))]);
         self.one = has(&[Do::Lock, Do::Bar, Do::File, Do::Broken]);
         self.bars = has(&[Do::Lock, Do::Bar]) && (bad || self.drive || self.swept || self.cuts);
@@ -2011,6 +2017,15 @@ impl World {
         self.to.tidy();
         self.ghost.without |= self.to.goes_without() || unplugged && what == Do::Resume(To);
         self.got = self.to.got(&self.sizes, self.ghost.without);
+        let done = |v: &Option<View>| v.as_ref().is_some_and(|v| v.status == Status::Completed);
+        let anew = self.to.unplugged() && self.to.dir.join("got").exists() && !self.to.is_empty();
+        if anew && !self.sends.parts && !done(&before.to) {
+            // Going on without a drive means that nothing is only there, but for
+            // earlier parts.
+            let here = got(&self.to.dir, &PLACES_OF_FILES[..2], &self.sizes, true);
+            let is = !done(&self.seen().to) || here.files == self.got.files;
+            assert!(is, "some of it is only on the drive: {:?}", self.did);
+        }
         let ends = matches!(what, Do::Quit(To) | Do::TurnOff(To));
         if ends && !dead && !trouble && !has_lost && !self.swept {
             let (was, is) = (here, self.to.here());
@@ -2054,7 +2069,10 @@ impl World {
             let away = away || unsaved || self.ghost.lost;
             // It may have been when it was looked at.
             let away = away || self.slow && self.drive;
-            let is = away || !why.contains("isn't there");
+            let is = away
+                || !["isn't there", "keeps disappearing"]
+                    .iter()
+                    .any(|s| why.contains(s));
             assert!(is, "{why:?} after {:?}", self.did);
             let full = trouble || self.to.trouble() || !why.contains("Not enough");
             assert!(full, "{why:?} after {:?}", self.did);
@@ -2299,7 +2317,8 @@ impl World {
                         let (dir, sizes) = (self.to.dir.clone(), self.sizes.clone());
                         let (there, without) = (self.there.clone(), self.ghost.without);
                         Box::new(move || {
-                            *there.lock().unwrap() = Some(got(&dir, &sizes, without).files);
+                            let is = got(&dir, &PLACES_OF_FILES, &sizes, without);
+                            *there.lock().unwrap() = Some(is.files);
                             _ = ask(&node, id, what);
                         })
                     }
@@ -2321,6 +2340,7 @@ impl World {
                 self.crash(who);
             }
             Do::DiskFails => disk::fail(&self.to.dir),
+            Do::DiskDrops => disk::drop_next(&self.to.dir),
             Do::Lock => {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = if self.locked() { 0o600 } else { 0 };
@@ -2519,7 +2539,8 @@ impl World {
             Do::Swept(true) => self.to.staging().is_some(),
             Do::Swept(false) => self.to.part().is_some(),
             Do::Crash(_) | Do::Off(_) | Do::Quit(_) | Do::Metered(_) | Do::Mail | Do::Drive => true,
-            Do::PowerCut(_) | Do::TurnOff(_) | Do::DiskFails | Do::Lock | Do::Bar => true,
+            Do::PowerCut(_) | Do::TurnOff(_) | Do::DiskFails | Do::DiskDrops => true,
+            Do::Lock | Do::Bar => true,
             Do::File | Do::Files | Do::Broken => !self.away(),
             Do::Share => true,
             Do::Another => self.gone() && !self.away() && self.from.waits(&self.id),
@@ -3100,6 +3121,30 @@ fn explore_together(sizes: &[usize], what: &[Do]) {
         ..Default::default()
     };
     explore_over(false, sends, sizes, what);
+}
+
+/// Go on until it's `there`, if nothing goes wrong.
+fn go_on(world: &mut World, there: impl Fn(&World) -> bool) {
+    let from = world.did.len();
+    while !there(world) {
+        assert!(
+            world.did.len() < from + 100,
+            "it doesn't get there: {:?}",
+            world.did
+        );
+        let seen = world.seen();
+        let asks = |v: &View| v.status == Status::AwaitingDecision;
+        let next = match seen.on_the_way[0] {
+            _ if seen.to.as_ref().is_some_and(asks) => Do::Accept,
+            _ if seen.busy > 0 => Do::Disk(0),
+            _ if !world.to.asks().is_empty() => Do::Resume(To),
+            None => Do::Join(0),
+            Some((_, 1..)) => Do::Hear(0, To),
+            Some((1.., _)) => Do::Hear(0, From),
+            Some(_) => Do::Wait,
+        };
+        world.act(Step(next, None));
+    }
 }
 
 fn explore_over(two: bool, sends: impl Into<Sends>, sizes: &[usize], what: &[Do]) {
@@ -3826,6 +3871,66 @@ fn a_question_in_the_middle_stays() {
     }
 }
 
+/// The folder is looked at while something of it changes: what was found then
+/// says nothing any more.
+#[test]
+fn an_older_look() {
+    let is = |w: &World, what: &str| w.to.busy().iter().position(|job| job.contains(what));
+    let done = |w: &World| {
+        let to = w.to.view(&w.id);
+        to.is_some_and(|v| v.status == Status::Completed) && w.to.busy().is_empty()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let new = |name: String, what| {
+        let mut world = World::new(tmp.path().join(name), &[SMALL; 2], false);
+        world.prepare(false, &[Do::Disk(0), what]);
+        // They finish together, unless time passes in between.
+        go_on(&mut world, |w| {
+            w.to.here().len() == 1 && w.to.busy().is_empty()
+        });
+        world.act(Step(Do::Wait, None));
+        world
+    };
+    for place in 0..=PLACES {
+        // The first is moved to its place, after the second couldn't be written.
+        let mut world = new(format!("moved {place}"), Do::DiskFails);
+        go_on(&mut world, |w| is(w, "Move {").is_some());
+        world.act(Step(Do::Hear(0, From), None));
+        world.act(Step(Do::DiskFails, None));
+        for what in ["\"write\"", "\"wrote\""] {
+            let next = is(&world, what).unwrap();
+            world.act(Step(Do::Disk(next), None));
+        }
+        world.act(Step(Do::DiskFails, None));
+        assert_eq!(
+            (is(&world, "Move {"), is(&world, "\"look\"")),
+            (Some(0), Some(1))
+        );
+        world.act(Step(Do::During(1, place, &Do::Disk(0)), None));
+        if let Some(next) = is(&world, "\"moved\"") {
+            world.act(Step(Do::Disk(next), None));
+        }
+        go_on(&mut world, done);
+        assert!(
+            world.got.files == 2 && !world.got.wrong,
+            "{place}: {:?}",
+            world.got
+        );
+
+        // Its user goes on without the drive that the first is on.
+        let mut world = new(format!("without {place}"), Do::Unplug);
+        go_on(&mut world, |w| w.got.files == 1 && w.to.busy().is_empty());
+        world.act(Step(Do::Unplug, None));
+        go_on(&mut world, |w| {
+            w.to.waits(&w.id) && is(w, "\"look\"").is_some()
+        });
+        let look = is(&world, "\"look\"").unwrap();
+        world.act(Step(Do::During(look, place, &Do::Resume(To)), None));
+        // What was there comes again, or it says that it isn't there.
+        go_on(&mut world, done);
+    }
+}
+
 /// Everything else goes on while the disk hangs, whatever it's doing.
 #[test]
 fn a_disk_that_hangs() {
@@ -4400,6 +4505,8 @@ fn a_bad_disk_for_many() {
     explore(&[SMALL, 0, LARGE], &[Accept, DiskFails, PowerCut(To)]);
     explore(&[LARGE, SMALL], &[Accept, DiskFails, Resume(To)]);
     explore(&many, &[Accept, DiskFull, Resume(To)]);
+    explore(&many, &[Accept, DiskDrops, Resume(To)]);
+    explore_together(&[SMALL, LARGE], &[Accept, DiskDrops, PowerCut(To)]);
 }
 
 /// And while it does, anything else goes on.

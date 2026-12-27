@@ -106,13 +106,12 @@ pub fn tell(app: &AppHandle, Note { id, title, body }: Note) {
     }
 }
 
-/// The user is asked to be in a group. What to [`clear`] once that's answered.
-pub fn invite(app: &AppHandle, g: &Group) -> Option<TransferId> {
-    let id = g.to.strip_prefix(Group::SCHEME)?.split('/').next()?;
-    let id = id.parse().ok()?;
-    let (title, body) = group_text(g);
-    tell(app, Note { id, title, body });
-    Some(id)
+/// The user is asked to be in a group, until that's answered: see [`clear`].
+pub fn invite(app: &AppHandle, g: &Group) {
+    if let Some(id) = g.id() {
+        let (title, body) = group_text(g);
+        tell(app, Note { id, title, body });
+    }
 }
 
 /// The offer was answered (here or in the app): its notification goes.

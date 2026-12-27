@@ -366,6 +366,9 @@ export type ModuleWords = Record<'types' | 'capabilities' | 'needs', { name: str
 /** Someone who can be sent to, as the service has them (`people.list`). */
 export interface Known {
   name?: string;
+  /** The same without what tells them from others who are called that, if there
+   * are any. */
+  plain?: string;
   /** Their files are taken without asking, from the ways that are `sure`. */
   accepts: boolean;
   /** All that lead to them: the first is the one to use. */
@@ -406,6 +409,8 @@ export interface Person {
   way: string;
   kind: 'device' | 'nearby' | 'module' | 'group';
   name: string;
+  /** See `Known`. */
+  plain?: string;
   online: boolean;
   verified: boolean;
   peer?: PeerEntry;

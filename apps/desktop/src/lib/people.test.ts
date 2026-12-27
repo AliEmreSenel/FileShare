@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isKeyed, named, nameOf, networks, personOf, seedOf, through, together, wayLabel } from './people';
+import { isKeyed, named, nameFor, nameOf, networks, personOf, seedOf, through, together, wayLabel } from './people';
 import type { Known, Module, PeerEntry, Person, TransferSummary } from './types';
 
 const device = (way: string, name: string, o: Partial<Person> = {}, nickname = false): Person => ({
@@ -52,6 +52,20 @@ describe('people', () => {
     expect(nameOf([ann, phone, tablet])).toBe('k2');
     expect(nameOf([other, phone])).toBe('k1');
     expect(nameOf([ann])).toBeNull();
+  });
+
+  it('tells people of one name apart, but never calls them that', () => {
+    const [mine, other] = together([device('k1', 'Bob'), device('k2', 'Bob')], [
+      { name: 'Bob (1a2b)', plain: 'Bob', accepts: false, ways: [{ to: 'k1', sure: true }] },
+      { name: 'Bob (9f3c)', plain: 'Bob', accepts: false, ways: [{ to: 'k2', sure: true }] },
+    ]);
+    expect([mine.name, other.name]).toEqual(['Bob (1a2b)', 'Bob (9f3c)']);
+    // They're one person: nobody else is called Bob by then.
+    const ways = [mine, other].map((p) => ({ to: p.way, sure: true }));
+    expect(nameFor(mine, { name: 'Bob', accepts: false, ways })).toBeNull();
+    expect(nameFor(mine, { name: 'Bob (1a2b)', plain: 'Bob', accepts: false, ways })).toBeNull();
+    expect(nameFor(mine, { name: 'Robert', accepts: false, ways })).toBe('Bob');
+    expect(nameFor(phone, { name: 'Ann', accepts: false, ways })).toBe('sftic4');
   });
 
   it('keeps who someone is when they are reached another way', () => {

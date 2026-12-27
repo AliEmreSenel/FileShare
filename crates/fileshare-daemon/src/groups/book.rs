@@ -102,6 +102,7 @@ pub(super) struct Theirs {
     pub yes: Option<bool>,
     heard: u64,
     /// Who was in it when the user joined, or was last told who's new.
+    #[serde(default)]
     seen: Vec<PeerId>,
     /// When the user, or whoever asked them, last said something.
     at: u64,

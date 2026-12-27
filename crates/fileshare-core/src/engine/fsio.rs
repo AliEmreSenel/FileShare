@@ -176,8 +176,11 @@ pub fn near(from: &Path, to: &Path) -> PathBuf {
     to.with_file_name(near)
 }
 
-/// A bit at a time, unless it's `over`.
+/// A bit at a time, unless it's `over`. One after the other: that's what disks
+/// are best at, and it takes no more room than it has to.
 fn copy(from: &Path, to: &Path, over: &dyn Fn() -> bool) -> io::Result<()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let (from, mut to) = (File::open(from)?, File::create(to)?);
     while io::copy(&mut (&from).take(64 << 20), &mut to)? > 0 {
         if over() {
@@ -227,8 +230,7 @@ pub fn at_once<T: Sync, R: Send>(all: &[T], it: impl Fn(&T) -> R + Sync) -> Vec<
 }
 
 /// Do `it` with each: many at once if the first shows that each waits for a
-/// server, on a network drive. Not if it's quicker than a thread, or takes long:
-/// then there's much to copy, best one after the other.
+/// server, on a network drive. Not if it's quicker than a thread, or takes long.
 pub fn as_it_waits<T: Sync, R: Send>(all: &[T], it: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let Some((first, rest)) = all.split_first() else {
         return Vec::new();

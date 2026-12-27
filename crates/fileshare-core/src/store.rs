@@ -553,7 +553,8 @@ pub struct PeerEntry {
     #[serde(deserialize_with = "good_addresses")]
     pub addresses: Vec<Address>,
     pub last_seen: u64,
-    /// The user added it, or dealt with it. None in what older versions saved.
+    /// The user added it, or dealt with it. None in what older versions saved,
+    /// which listed everyone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added: Option<bool>,
     /// Refuse every connection, offer and mailbox delivery from this device.

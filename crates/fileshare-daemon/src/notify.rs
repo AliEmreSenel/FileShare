@@ -11,6 +11,7 @@ use fileshare_core::{
     manifest::TransferId,
     store::Status,
     wire::Role,
+    PeerId,
 };
 use fileshare_ipc::Group;
 use std::{
@@ -91,7 +92,10 @@ fn to_group(t: &TransferSummary) -> Option<TransferId> {
 
 /// How everyone in a group is getting on with what's sent to it.
 #[derive(Default)]
-struct Groups(HashMap<TransferId, HashMap<TransferId, (String, How)>>);
+struct Groups(HashMap<TransferId, HashMap<TransferId, One>>);
+
+/// Who it is, how that's going, and whether it's still listed.
+type One = (String, How, bool);
 
 #[derive(PartialEq)]
 enum How {
@@ -111,19 +115,20 @@ impl Groups {
             _ => How::Going,
         };
         let all = self.0.entry(group).or_default();
-        all.insert(t.id, (who(t), how));
+        all.insert(t.id, (who(t), how, true));
     }
 
+    /// They still count as long as any other one is listed.
     fn forget(&mut self, id: &TransferId) {
         self.0.retain(|_, all| {
-            all.remove(id);
-            !all.is_empty()
+            all.entry(*id).and_modify(|one| one.2 = false);
+            all.values().any(|one| one.2)
         });
     }
 
     fn others(&self, t: &TransferSummary) -> impl Iterator<Item = (&TransferId, &How)> {
         let (all, me) = (to_group(t).and_then(|g| self.0.get(&g)), t.id);
-        let all = all.into_iter().flatten().map(|(id, (_, how))| (id, how));
+        let all = all.into_iter().flatten().map(|(id, (_, how, _))| (id, how));
         all.filter(move |(id, _)| **id != me)
     }
 
@@ -140,7 +145,7 @@ impl Groups {
         let Some(all) = all.filter(|all| all.len() > 1) else {
             return Some(one);
         };
-        let got = all.values().filter(|(_, how)| *how == How::Got).count();
+        let got = all.values().filter(|one| one.1 == How::Got).count();
         if got == 0 {
             return Some(one);
         }
@@ -148,8 +153,8 @@ impl Groups {
             true => format!("Sent to all {got} people"),
             false => format!("Sent to {got} of {} people", all.len()),
         };
-        let not = all.values().filter(|(_, how)| *how == How::Not);
-        let mut not: Vec<_> = not.map(|(who, _)| who.as_str()).collect();
+        let not = all.values().filter(|one| one.1 == How::Not);
+        let mut not: Vec<_> = not.map(|one| one.0.as_str()).collect();
         not.sort_unstable();
         let not = match not.is_empty() {
             true => String::new(),
@@ -201,8 +206,8 @@ pub struct News {
     offers: HashSet<TransferId>,
     sent: Groups,
     begun: bool,
-    /// Groups the user was asked about, once that's known.
-    asked: Option<HashSet<String>>,
+    /// Groups the user was asked about, and as whom, once that's known.
+    asked: Option<HashSet<(TransferId, PeerId)>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -263,14 +268,19 @@ impl News {
         self.sent.forget(id);
     }
 
-    /// Which of these the user hasn't been told yet that they're asked about.
-    pub fn asked<'a>(&mut self, all: &'a [Group]) -> Vec<&'a Group> {
+    /// Which of these the user hasn't been told yet that they're asked about, and
+    /// which they no longer are.
+    pub fn asked<'a>(&mut self, all: &'a [Group]) -> (Vec<&'a Group>, Vec<TransferId>) {
         let asks = all.iter().filter(|g| g.asks);
-        let now: HashSet<_> = asks.clone().map(|g| g.to.clone()).collect();
-        let was = self.asked.replace(now);
-        was.map_or(Vec::new(), |was| {
-            asks.filter(|g| !was.contains(&g.to)).collect()
-        })
+        let asks: HashMap<_, _> = asks.filter_map(|g| Some(((g.id()?, g.me), g))).collect();
+        let now: HashSet<_> = asks.keys().copied().collect();
+        let Some(was) = self.asked.replace(now) else {
+            return Default::default();
+        };
+        let new = asks.iter().filter(|(which, _)| !was.contains(which));
+        let ids: HashSet<_> = asks.keys().map(|(id, _)| *id).collect();
+        let over = was.iter().map(|(id, _)| *id).filter(|id| !ids.contains(id));
+        (new.map(|(_, g)| *g).collect(), over.collect())
     }
 
     /// If there's something new.
@@ -1329,10 +1339,9 @@ mod tests {
         let mut all = [0, 1, 2].map(one);
         let mut news = News::default();
         assert!(all.iter().all(|t| news.of(t).is_none()));
-        let mut told = |t: &TransferSummary| news.of(t).map(|n| (n.id, n.title, n.body));
         for (t, says) in all.iter_mut().zip([true, false, false]) {
             t.paused_reason = Some("a.txt was moved".into());
-            assert_eq!(told(t).is_some(), says);
+            assert_eq!(news.of(t).is_some(), says);
         }
         let ends = [
             (Status::Completed, "Sent to 1 of 3 people", "0 files · 0 B"),
@@ -1349,8 +1358,39 @@ mod tests {
         ];
         for (t, (how, title, body)) in all.iter_mut().zip(ends) {
             (t.status, t.paused_reason) = (how, None);
-            assert_eq!(told(t), Some((share, title.into(), body.into())));
+            let note = news.of(t).map(|n| (n.id, n.title, n.body));
+            assert_eq!(note, Some((share, title.into(), body.into())));
+            // Those off the list count, as long as there are others.
+            news.removed(&t.id);
         }
+        assert!(news.sent.0.is_empty());
+    }
+
+    /// The user is told once that they're asked, by whichever address, and it's
+    /// known when they no longer are.
+    #[test]
+    fn whoever_is_asked_into_a_group_is_told_once() {
+        let id = TransferId([5; 16]);
+        let group = |n: u8, to: String| Group {
+            to,
+            name: "Film".into(),
+            me: PeerId([n; 32]),
+            owner: None,
+            asks: true,
+            people: Vec::new(),
+        };
+        let one = |n| group(n, format!("group://{id}/{n}"));
+        let alone = [group(1, format!("group://{id}"))];
+        let mut news = News::default();
+        let mut asked = |all: &[Group]| {
+            let (new, over) = news.asked(all);
+            (new.iter().map(|g| g.me).collect::<Vec<_>>(), over)
+        };
+        assert_eq!(asked(&[]), (vec![], vec![]));
+        assert_eq!(asked(&alone), (vec![PeerId([1; 32])], vec![]));
+        assert_eq!(asked(&[one(1), one(2)]), (vec![PeerId([2; 32])], vec![]));
+        assert_eq!(asked(&alone), (vec![], vec![]));
+        assert_eq!(asked(&[]), (vec![], vec![id]));
     }
 
     /// Nothing is told of what was so when the app started, and all of what

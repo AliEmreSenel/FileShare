@@ -12,7 +12,7 @@ use fileshare_core::{
     discovery::{Discovery, DiscoverySet, PeerRecord},
     engine::{AcceptOptions, Event, Node, SendOptions, TransferMap, TransferSummary},
     id::PeerId,
-    manifest::TransferId,
+    manifest::{without_mark, TransferId},
     store::PeerEntry,
     transport::Address,
     Error as CoreError,
@@ -147,8 +147,11 @@ pub trait IdentityBackend: Send + Sync + 'static {
 #[async_trait]
 pub trait Who: Send + Sync + 'static {
     /// What the user knows them as who are there: at a device's key, or a
-    /// module's address.
-    fn name(&self, at: &str) -> Option<String>;
+    /// module's address. Or what to show someone as who isn't known, and `calls`
+    /// themselves like someone who is.
+    fn name(&self, at: &str, calls: Option<&str>) -> Option<String>;
+    /// Before names are asked for: something about them may have changed.
+    async fn look_again(&self);
     /// How to reach the one with this name.
     async fn way_to(&self, name: &str) -> Result<Option<String>>;
     /// The user removed this one: it's nobody they know.
@@ -166,8 +169,15 @@ impl Names {
             true => t.peer_fingerprint.clone(),
             false => t.peer.to_string(),
         };
-        if let Some(name) = self.0.get().and_then(|who| who.name(&at)) {
+        let calls = t.peer_name.as_deref();
+        if let Some(name) = self.0.get().and_then(|who| who.name(&at, calls)) {
             t.peer_name = Some(name);
+        }
+    }
+
+    async fn look_again(&self) {
+        if let Some(who) = self.0.get() {
+            who.look_again().await;
         }
     }
 }
@@ -363,7 +373,10 @@ impl EmbeddedBackend {
                     ev = Event::next(&mut rx) => match ev {
                         Some(ev) if ev.transfer().is_some_and(&hidden) => {}
                         Some(mut ev) => {
-                            ev.summary().into_iter().for_each(|t| names.put(t));
+                            if let Some(t) = ev.summary() {
+                                names.look_again().await;
+                                names.put(t);
+                            }
                             let _ = tx.send(ev);
                         }
                         None => break,
@@ -487,7 +500,7 @@ impl EmbeddedBackend {
 
         // 2. QR / fileshare URI.
         if trimmed.starts_with("fileshare://") {
-            return self.import(trimmed, from, false).await;
+            return self.open_link(trimmed, from).await;
         }
 
         // 3. Someone the user knows.
@@ -546,21 +559,21 @@ impl EmbeddedBackend {
 
     /// Whose link that is which the user opened. On a page or in a chat anyone
     /// can have put it there: only the safety words tell whether it's theirs.
-    async fn open_link(&self, uri: &str) -> Result<PeerId> {
+    async fn open_link(&self, uri: &str, from: Option<&str>) -> Result<(PeerId, Option<Node>)> {
         if let ParsedQr::Peer { .. } = parse_qr_uri(uri)? {
-            return Ok(self.import(uri, None, false).await?.0);
+            return self.import(uri, None, false).await;
         }
         let checked = self.known().into_iter().filter(|p| p.verified);
         let checked: HashSet<_> = checked.filter_map(|p| p.peer).collect();
         *self.linking.lock().unwrap() = Some(checked.clone());
-        let peer = self.import(uri, None, true).await.and_then(|(peer, _)| {
-            if !checked.contains(&peer) {
-                self.node.set_peer(peer, |e| e.verified = false)?;
+        let who = self.import(uri, from, true).await.and_then(|who| {
+            if !checked.contains(&who.0) {
+                self.node.set_peer(who.0, |e| e.verified = false)?;
             }
-            Ok(peer)
+            Ok(who)
         });
         *self.linking.lock().unwrap() = None;
-        peer
+        who
     }
 
     /// Whose card or code this is. If it's a code, also which identity (`from`,
@@ -677,6 +690,7 @@ impl Backend for EmbeddedBackend {
                 }
             }
         }
+        self.names.look_again().await;
         list.iter_mut().for_each(|t| self.names.put(t));
         Ok(list)
     }
@@ -695,6 +709,7 @@ impl Backend for EmbeddedBackend {
                 .ok_or_else(|| IpcError::NotFound("This transfer isn't there any more.".into()))?,
             Holder::Bridge(bridge) => bridge.get(id).await?,
         };
+        self.names.look_again().await;
         self.names.put(&mut t);
         Ok(t)
     }
@@ -771,7 +786,12 @@ impl Backend for EmbeddedBackend {
         dest_dir: Option<PathBuf>,
     ) -> Result<()> {
         let bridge = match self.holder(id) {
-            Holder::Node(node) => return Ok(node.accept(id, AcceptOptions { files, dest_dir })?),
+            Holder::Node(node) => {
+                node.accept(id, AcceptOptions { files, dest_dir })?;
+                // They're a contact now, whoever of the user's identities they met.
+                let t = node.transfer(&id).filter(|t| t.shared.is_none());
+                return t.map_or(Ok(()), |t| self.keep(t.peer));
+            }
             Holder::Bridge(bridge) => bridge,
         };
         // Every file, as the app's offer sheet sends it, is no choice.
@@ -962,11 +982,16 @@ impl Backend for EmbeddedBackend {
         name: Option<String>,
     ) -> Result<()> {
         self.not_me(&peer)?;
+        // It may be what they were shown as.
+        let plain = |n: String| match without_mark(&n, &peer) {
+            Some(plain) => plain.to_string(),
+            None => n,
+        };
         self.node.add_peer_record(&PeerRecord {
             peer,
             seq: 0,
             expires_at: u64::MAX,
-            name,
+            name: name.map(plain),
             handle: None,
             addresses,
         });
@@ -991,8 +1016,7 @@ impl Backend for EmbeddedBackend {
     async fn code_pair(&self, code: String) -> Result<PeerId> {
         let trimmed = code.trim();
         if trimmed.starts_with("fileshare://") {
-            // Someone may have sent it.
-            return Ok(self.import(trimmed, None, false).await?.0);
+            return Ok(self.open_link(trimmed, None).await?.0);
         }
         let parsed = PakeCode::parse(trimmed)?;
         Ok(self.pair(&parsed, &[], None).await?.0)
@@ -1020,7 +1044,8 @@ impl Backend for EmbeddedBackend {
     async fn call_ext(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
         if method == crate::protocol::methods::LINK_OPEN {
             let QrImportParams { uri } = serde_json::from_value(params)?;
-            return Ok(serde_json::json!({ "peer": self.open_link(&uri).await? }));
+            let (peer, _) = self.open_link(&uri, None).await?;
+            return Ok(serde_json::json!({ "peer": peer }));
         }
         match self
             .method_handlers
@@ -1047,8 +1072,8 @@ impl Backend for EmbeddedBackend {
 
 /// Who of these the user means by a handle or a name. Strangers call
 /// themselves what they like, so it's never one of them.
-pub fn known_as(peers: &[PeerEntry], called: &str) -> Result<Option<PeerId>> {
-    let known = |by: fn(&PeerEntry) -> Option<&str>| {
+pub fn known_as<'a>(peers: &'a [PeerEntry], called: &str) -> Result<Option<PeerId>> {
+    let known = |by: &dyn Fn(&'a PeerEntry) -> Option<&'a str>| {
         let known = peers.iter().filter(|p| !p.is_stranger());
         let mut known: Vec<_> = known.filter(|p| by(p) == Some(called)).collect();
         if known.iter().any(|p| p.verified) {
@@ -1056,11 +1081,15 @@ pub fn known_as(peers: &[PeerEntry], called: &str) -> Result<Option<PeerId>> {
         }
         known
     };
-    let mut known = match known(|p| p.handle.as_deref()) {
-        by_handle if by_handle.is_empty() => known(|p| p.name.as_deref()),
-        by_handle => by_handle,
-    };
-    match (known.pop(), known.is_empty()) {
+    let plain = |p: &'a PeerEntry| without_mark(p.name.as_deref()?, p.peer.as_ref()?);
+    let mut found = known(&|p| p.handle.as_deref());
+    if found.is_empty() {
+        found = known(&|p| p.name.as_deref());
+    }
+    if found.is_empty() {
+        found = known(&plain);
+    }
+    match (found.pop(), found.is_empty()) {
         (Some(_), false) => Err(IpcError::InvalidParams(format!(
             "multiple peers share name {called:?}; specify peer id"
         ))),

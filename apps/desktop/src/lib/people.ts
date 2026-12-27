@@ -31,27 +31,28 @@ export function nameOf(ways: Person[]): string | null {
   return (devices.find((w) => w.peer!.nickname) ?? devices[0])?.peer!.peer ?? null;
 }
 
+/** What to call whoever others were just found to be the same as, unless they're
+ * called that `now`. */
+export function nameFor(person: Person, now?: Known): string | null {
+  const name = person.plain ?? person.name;
+  return name === (now?.plain ?? now?.name) ? null : name;
+}
+
 /** Each of these ways to reach someone as the person it leads to. */
 export function together(all: Person[], known: Known[]): Person[] {
   const left = new Map(all.map((p) => [p.way, p]));
   const out: Person[] = [];
-  for (const { name, accepts, ways: group } of known) {
+  for (const { name, plain, accepts, ways: group } of known) {
     const ways = group.flatMap(({ to, sure }) => {
       const way = left.get(to);
       return way ? [{ ...way, accepts, sure }] : [];
     });
     ways.forEach((p) => left.delete(p.way));
-    if (ways.length < 2) {
-      out.push(...ways);
-      continue;
-    }
-    out.push({
-      ...ways[0],
-      // Whichever is used: it's also what their picture is made from.
-      key: ways.map((w) => w.key).sort()[0],
-      name: name ?? ways[0].name,
-      ways,
-    });
+    if (ways.length === 0) continue;
+    const they = { ...ways[0], name: name ?? ways[0].name, ...(plain && { plain }) };
+    // Whichever is used: it's also what their picture is made from.
+    const key = ways.map((w) => w.key).sort()[0];
+    out.push(ways.length < 2 ? they : { ...they, key, ways });
   }
   return [...out, ...left.values()];
 }

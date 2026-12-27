@@ -4,8 +4,7 @@ use fileshare_core::{
     discovery::PeerRecord,
     engine::{Event, TransferSummary},
     id::PeerId,
-    manifest::Share,
-    manifest::TransferId,
+    manifest::{without_mark, Share, TransferId},
     store::{path, FilePriority, PeerEntry, RateLimits},
     transport::Address,
 };
@@ -394,6 +393,10 @@ impl PeersUpdateParams {
 pub struct Known {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The same without what tells them from others who are called that, if
+    /// there are any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain: Option<String>,
     /// Their files are taken without asking, from where it's sure that it's them.
     pub accepts: bool,
     /// All that lead to them. The first is the one to use.
@@ -427,6 +430,45 @@ impl Known {
             }
         }
         Ok(devices)
+    }
+
+    /// The ways to whom the user means by `name`: someone, or one of the ways to
+    /// them. That's what they're shown as, or else what several of them are
+    /// called.
+    pub fn called<'a>(all: &'a [Self], name: &str) -> Vec<&'a Way> {
+        let they = |name_of: fn(&Self) -> &Option<String>| -> Vec<&Way> {
+            let named = |p: &&Self| name_of(p).as_deref() == Some(name);
+            all.iter()
+                .filter(named)
+                .filter_map(|p| p.ways.first())
+                .collect()
+        };
+        let mut found = they(|p| &p.name);
+        if found.is_empty() {
+            found = they(|p| &p.plain);
+        }
+        if found.is_empty() {
+            found = Self::ways_called(all, name);
+        }
+        // Who was checked rather than who just says so.
+        if found.iter().any(|w| w.sure) {
+            found.retain(|w| w.sure);
+        }
+        found
+    }
+
+    /// Those of all ways that are called that, in the same way.
+    pub fn ways_called<'a>(all: &'a [Self], name: &str) -> Vec<&'a Way> {
+        let ways = || all.iter().flat_map(|p| &p.ways);
+        let shown: Vec<_> = ways().filter(|w| w.name.as_deref() == Some(name)).collect();
+        if !shown.is_empty() {
+            return shown;
+        }
+        let plain = |w: &&Way| {
+            let (shown, peer) = (w.name.as_deref(), w.to.parse().ok());
+            shown.zip(peer).and_then(|(n, p)| without_mark(n, &p)) == Some(name)
+        };
+        ways().filter(plain).collect()
     }
 
     /// Who's at `at`, and the way to it. An account may have several devices,
@@ -528,6 +570,12 @@ impl Sent {
 
 impl Group {
     pub const SCHEME: &str = "group://";
+
+    /// Which one it is, for whichever of the user's identities.
+    pub fn id(&self) -> Option<TransferId> {
+        let id = self.to.strip_prefix(Self::SCHEME)?.split('/').next()?;
+        id.parse().ok()
+    }
 
     pub async fn all(of: &dyn crate::Backend) -> crate::Result<Vec<Self>> {
         let all = of.call_ext("groups.list", serde_json::Value::Null).await?;

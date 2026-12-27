@@ -25,7 +25,7 @@ impl Sure {
         match e {
             _ if e.nickname => Self::Named,
             _ if e.verified => Self::Verified,
-            _ if !e.is_stranger() => Self::Known,
+            _ if !e.is_stranger() && !e.blocked => Self::Known,
             _ => Self::No,
         }
     }
@@ -36,7 +36,8 @@ pub(super) struct Names {
     /// Those the user knows, by what their names look like.
     known: HashMap<String, Vec<(Sure, PeerId)>>,
     shown: HashMap<PeerId, String>,
-    /// Who's shown as something else than before, and nobody has been told.
+    /// Who's shown as something else than before, or somewhere else, and nobody
+    /// has been told.
     changed: HashSet<PeerId>,
 }
 
@@ -44,7 +45,9 @@ impl Names {
     /// These are all there are, and what they call themselves, or the user them.
     pub fn sort(&mut self, peers: &HashMap<PeerId, PeerEntry>) {
         self.known.clear();
-        for (peer, e) in peers.iter().filter(|(_, e)| !e.is_stranger()) {
+        // Nobody hears from who's blocked, so they aren't taken for anyone.
+        let known = |e: &PeerEntry| !e.is_stranger() && !e.blocked;
+        for (peer, e) in peers.iter().filter(|(_, e)| known(e)) {
             if let Some(name) = &e.name {
                 let same = self.known.entry(seen_name(name)).or_default();
                 same.push((Sure::of(e), *peer));
@@ -81,6 +84,11 @@ impl Names {
         self.shown.get(peer).cloned()
     }
 
+    /// Everyone's to be told of this one.
+    pub fn tell(&mut self, peer: PeerId) {
+        self.changed.insert(peer);
+    }
+
     pub fn changed(&mut self) -> HashSet<PeerId> {
         std::mem::take(&mut self.changed)
     }
@@ -97,16 +105,25 @@ mod tests {
     #[test]
     fn whoever_is_less_sure_is_marked() {
         let [a, b] = [1, 2].map(|n| Identity::from_seed([n; 32]).peer_id());
-        let kinds = [0, 1, 2, 3].map(|how| PeerEntry {
-            name: Some("Bob".into()),
-            last_seen: 1,
-            added: Some(how == 1),
-            verified: how == 2,
-            nickname: how == 3,
-            ..PeerEntry::default()
+        // Not at all, blocked, as a contact, one that was checked, or that the
+        // user gave that name.
+        let kinds = [0, 0, 1, 2, 3];
+        let kinds: Vec<_> = kinds.into_iter().enumerate().collect();
+        let kinds = kinds.iter().map(|(n, how)| {
+            let entry = PeerEntry {
+                name: Some("Bob".into()),
+                last_seen: 1,
+                added: Some(*how == 1),
+                verified: *how == 2,
+                nickname: *how == 3,
+                blocked: *n == 1,
+                ..PeerEntry::default()
+            };
+            (*how, entry)
         });
-        for (i, one) in kinds.iter().enumerate() {
-            for (j, other) in kinds.iter().enumerate() {
+        let kinds: Vec<_> = kinds.collect();
+        for &(i, ref one) in &kinds {
+            for &(j, ref other) in &kinds {
                 let mut names = Names::default();
                 let other = PeerEntry {
                     name: Some("bob ".into()),

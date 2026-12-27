@@ -22,7 +22,10 @@ use std::{
     fs::Metadata,
     hash::{Hash as _, Hasher},
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::Ordering::{self, Relaxed},
+        Arc, Mutex,
+    },
 };
 
 mod hashing;
@@ -438,15 +441,21 @@ pub fn shown_text(text: &str) -> String {
     text.chars().filter(|c| *c == '\n' || !hidden(*c)).collect()
 }
 
+/// Letters to Unicode, but there's nothing to see.
+fn blank(c: char) -> bool {
+    matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
+}
+
 /// What someone else calls their device, fit to show.
 pub fn shown_name(name: &str) -> Option<String> {
-    let name: String = name.chars().filter(|c| !hidden(*c)).take(64).collect();
+    let seen = |c: &char| !hidden(*c) && !blank(*c);
+    let name: String = name.chars().filter(seen).take(64).collect();
     Some(name.trim().to_string()).filter(|n| !n.is_empty())
 }
 
 /// What's seen of a name at a glance: the same for all that look alike.
 pub fn seen_name(name: &str) -> String {
-    let seen = name.chars().filter(|c| c.is_alphanumeric());
+    let seen = name.chars().filter(|c| c.is_alphanumeric() && !blank(*c));
     let seen: String = seen.flat_map(char::to_lowercase).collect();
     match seen.is_empty() {
         true => name.into(),
@@ -457,6 +466,11 @@ pub fn seen_name(name: &str) -> String {
 /// What tells someone from others with the same name.
 pub fn name_mark(peer: &PeerId) -> String {
     format!(" ({})", &peer.fingerprint()[..4])
+}
+
+/// What they're called, if `shown` is that and [`name_mark`].
+pub fn without_mark<'a>(shown: &'a str, peer: &PeerId) -> Option<&'a str> {
+    shown.strip_suffix(&*name_mark(peer))
 }
 
 /// A file's name with `mark` before its extension, and as much of the start as
@@ -603,23 +617,45 @@ impl Manifest {
     ) -> Result<Vec<Arc<Chunks>>> {
         self.files.reserve(sources.len());
         let mut all = Vec::with_capacity(sources.len());
+        // Nothing is sent if one can't be read, so then the others needn't be.
+        let (all_of_them, stopped) = (unread.is_none(), Mutex::new(None));
+        let stopped_by = || stopped.lock().unwrap_or_else(|e| e.into_inner());
         let read = |(s, meta): &(&SourceFile, std::io::Result<Metadata>)| {
+            if stopped_by().is_some() {
+                return Err(Error::Closed);
+            }
             let read = match meta {
                 Ok(meta) => hash(&s.path, meta),
                 Err(e) => Err(std::io::Error::new(e.kind(), e.to_string()).into()),
             };
             progress.files_done.fetch_add(1, Ordering::Relaxed);
-            read
+            read.map_err(|e| match e {
+                Error::Io(e) if all_of_them => {
+                    stopped_by().get_or_insert(Error::Unreadable(s.path.clone(), e));
+                    Error::Closed
+                }
+                e => e,
+            })
         };
+        let is_large = |m: &Metadata| m.len() >= crate::cdc::LITTLE as u64;
+        let nth = std::cell::Cell::new(0);
         let found = sources.chunks(1024).flat_map(|some| {
-            let metas = at_once(some, |s| std::fs::metadata(&s.path));
+            // Whether a large one can be read is best known before the others are.
+            let metas = at_once(some, |s| {
+                let meta = std::fs::metadata(&s.path)?;
+                if all_of_them && is_large(&meta) {
+                    open(&s.path)?;
+                }
+                Ok(meta)
+            });
+            let from = nth.replace(nth.get() + some.len());
             let some: Vec<_> = some.iter().zip(metas).collect();
             // Of small files, many are read at once, and of others as many as
             // there are processors. A large one keeps all of these busy.
             let is = |(_, meta): &(_, std::io::Result<Metadata>)| match meta {
-                Ok(m) if m.len() < 1 << 20 => 0,
-                Ok(m) if m.len() < crate::cdc::LITTLE as u64 => 1,
-                _ => 2,
+                Ok(m) if is_large(m) => 2,
+                Ok(m) if m.len() >= 1 << 20 => 1,
+                _ => 0,
             };
             let mut found: Vec<_> = some.iter().map(|_| None).collect();
             for kind in 0..3 {
@@ -628,7 +664,13 @@ impl Manifest {
                 let done = match kind {
                     0 => at_once(&these, read),
                     1 => on_all_processors(&these, read),
-                    _ => these.iter().map(read).collect(),
+                    _ => {
+                        let at = |n: &usize| progress.at.store((from + n) as u32 + 1, Relaxed);
+                        let one = |n: &usize| (at(n), read(n)).1;
+                        let all = these.iter().map(one).collect();
+                        progress.at.store(0, Relaxed);
+                        all
+                    }
                 };
                 for (n, done) in these.into_iter().zip(done) {
                     found[n] = Some(done);
@@ -648,7 +690,7 @@ impl Manifest {
                     (size, UNREAD, Arc::default())
                 }
                 (Err(Error::Io(e)), _) => return Err(Error::Unreadable(s.path.clone(), e)),
-                (Err(e), _) => return Err(e),
+                (Err(e), _) => return Err(stopped_by().take().unwrap_or(e)),
             };
             #[cfg(unix)]
             let mode = {
@@ -769,6 +811,19 @@ mod proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_looks_the_same_is_the_same_name() {
+        for name in ["Bob\u{3164}", "\u{115f}Bob", " b\u{ffa0}ob ", "BOB\u{200b}"] {
+            assert_eq!(seen_name(name), seen_name("Bob"), "{name:?}");
+        }
+        assert_eq!(shown_name("Bob\u{3164}").as_deref(), Some("Bob"));
+        assert_eq!(shown_name("\u{3164}"), None);
+        let peer = crate::Identity::from_seed([1; 32]).peer_id();
+        let marked = format!("Bob{}", name_mark(&peer));
+        assert_eq!(without_mark(&marked, &peer), Some("Bob"));
+        assert_eq!(without_mark("Bob", &peer), None);
+    }
 
     #[test]
     fn every_name_can_be_sent() {
@@ -932,6 +987,56 @@ mod tests {
         for ((f, s), size) in m.files.iter().zip(&all).zip(sizes) {
             assert!((&f.path, f.size, f.root) == (&s.rel, size, root(&s.path)));
         }
+    }
+
+    /// Nothing is sent without it, so nobody waits for the large ones first.
+    #[test]
+    fn one_that_cant_be_read_is_told_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, size: u64| {
+            let path = dir.path().join(name);
+            std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+            SourceFile {
+                path,
+                rel: name.into(),
+            }
+        };
+        let all = [
+            file("film", 9 << 20),
+            file("gone", 5),
+            file("song", 5),
+            file("closed", 9 << 20),
+        ];
+        let id = Identity::generate();
+        let add = |all: &[SourceFile], unread| {
+            let read = Mutex::new(Vec::new());
+            let progress = HashProgress::default();
+            let hash = |path: &Path, meta: &Metadata| {
+                let at = progress.at.load(Ordering::Relaxed);
+                let name = path.file_name().unwrap().to_str().unwrap().to_string();
+                read.lock().unwrap().push((name, at));
+                std::fs::read(path)?;
+                Ok((meta.len(), UNREAD, Arc::default()))
+            };
+            let mut m = Manifest::new(&id, crate::PROTOCOL_VERSION, None, 1 << 20, None);
+            let done = m.add(all, &progress, unread, hash);
+            let why = done.err().map(|e| e.to_string());
+            (read.into_inner().unwrap(), why)
+        };
+        let name = |s: &str, at| (s.to_string(), at);
+        let (read, why) = add(&all, None);
+        assert_eq!(
+            (read[2..].to_vec(), why),
+            (vec![name("film", 1), name("closed", 4)], None)
+        );
+        std::fs::remove_file(&all[1].path).unwrap();
+        let (read, why) = add(&all, None);
+        assert_eq!(read, [], "one that's gone");
+        assert!(why.unwrap().contains("gone was moved or deleted"));
+        // Nobody waits for these: all others are sent.
+        let (mut unread, passes) = (BTreeMap::new(), |_: &Path, _: &std::io::Error| true);
+        let (read, why) = add(&all, Some((&mut unread, &passes)));
+        assert_eq!((read.len(), why, unread.len()), (3, None, 1));
     }
 
     #[test]

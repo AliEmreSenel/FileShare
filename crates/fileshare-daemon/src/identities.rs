@@ -1218,7 +1218,14 @@ mod tests {
             .send(work.peer_id(), vec![file], SendOptions::default());
         let id = id.await.unwrap();
         until("no offer", || work.transfer(&id).is_some()).await;
-        work.accept(id, AcceptOptions::default()).unwrap();
+        let mine = || {
+            let mut all = me.node.peers().into_iter();
+            all.any(|p| p.peer == Some(ann.node.peer_id()) && !p.is_stranger())
+        };
+        assert!(!mine());
+        me.backend.accept(id, None, None).await.unwrap();
+        // Whichever of mine she knows, from then on she's a contact.
+        assert!(mine());
         until("nothing comes", || {
             work.transfer(&id).unwrap().bytes_done > 0
         })
@@ -1304,6 +1311,49 @@ mod tests {
         for one in [&me, &bob] {
             one.shutdown();
         }
+    }
+
+    /// What the user calls someone shows everywhere at once, also if nobody asked
+    /// for all contacts since.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn names_are_as_the_user_has_them_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, dir) = (a_server().await, dir.path());
+        let me = whole(dir, &url).await;
+        let [phone, laptop] = [(); 2].map(|_| Identity::generate().peer_id());
+        let file = dir.join("file");
+        std::fs::write(&file, "file").unwrap();
+        let what = json!({ "to": phone, "paths": [&file] });
+        let what = serde_json::from_value(what).unwrap();
+        me.backend.send_as(what).await.unwrap();
+        let shown = async || {
+            let all = me.backend.transfers_list().await.unwrap();
+            all[0].peer_name.clone()
+        };
+        let update = async |peer: PeerId, name: &str| {
+            let new = json!({ "peer": peer, "name": name });
+            let new = serde_json::from_value(new).unwrap();
+            me.backend.peers_update(new).await.unwrap();
+        };
+        assert_eq!(shown().await, None);
+        for name in ["iPhone", "Mom"] {
+            update(phone, name).await;
+            until("the old name", || true).await;
+            assert_eq!(shown().await.as_deref(), Some(name));
+        }
+        // It's the first of all her devices' names that she has.
+        update(laptop, "Anna").await;
+        let mut told = me.backend.subscribe().await.unwrap();
+        let ways = json!({ "ways": [laptop, phone] });
+        me.backend.call_ext("people.join", ways).await.unwrap();
+        while !matches!(told.recv().await.unwrap(), Event::GroupsChanged) {}
+        let all = me
+            .backend
+            .call_ext("people.list", Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(shown().await.as_deref(), all[0]["name"].as_str());
+        me.shutdown();
     }
 
     /// Whichever is the default, all have the same contacts, and each is

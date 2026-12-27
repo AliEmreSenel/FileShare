@@ -373,6 +373,7 @@
         forget(ev.id);
         break;
       case 'groups_changed':
+        void loadPeers();
         void loadGroups();
         break;
       case 'missed':

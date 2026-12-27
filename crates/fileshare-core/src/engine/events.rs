@@ -286,7 +286,8 @@ pub enum Event {
     CodeBurned {
         nameplate: String,
     },
-    /// The groups, or what's known of someone in them.
+    /// The groups, or what's known of someone in them, or whom the user put
+    /// together.
     GroupsChanged,
     /// Who hears this was too slow for some that came before: ask again for
     /// all that's shown.

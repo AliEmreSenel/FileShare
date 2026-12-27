@@ -276,6 +276,8 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     let people = people::People::open(&state_dir, cfg_shared.clone(), setup.backend.clone());
     let people = Arc::new(people);
     setup.methods("people.", people.clone());
+    let who = people.clone();
+    setup.run(move |node, shut| who.run(node, shut));
     let groups = groups::Groups::open(&state_dir, setup.backend.clone(), people.clone());
     let groups = Arc::new(groups);
     setup.methods("groups.", groups.clone());

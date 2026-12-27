@@ -21,8 +21,8 @@ use fileshare_core::{
 use fileshare_ipc::{
     error::codes,
     lock::{self, endpoint_of, InstanceLock},
-    parse_qr_uri, Backend, Endpoint, Group, IpcBackend, IpcError, Known, ParsedQr,
-    PeersUpdateParams, SendParams, Sent,
+    parse_qr_uri, Backend, Endpoint, Group, IpcBackend, IpcError, Known, PeersUpdateParams,
+    SendParams, Sent,
 };
 use futures::future::join_all;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -1202,7 +1202,7 @@ fn the_way(all: &[Known], who: &str) -> Result<String, String> {
     if ways().any(|w| w.to == who) {
         return Ok(who.into());
     }
-    let named = ways().filter(|w| w.name.as_deref() == Some(who));
+    let named = Known::ways_called(all, who).into_iter();
     match named.map(|w| w.to.as_str()).collect::<Vec<_>>()[..] {
         [] => Err(format!("no contact {who:?}; see `fsh peers people`")),
         [one] => Ok(one.into()),
@@ -1215,10 +1215,8 @@ fn the_way(all: &[Known], who: &str) -> Result<String, String> {
 
 /// The group `to` means, if that's not what a contact is called.
 async fn group_called(b: &dyn Backend, to: &str) -> Result<Option<Group>, String> {
-    let named = |n: &Option<String>| n.as_deref() == Some(to);
     let known = Known::all(b).await.unwrap_or_default();
-    let mut ways = known.iter().flat_map(|p| &p.ways);
-    if known.iter().any(|p| named(&p.name)) || ways.any(|w| named(&w.name)) {
+    if !Known::called(&known, to).is_empty() {
         return Ok(None);
     }
     let mut all = Group::all(b).await.unwrap_or_default();
@@ -1658,13 +1656,13 @@ async fn handle_code(b: Arc<dyn Backend>, cmd: CodeCmd, json: bool) -> Result<()
             Ok(())
         }
         CodeSub::Pair { code } => {
-            let is_card = matches!(parse_qr_uri(&code), Ok(ParsedQr::Peer { .. }));
+            let is_link = parse_qr_uri(&code).is_ok();
             let peer = b.code_pair(code).await.map_err(|e| e.to_string())?;
             let print = peer.fingerprint();
             print_ok(
                 json,
                 &serde_json::json!({ "peer": peer.to_string() }),
-                &match is_card {
+                &match is_link {
                     true => format!(
                         "Added peer {peer} ({print}). It isn't verified: anyone may have made that link."
                     ),

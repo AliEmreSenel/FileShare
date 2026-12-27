@@ -335,15 +335,12 @@ impl NodeBuilder {
             said_over: HashMap::new(),
             ..State::default()
         };
-        let mut old = HashSet::new();
         for mut p in store.load_peers()? {
             p.dest_dir = p.dest_dir.map(fsio::relocated);
             if let Some(id) = p.peer {
-                // One that was never here, the user added.
-                if p.added.is_none() {
-                    p.added = Some(p.last_seen == 0);
-                    old.insert(id);
-                }
+                // Older versions listed everyone, and didn't note whom the user
+                // had added.
+                p.added.get_or_insert(true);
                 state.peers.insert(id, p);
             }
         }
@@ -379,9 +376,6 @@ impl NodeBuilder {
             if let Err(e) = store.delete_transfer(&before) {
                 tracing::warn!("forgetting the part {before}: {e}");
             }
-        }
-        for p in state.familiar().intersection(&old) {
-            state.peers.get_mut(p).unwrap().added = Some(true);
         }
         state.names.sort(&state.peers);
         state.names.changed();
@@ -743,7 +737,8 @@ impl Prep {
         }
         let bytes = self.files.iter().map(|f| f.2).sum();
         let mut hashing = self.progress.of(bytes, self.files.len() as u32);
-        let at = self.files.get(hashing.files_done as usize);
+        let at = self.progress.at.load(Ordering::Relaxed).checked_sub(1);
+        let at = at.and_then(|at| self.files.get(at as usize));
         hashing.current = at.map(|f| f.0.clone());
         Some(hashing)
     }
@@ -1105,6 +1100,7 @@ impl State {
         let e = self.remember(peer);
         if e.added != Some(true) {
             e.added = Some(true);
+            self.names.tell(peer);
             self.peers_changed();
         }
     }
@@ -1740,6 +1736,10 @@ impl Node {
             return Ok(false);
         }
         let saved = self.save_peers(&mut st);
+        // They say what they're called when they connect again.
+        for s in st.sessions(peer) {
+            let _ = s.close.send(true);
+        }
         drop(st);
         self.emit(Event::PeerUpdated { peer: *peer });
         saved.map(|()| true)
@@ -1749,7 +1749,9 @@ impl Node {
     /// no mailbox deliveries. Blocking drops its trust and auto-accept,
     /// closes its sessions, and ends what was still going with it.
     pub fn block_peer(&self, peer: PeerId, blocked: bool) -> Result<()> {
-        let saved = self.set_peer(peer, |e| {
+        let saved = self.change_peer(peer, true, |e| {
+            // Nobody becomes a contact by being unblocked.
+            e.added.get_or_insert(false);
             e.blocked = blocked;
             if blocked {
                 e.verified = false;
@@ -4046,15 +4048,20 @@ impl Node {
     fn look_for(&self, id: TransferId) {
         self.apart(("look", id), move |node, (_, id)| {
             let of = node.with(&id, |t| {
-                let without = t.folder == Folder::Without;
                 let at = (t.staging_dir()?, t.nth(), t.placed());
-                Some((at, without, t.staging.drives.clone()))
+                // What's found while files are moved is no longer so afterwards.
+                let at = (!t.is_busy()).then_some(at);
+                Some((at, t.staging.drives.clone()))
             });
-            let Some(((dir, nth, placed), without, drives)) = of.flatten() else {
+            let Some((at, drives)) = of.flatten() else {
+                return;
+            };
+            let Some((dir, nth, placed)) = at else {
+                node.inner.st.lock().unwrap().look_at = None;
                 return;
             };
             let found = Found::at(&drives, (&dir, nth), placed);
-            if without {
+            if found.without {
                 // Nor do those that come from now on, until it's back.
                 drives.forget(&dir);
                 node.forget_drive(&dir);
@@ -6523,9 +6530,10 @@ impl Node {
         let found = found.collect();
         let noted = self.with(&id, |t| {
             let noted = t.note(found, self.inner.store.as_ref());
-            (noted, t.staging.clone())
+            let dest = t.rec.dest_dir.clone().unwrap_or_default();
+            (noted, t.staging.clone(), dest)
         });
-        let Some(((moves, stop), staging)) = noted else {
+        let Some(((moves, stop), staging, dest)) = noted else {
             return;
         };
         self.then(
@@ -6560,9 +6568,11 @@ impl Node {
                 let moved = moves.into_iter().zip(there);
                 let moved = moved.map(|(m, there)| (m.file, m.to, there));
                 let moved: Vec<Moved> = moved.collect();
-                // Before it's said that they're there.
-                let dirs = moved.iter().filter_map(|(_, to, _)| to.path().parent());
-                let dirs = Vec::from_iter(HashSet::<_>::from_iter(dirs));
+                // Before it's said that they're there. A folder may be new too.
+                let within = |at: &&Path| at.starts_with(&dest);
+                let dirs = moved.iter();
+                let dirs = dirs.flat_map(|(_, to, _)| to.path().ancestors().skip(1));
+                let dirs = Vec::from_iter(HashSet::<_>::from_iter(dirs.filter(within)));
                 fsio::at_once(&dirs, |dir| fsio::sync_dir(dir));
                 drop(writing);
                 node.then(
@@ -7517,12 +7527,10 @@ impl Node {
                     accepted,
                     bytes_done: t.file_bytes_done(i),
                     destination: if t.rec.role == Role::Receiver {
-                        t.rec
-                            .finished
-                            .get(i)
-                            .cloned()
-                            .flatten()
-                            .or_else(|| manifest::safe_join(&dest, &f.path).ok())
+                        // It only has another name once it's there.
+                        let there = t.file_complete(i).then(|| t.rec.finished[i].clone());
+                        let there = there.flatten();
+                        there.or_else(|| manifest::safe_join(&dest, &f.path).ok())
                     } else {
                         t.rec.sources.get(i).cloned()
                     },
@@ -8556,7 +8564,7 @@ impl Transfer {
             let going = t.staging_dir().filter(|_| t.rec.status == Status::Active);
             if let Some(staging) = going {
                 let drives = t.staging.drives.clone();
-                t.find(&Found::at(&drives, (&staging, t.nth()), Vec::new()), store);
+                t.find(&Found::at(&drives, (&staging, t.nth()), None), store);
                 if let (Some(_), Folder::There) = (&t.rec.paused_reason, &t.folder) {
                     t.folder = Folder::New;
                     t.checking.clear();
@@ -8751,14 +8759,10 @@ impl Transfer {
 
     /// Receiver: where files are that have got their place, if it matters
     /// whether they're still there.
-    fn placed(&self) -> Vec<(u32, PathBuf)> {
-        if self.folder != Folder::Without {
-            return Vec::new();
-        }
+    fn placed(&self) -> Option<Vec<(u32, PathBuf)>> {
         let placed = (0..).zip(&self.rec.finished);
-        placed
-            .filter_map(|(f, at)| Some((f, at.clone()?)))
-            .collect()
+        let placed = placed.filter_map(|(f, at)| Some((f, at.clone()?)));
+        (self.folder == Folder::Without).then(|| placed.collect())
     }
 
     /// Receiver: files that aren't all here, as they are now. Not those that
@@ -8809,6 +8813,10 @@ impl Transfer {
         let told = self.rec.paused_reason.as_ref() == Some(&away);
         let waits_for_it = told || self.resumes;
         let without = self.folder == Folder::Without;
+        if without && !found.without {
+            // Since then the user said that it's not to be waited for.
+            return None;
+        }
         if gone && !without {
             self.folder = Folder::Unknown(away.clone());
             self.resumes = false;
@@ -8935,10 +8943,11 @@ impl Transfer {
             self.rec.finished.resize(self.manifest.files.len(), None);
         }
         // What was stored is checked again before its file is finalised (see
-        // `Node::recheck`).
-        let files = (0..).zip(&self.files);
+        // `Node::recheck`). Those that are, are no longer there.
+        let files = (0..).zip(self.files.iter().zip(&self.rec.finished));
         let some = |rf: &Option<RecvFile>| rf.as_ref().is_some_and(|rf| rf.bitmap.count() > 0);
-        self.checking = files.filter(|(_, rf)| some(rf)).map(|(f, _)| f).collect();
+        let checks = files.filter(|(_, (rf, at))| at.is_none() && some(rf));
+        self.checking = checks.map(|(f, _)| f).collect();
     }
 
     fn touch(&mut self, store: &dyn StateStore) {
@@ -9713,7 +9722,7 @@ impl Transfer {
             file: f,
             to: rf.handle.clone().unwrap_or_else(new),
             chunks: fresh.filter_map(|i| self.span(f as usize, *i)).collect(),
-            again: rf.again,
+            again: rf.again.into(),
             volume: rf.volume(),
             whole: None,
             note: Some(Note::new(

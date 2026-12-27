@@ -872,6 +872,44 @@ async fn blocking_with_a_full_disk() {
     assert!(b.node.remove_peer(&them).unwrap());
 }
 
+/// Whoever the user takes something from is a contact from then on, and everyone
+/// who shows contacts hears it. One that's removed is new when they come back,
+/// and says what they're called. And nobody's a contact for having been blocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_the_user_deals_with_is_a_contact() {
+    let (_n, _d, a, b, src, _) = setup(&[("a", 1000)]).await;
+    let them = a.node.peer_id();
+    a.node.set_display_name(Some("Zoe".into()));
+    let known = || {
+        let mut all = b.node.peers().into_iter();
+        all.find(|p| p.peer == Some(them)).map(|p| !p.is_stranger())
+    };
+    for _ in 0..2 {
+        let id = offer(&a, &b, &src).await;
+        let named = |t: &TransferSummary| t.peer_name.as_deref() == Some("Zoe");
+        wait(&b.node, id, 10, "a name", named).await;
+        assert_eq!(known(), Some(false));
+        for blocked in [true, false] {
+            b.node.block_peer(them, blocked).unwrap();
+        }
+        assert_eq!(known(), Some(false));
+        let id = offer(&a, &b, &src).await;
+        // What came before has been told by then.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut told = b.node.subscribe();
+        b.node.accept(id, AcceptOptions::default()).unwrap();
+        let heard = async {
+            while !matches!(told.recv().await, Ok(Event::PeerUpdated { peer }) if peer == them) {}
+        };
+        let heard = tokio::time::timeout(Duration::from_secs(5), heard).await;
+        assert!(heard.is_ok(), "nobody hears of the contact");
+        assert_eq!(known(), Some(true));
+        let done = |t: &TransferSummary| t.status == Status::Completed;
+        wait(&b.node, id, 10, "done", done).await;
+        assert!(b.node.remove_peer(&them).unwrap());
+    }
+}
+
 /// Nothing goes on with a device that's blocked, in either direction. It only
 /// hears of that once it may connect again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1064,17 +1102,16 @@ async fn preparing_shows_progress_and_can_be_cancelled() {
         .unwrap();
     let t = a.node.transfer(&id).expect("listed straight away");
     let h = t.preparing.expect("shown as preparing");
-    assert_eq!(
-        (h.bytes_total, h.files_total, h.current.as_deref()),
-        (2 << 30, 1, Some("big.img"))
-    );
+    assert_eq!((h.bytes_total, h.files_total), (2 << 30, 1));
     assert_eq!(t.files.len(), 1);
     assert_eq!(pending_sends(&a), 1, "remembered for a restart");
     let t = wait(&a.node, id, 30, "hashing under way", |t| {
         t.preparing.as_ref().is_some_and(|h| h.bytes_done > 0)
     })
     .await;
-    assert!(t.preparing.unwrap().bytes_done < 2 << 30);
+    let h = t.preparing.unwrap();
+    assert!(h.bytes_done < 2 << 30);
+    assert_eq!(h.current.as_deref(), Some("big.img"));
 
     a.node.cancel(id, "user").unwrap();
     let t = a.node.transfer(&id).unwrap();

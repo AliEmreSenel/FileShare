@@ -8,7 +8,7 @@
 use crate::{config::DaemonConfig, module::BackendSlot};
 use async_trait::async_trait;
 use fileshare_core::{
-    engine::Trust,
+    engine::{Event, Node, Trust},
     manifest::{name_mark, seen_name},
     store::write_atomic,
     PeerId,
@@ -27,6 +27,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, RwLock, Weak},
     time::Duration,
+};
+use tokio::sync::{
+    broadcast::{self, error::TryRecvError},
+    watch,
 };
 
 /// Longer ones aren't anyone's.
@@ -77,6 +81,10 @@ pub struct People {
     saved: Mutex<Saved>,
     /// As it was last.
     now: Mutex<Vec<Known>>,
+    /// What's happened since then.
+    told: Mutex<Option<broadcast::Receiver<Event>>>,
+    /// Who tells the user's apps when it changes.
+    node: Mutex<Option<Node>>,
     cfg: Arc<RwLock<DaemonConfig>>,
     backend: BackendSlot,
     modules: OnceLock<Weak<dyn Networks>>,
@@ -107,6 +115,8 @@ impl People {
             at,
             saved: Mutex::new(saved),
             now: Mutex::default(),
+            told: Mutex::default(),
+            node: Mutex::default(),
             cfg,
             backend,
             modules: OnceLock::new(),
@@ -116,6 +126,14 @@ impl People {
 
     pub fn ask(&self, modules: Weak<dyn Networks>) {
         let _ = self.modules.set(modules);
+    }
+
+    /// Until it ends: one of the user's identities tells who asks for names that
+    /// they've changed.
+    pub async fn run(self: Arc<Self>, node: Node, mut shut: watch::Receiver<bool>) {
+        self.node.lock().unwrap().get_or_insert(node);
+        let _ = shut.changed().await;
+        *self.node.lock().unwrap() = None;
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut Saved) -> T) -> Result<T> {
@@ -240,28 +258,51 @@ impl Trust for People {
 
 #[async_trait]
 impl Who for People {
-    fn name(&self, at: &str) -> Option<String> {
-        Known::at(&self.now.lock().unwrap(), at)?.0.name.clone()
+    fn name(&self, at: &str, calls: Option<&str>) -> Option<String> {
+        let now = self.now.lock().unwrap();
+        let known = Known::at(&now, at).and_then(|(they, _)| they.name.clone());
+        known.or_else(|| {
+            let (peer, name) = (at.parse().ok()?, calls?);
+            let seen = seen_name(name);
+            let mut names = now
+                .iter()
+                .filter_map(|p| p.plain.as_ref().or(p.name.as_ref()));
+            let taken = names.any(|n| seen_name(n) == seen);
+            taken.then(|| format!("{name}{}", name_mark(&peer)))
+        })
+    }
+
+    async fn look_again(&self) {
+        let Ok(backend) = self.backend() else {
+            return;
+        };
+        let new = self.told.lock().unwrap().is_none();
+        if new {
+            let told = backend.subscribe().await.ok();
+            *self.told.lock().unwrap() = told;
+        }
+        let changed = {
+            let mut told = self.told.lock().unwrap();
+            let mut some = new;
+            loop {
+                match told.as_mut().map(|told| told.try_recv()) {
+                    Some(Ok(e)) => some |= matches!(e, Event::PeerUpdated { .. } | Event::Missed),
+                    Some(Err(TryRecvError::Lagged(_))) => some = true,
+                    _ => break some,
+                }
+            }
+        };
+        if changed {
+            let _ = self.everyone(false).await;
+        }
     }
 
     async fn way_to(&self, name: &str) -> Result<Option<String>> {
         let all = self.everyone(false).await?;
-        let named = |n: &Option<String>| n.as_deref() == Some(name);
-        // Someone, or one of the ways to them.
-        let they = all.iter().filter(|p| named(&p.name));
-        let mut found: Vec<_> = they.filter_map(|p| p.ways.first()).collect();
-        if found.is_empty() {
-            found = all.iter().flat_map(|p| &p.ways).collect();
-            found.retain(|w| named(&w.name));
-        }
-        // Who was checked rather than who just says so.
-        if found.iter().any(|w| w.sure) {
-            found.retain(|w| w.sure);
-        }
-        match found[..] {
+        match Known::called(&all, name)[..] {
             [] => Ok(None),
             [one] => Ok(Some(one.to.clone())),
-            _ => {
+            ref found => {
                 let ways: Vec<_> = found.iter().map(|w| w.to.as_str()).collect();
                 Err(IpcError::InvalidParams(format!(
                     "{name:?} may be any of these: {}",
@@ -346,8 +387,10 @@ impl Saved {
                     sure: c.sure || of.contains(&n) && !others.any(|o| people[*o].1),
                 }
             };
+            let (name, plain) = names.get(&n).cloned().unzip();
             Known {
-                name: names.get(&n).cloned(),
+                name,
+                plain: plain.flatten(),
                 accepts: !no && (all || they.iter().any(|c| c.accept == Some(true))),
                 ways: they.iter().map(way).collect(),
             }
@@ -398,8 +441,11 @@ impl Saved {
 
 /// What each goes by, whichever way is used: the name the user gave them, or else
 /// that of an account rather than a device's. Someone with several devices of one
-/// name isn't told apart from themselves, but from everyone it's surer of.
-fn names<'a>(all: impl Iterator<Item = &'a [&'a Contact]> + Clone) -> HashMap<usize, String> {
+/// name isn't told apart from themselves, but from everyone it's surer of: then
+/// it's also said what they'd go by otherwise.
+fn names<'a>(
+    all: impl Iterator<Item = &'a [&'a Contact]> + Clone,
+) -> HashMap<usize, (String, Option<String>)> {
     let called = |they: &[&Contact]| {
         let named = they.iter().filter(|c| c.name.is_some());
         let first = |c: &&&Contact| (!c.nickname, !c.way.contains("://"), c.way.clone());
@@ -428,7 +474,11 @@ fn names<'a>(all: impl Iterator<Item = &'a [&'a Contact]> + Clone) -> HashMap<us
             .iter()
             .any(|(m, s)| *m != n && *s >= sure);
         let mark = marks[n].as_deref().filter(|_| taken && !sure.0);
-        (n, name + mark.unwrap_or_default())
+        let marked = mark.map(|mark| name.clone() + mark);
+        match marked {
+            Some(marked) => (n, (marked, Some(name))),
+            None => (n, (name, None)),
+        }
     });
     shown.collect()
 }
@@ -490,6 +540,10 @@ impl MethodHandler for People {
                     message: format!("unknown method {other:?}"),
                 })
             }
+        }
+        let _ = self.everyone(false).await;
+        if let Some(node) = &*self.node.lock().unwrap() {
+            node.tell(Event::GroupsChanged);
         }
         Ok(true.into())
     }
@@ -722,6 +776,94 @@ mod tests {
         let kept = std::fs::read(there.with_extension("json.damaged")).unwrap();
         assert_eq!(kept, b"{");
         assert_eq!(accept(&at(dir.path()), "x://ann"), Some(true));
+    }
+
+    /// Two who are called the same, in each way the user can know them: whoever
+    /// types that name gets the one it's more sure of, or is asked which. And a
+    /// stranger who's called that is never shown as if they were one of them.
+    #[test]
+    fn a_name_leads_to_nobody_else() {
+        let ids = [1, 2].map(|n| fileshare_core::Identity::from_seed([n; 32]).peer_id());
+        let kinds = 7;
+        let known_as = |n: usize, how: usize| {
+            let (peer, module) = (ids[n].to_string(), format!("x://{n}"));
+            let name = |n: &str| (how > 0).then(|| n.to_string());
+            let device = Contact {
+                way: peer.clone(),
+                name: name(["Bob", "bob"][n]),
+                known: how > 0,
+                sure: how == 2,
+                nickname: how == 3,
+                ..Contact::default()
+            };
+            let account = Contact {
+                way: module,
+                sure: how == 5,
+                devices: Vec::from_iter((how == 6).then_some(peer)),
+                ..device.clone()
+            };
+            match how {
+                0..=3 => vec![device],
+                4 | 5 => vec![account],
+                _ => {
+                    let name = Some("Pixel".into());
+                    vec![account, Contact { name, ..device }]
+                }
+            }
+        };
+        for (i, j) in (0..kinds).flat_map(|i| (0..kinds).map(move |j| (i, j))) {
+            let contacts = [known_as(0, i), known_as(1, j)].concat();
+            let known = Saved::default().known(&contacts, false);
+            let sure = |how| match how {
+                0 => 0,
+                2 | 5 => 2,
+                3 => 3,
+                _ => 1,
+            };
+            // Typed to the letter, it's only one of them.
+            let named = ["Bob", "bob"].map(|name| Known::called(&known, name).len());
+            assert_eq!(named, [i, j].map(|how| usize::from(how > 0)), "{known:?}");
+            let marked = |n: usize| {
+                let to = known_as(n, [i, j][n])[0].way.clone();
+                Known::at(&known, &to).unwrap().0.plain.is_some()
+            };
+            let device = |how| matches!(how, 1 | 2 | 6);
+            assert_eq!(
+                marked(0),
+                device(i) && j > 0 && sure(j) >= sure(i),
+                "{i} {j}"
+            );
+            assert_eq!(
+                marked(1),
+                device(j) && i > 0 && sure(i) >= sure(j),
+                "{i} {j}"
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let all = at(dir.path());
+            *all.now.lock().unwrap() = known;
+            let new = fileshare_core::Identity::from_seed([3; 32]).peer_id();
+            let shown = all.name(&new.to_string(), Some("BOB"));
+            let mark = format!("BOB{}", name_mark(&new));
+            assert_eq!(shown, (i + j > 0).then_some(mark), "{i} {j}");
+        }
+
+        // Of several with exactly that name, it's nobody unless one was checked.
+        for (sure, count) in [([false; 2], 2), ([true; 2], 2), ([true, false], 1)] {
+            let contacts = [0, 1].map(|n| Contact {
+                way: ids[n].to_string(),
+                name: Some("Bob".into()),
+                known: true,
+                sure: sure[n],
+                ..Contact::default()
+            });
+            let known = Saved::default().known(&contacts, false);
+            let found = Known::called(&known, "Bob");
+            assert_eq!(found.len(), count, "{known:?}");
+            assert!(count > 1 || found[0].to == ids[0].to_string());
+            let marked = format!("Bob{}", name_mark(&ids[1]));
+            assert_eq!(Known::called(&known, &marked).len(), 1);
+        }
     }
 
     #[test]

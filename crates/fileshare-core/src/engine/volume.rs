@@ -6,8 +6,12 @@ use std::{fs::File, path::Path};
 #[cfg(target_os = "linux")]
 use std::{
     os::{fd::AsRawFd as _, unix::fs::MetadataExt as _},
-    sync::atomic::Ordering::SeqCst,
+    sync::atomic::{AtomicI64, Ordering::SeqCst},
 };
+
+/// The same for all there are.
+#[cfg(target_os = "linux")]
+static ALL_WAIT: AtomicI64 = AtomicI64::new(0);
 
 /// If fewer than that are to be made safe, each is asked for.
 pub(super) const MANY: usize = if cfg!(test) { 2 } else { 16 };
@@ -28,7 +32,7 @@ pub(super) struct Volume {
     asks: std::sync::Mutex<()>,
     /// Bytes written to these files that aren't safe yet.
     #[cfg(target_os = "linux")]
-    waits: std::sync::atomic::AtomicI64,
+    waits: AtomicI64,
     #[cfg(all(test, target_os = "linux"))]
     test: Option<super::disk::Since>,
 }
@@ -89,16 +93,18 @@ impl Volume {
     /// Whether other programs have little to write: it waits for that too.
     pub fn is_quick(&self) -> bool {
         let all = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        cfg!(test) || others(&all, self.waits.load(SeqCst).max(0) as u64) < 256 << 20
+        cfg!(test) || others(&all, ALL_WAIT.load(SeqCst).max(0) as u64) < 256 << 20
     }
 
     pub fn wrote(&self, bytes: usize) {
         self.waits.fetch_add(bytes as i64, SeqCst);
+        ALL_WAIT.fetch_add(bytes as i64, SeqCst);
     }
 
     /// These don't wait any more.
     pub fn safe(&self, bytes: i64) {
         self.waits.fetch_sub(bytes, SeqCst);
+        ALL_WAIT.fetch_sub(bytes, SeqCst);
     }
 
     /// Have it start with what was written to this file. It may find no room for
@@ -146,6 +152,13 @@ impl Volume {
     pub fn state(&self) -> (bool, bool) {
         let lost = self.test.as_ref().is_some_and(|since| since.lost());
         (self.works(), lost)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Volume {
+    fn drop(&mut self) {
+        ALL_WAIT.fetch_sub(*self.waits.get_mut(), SeqCst);
     }
 }
 

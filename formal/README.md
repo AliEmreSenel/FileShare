@@ -46,7 +46,7 @@ should be so, whatever the code does:
 | What a device says about itself reaches others by every way to find devices, however long its name is and however many addresses it has, with the most useful of these where not all fit. Nothing that was changed on the way is taken: every single bit, and cut off after every byte. | `fileshare-discovery`, `tests/every_way.rs`; `fileshare-bluetooth`, `ble.rs` |
 | On the local network a device answers for itself when it's asked, whoever else asks for what, and what it remembers of others is what they said last, in limited room: every order of five or six things it can hear. | `fileshare-discovery`, `lan.rs` |
 | A signed message to or from a server that relays or tells addresses counts only as it was signed: every single bit changed. What a device says about how to reach it directly the other one understands, however many addresses it has. | `fileshare-nat`, `tests/stun_codec.rs` and `ice/signal.rs` |
-| Nobody passes for a contact by their name: of two who are called the same, the one the user is less sure of is marked with the start of their ID wherever they show, whoever came first. What the user called someone stays. Every pair of how two can be known. | `fileshare-core`, `engine/names.rs` and `tests/engine.rs` |
+| Nobody passes for a contact by their name: of two who are called the same, the one the user is less sure of is marked with the start of their ID wherever they show, whoever came first. What the user called someone stays, and a name that's typed never leads to someone else who's called that. Every pair of how two can be known, also through a module. | `fileshare-core`, `engine/names.rs` and `tests/engine.rs`; `fileshare-daemon`, `people.rs` |
 | Someone who offers files and takes them back without end fills neither the memory, the disk nor the screen, and one who never stops talking keeps nobody else from being heard. | `fileshare-core`, `engine/ideal/liar.rs` and `transport.rs`; `fileshare-daemon`, `notify.rs` |
 | Whoever is let into someone else's group later isn't sent anything by its people before they were told. | `fileshare-daemon`, `groups/book.rs` |
 | A code to scan says what it was made of, whatever the device is called. | `fileshare-ipc`, `qr.rs` |
@@ -95,8 +95,8 @@ done after both, and has to lead to the same again.
 | An empty file | 869 |
 | The same over two connections at once, where one's messages overtake the other's | 174,600 |
 | Two files over two connections, and cancelling | 49,193 |
-| Several files on a disk that fails, is full, or loses what wasn't safe yet when the power goes | not all yet |
-| Something else at any place in the middle of what the disk does: cancelling, pausing, resuming, the next thing the disk does, a message and all that comes of it, a lost connection, also while the disk fails or is pulled out | not all yet: 635,000 |
+| Several files on a disk that fails, is full, says only once that it lost something, or loses what wasn't safe yet when the power goes | not all yet |
+| Something else at any place in the middle of what the disk does: cancelling, pausing, resuming, the next thing the disk does, a message and all that comes of it, a lost connection, also while the disk fails or is pulled out. For what comes in the middle of looking for files that moved, or that were on a drive the user goes on without, each place on its own | not all yet: 635,000 |
 | Two files that don't fit into one offer, so that one follows the other: all of the first row, with crashes | PARTS1 |
 | The same with pauses, files that disappear, and two connections | PARTS2 |
 
@@ -290,6 +290,9 @@ a pairing code. The checks don't run them.
   the same network can announce a code as their own and make many devices up,
   and on public servers others can crowd out what a device says about itself.
   They only keep devices from finding each other: nobody passes for another.
+* That names that look the same are taken for the same if their letters are of
+  different alphabets, such as a Cyrillic "а" for an "a". Capitals, accents
+  written in two ways and letters that can't be seen make no difference.
 * That devices find each other over the DHT or Nostr when their clocks differ by
   more than 15 hours. On the same network and at a server the clock is no matter.
 * What happens when the disk loses what it had saved.

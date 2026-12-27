@@ -91,8 +91,11 @@ pub fn prepare(package: &Path, kept: &Path, id: &str) -> wasmtime::Result<Compon
     }
     let ready = Component::new(engine(), &code)?;
     forget(kept, id);
-    // All of it or nothing, as it's run as it is.
-    write_atomic(&at, &ready.serialize()?)?;
+    // All of it or nothing, as it's run as it is. If there's no room for it, it
+    // takes as long the next time.
+    if let Err(e) = write_atomic(&at, &ready.serialize()?) {
+        tracing::warn!("{id} is made ready each time it starts: {e}");
+    }
     Ok(ready)
 }
 

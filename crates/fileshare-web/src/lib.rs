@@ -112,10 +112,14 @@ async fn up(around: Around) -> Result<(), Box<dyn std::error::Error + Send + Syn
             }
             if matches!(event, Event::Missed | Event::GroupsChanged) {
                 let all = Group::all(&**app.backend()).await.unwrap_or_default();
-                let asked = news.asked(&all).into_iter();
-                for g in asked.filter(|_| app.should_notify_offer()) {
-                    let id = g.to.trim_start_matches(Group::SCHEME);
-                    tell_host(id, notify::group_text(g));
+                let (new, over) = news.asked(&all);
+                for g in new.into_iter().filter(|_| app.should_notify_offer()) {
+                    if let Some(id) = g.id() {
+                        tell_host(id, notify::group_text(g));
+                    }
+                }
+                for id in over {
+                    tell_host(id, Default::default());
                 }
             }
             tell_user(app, &mut news, &event);

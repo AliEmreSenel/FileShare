@@ -6,7 +6,7 @@
   import ContactSheet from './ContactSheet.svelte';
   import Sheet from './Sheet.svelte';
   import { api } from '../lib/api';
-  import { nameOf, networks } from '../lib/people';
+  import { nameFor, nameOf, networks } from '../lib/people';
   import type { Person } from '../lib/types';
 
   export let person: Person;
@@ -45,8 +45,8 @@
       const all = [...ways, ...(p.ways ?? [p])];
       await api.peopleJoin(all.map((w) => w.way));
       const now = (await api.peopleList()).find((k) => k.ways.some((w) => w.to === person.way));
-      const peer = nameOf(all);
-      if (peer && now?.name !== person.name) await api.updatePeer({ peer, name: person.name });
+      const [peer, name] = [nameOf(all), nameFor(person, now)];
+      if (peer && name) await api.updatePeer({ peer, name });
     });
 </script>
 

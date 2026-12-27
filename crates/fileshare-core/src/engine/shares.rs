@@ -700,15 +700,15 @@ impl Transfer {
         }
     }
 
-    /// All that's here, for the others.
-    fn has(&self, s: &Swarm) -> Vec<Vec<ChunkRange>> {
+    /// All that's here, for the others. Once it's over only what has its place.
+    fn has(&self, s: &Swarm, over: bool) -> Vec<Vec<ChunkRange>> {
         let mut all: Vec<(u64, u64)> = Vec::new();
         for f in 0..self.manifest.files.len() {
             let (from, to) = (s.base[f], s.base[f + 1]);
             let whole = self.rec.finished.get(f).is_some_and(|at| at.is_some());
             let some = self.files[f]
                 .as_ref()
-                .filter(|_| !whole)
+                .filter(|_| !whole && !over)
                 .map(|rf| &rf.bitmap);
             let runs = some
                 .into_iter()
@@ -844,7 +844,7 @@ impl Transfer {
             own: self.rec.id,
             sender: self.rec.peer,
             files: files.collect(),
-            has: self.has(s),
+            has: self.has(s, true),
             until: Instant::now() + KEEP,
             metered: self.rec.allow_metered,
             held: false,
@@ -1152,7 +1152,7 @@ impl Node {
         }
         let t = st.transfers.get_mut(&own).filter(|t| t.gives());
         let Some(t) = t else { return };
-        for ranges in t.has(t.swarm.as_ref().unwrap()) {
+        for ranges in t.has(t.swarm.as_ref().unwrap(), false) {
             let what = Sharing::Has { ranges };
             ctx.ctl.reply(Msg::Shares { id, what });
         }

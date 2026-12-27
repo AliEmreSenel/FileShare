@@ -32,6 +32,9 @@ struct Disk {
     owes: BTreeSet<PathBuf>,
     /// It doesn't take a file with this name.
     barred: Option<String>,
+    /// It finds no room for the next file that it's to write. Only who has it do
+    /// that hears of it.
+    drops: bool,
 }
 
 thread_local! {
@@ -176,9 +179,29 @@ pub fn reads(at: &Path) -> io::Result<()> {
     }
 }
 
+/// What's written to a file is to get to the disk now.
+pub fn handed_over(at: &Path) -> io::Result<()> {
+    let done = on(at, |d| {
+        let written = d.written.remove(at).filter(|_| d.drops);
+        let Some(written) = written else {
+            return Ok(());
+        };
+        d.drops = false;
+        lose(at, written);
+        Err(io::Error::other("the disk is damaged"))
+    });
+    done.unwrap_or(Ok(()))
+}
+
+/// It loses the next file that it's to write, or no longer.
+pub fn drop_next(dir: &Path) {
+    on(dir, |d| d.drops = !d.drops);
+}
+
 /// A file is to be kept as it is. If some of it was lost, that's only said once,
 /// and only to who had it open.
 pub fn synced(at: &Path, open: Option<&Since>) -> io::Result<()> {
+    handed_over(at)?;
     let had = open.is_some_and(|since| since.lost());
     let done = on(at, |d| {
         d.written.remove(at);
@@ -304,7 +327,7 @@ pub fn takes(at: &Path) -> io::Result<()> {
 
 /// Whether something's wrong with it.
 pub fn trouble(dir: &Path) -> bool {
-    on(dir, |d| d.fails || d.full || d.barred.is_some()).unwrap_or(false)
+    on(dir, |d| d.fails || d.full || d.drops || d.barred.is_some()).unwrap_or(false)
 }
 
 /// Whether it lost something that nobody can know of yet.
@@ -329,6 +352,7 @@ pub fn power_cut(dir: &Path) {
             lost: d.lost,
             fails: d.fails,
             full: d.full,
+            drops: d.drops,
             barred: d.barred.take(),
             ..Disk::default()
         };
@@ -353,7 +377,8 @@ pub fn tidy(dir: &Path) {
 pub fn state(dir: &Path) -> String {
     let state = |d: &mut Disk| {
         let barred = d.barred.as_ref().map_or("", |_| " barred");
-        let bad = format!("{} {}{barred}", d.fails, d.full);
+        let drops = if d.drops { " drops" } else { "" };
+        let bad = format!("{} {}{barred}{drops}", d.fails, d.full);
         format!(" {:?} {:?} {:?} {bad}", d.written, d.owes, d.moved)
     };
     on(dir, state).unwrap_or_default()
