@@ -435,10 +435,11 @@ mod tests {
         discovery::MemDiscovery,
         engine::{
             disk::{self, Hangs},
-            AcceptOptions, Folder, NodeBuilder, NodeConfig, SendOptions,
+            AcceptOptions, Folder, NodeBuilder, NodeConfig, SendOptions, SessCtx,
         },
         store::Status,
         transport::MemNetwork,
+        wire::OneOf,
         Identity,
     };
     use std::{path::Path, sync::Arc, time::Duration};
@@ -658,6 +659,54 @@ mod tests {
         assert_eq!((all.bytes, all.given_up().len()), (0, 0));
     }
 
+    /// 40 files of a byte that Ann sends to Bob, who asks for them. They don't come,
+    /// but he can be told more on the session.
+    async fn small_ones(ann: &Node, bob: &Node, from: &Path) -> (TransferId, SessCtx, Hangs) {
+        std::fs::create_dir(from).unwrap();
+        for n in 0..40u8 {
+            std::fs::write(from.join(n.to_string()), [n]).unwrap();
+        }
+        let sent = ann.send(bob.peer_id(), vec![from.into()], SendOptions::default());
+        let id = sent.await.unwrap();
+        until(bob, id, |s| *s == Status::AwaitingDecision).await;
+        let hangs = Hangs::new(from);
+        bob.accept(id, AcceptOptions::default()).unwrap();
+        until(bob, id, |s| *s == Status::Active).await;
+        let st = bob.inner.st.lock().unwrap();
+        let s = &st.sessions[&ann.peer_id()][0];
+        let ctx = SessCtx {
+            peer: ann.peer_id(),
+            sid: s.id,
+            ctl: s.ctl.clone(),
+            asked: s.asked.clone(),
+            feats: s.feats.clone(),
+            probe_ack: s.probe_ack.clone(),
+        };
+        (id, ctx, hangs)
+    }
+
+    /// Who's asked twice may answer twice, also at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_same_can_come_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path(), Duration::from_millis(25)).await;
+        let from = dir.path().join("small");
+        let (id, ctx, _hangs) = small_ones(&ann, &bob, &from).await;
+        let file = bob.transfer(&id).unwrap().files[7].clone();
+        let data = std::fs::read(dir.path().join(&file.path)).unwrap();
+        let one = OneOf {
+            file: 7,
+            index: 0,
+            len: 1,
+        };
+        bob.on_chunks(&ctx, id, vec![one; 50], data.repeat(50), 50, None);
+        let done = || bob.transfer(&id).unwrap().files[7].complete;
+        assert!(happens(done).await);
+        assert_eq!(bob.transfer(&id).unwrap().bytes_done, 1);
+        let load = |t: &mut Transfer| t.load();
+        assert_eq!(bob.with(&id, load), Some(39));
+    }
+
     /// Nobody can fill the memory with what a module has to change back, however
     /// small it's going to be.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -665,28 +714,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let [ann, bob] = two(dir.path(), Duration::from_millis(25)).await;
         let from = dir.path().join("small");
-        std::fs::create_dir(&from).unwrap();
-        for n in 0..40u8 {
-            std::fs::write(from.join(n.to_string()), [n]).unwrap();
-        }
-        let sent = ann.send(bob.peer_id(), vec![from.clone()], SendOptions::default());
-        let id = sent.await.unwrap();
-        until(&bob, id, |s| *s == Status::AwaitingDecision).await;
-        let _hangs = Hangs::new(&from);
-        bob.accept(id, AcceptOptions::default()).unwrap();
-        until(&bob, id, |s| *s == Status::Active).await;
-        let ctx = {
-            let st = bob.inner.st.lock().unwrap();
-            let s = &st.sessions[&ann.peer_id()][0];
-            super::super::SessCtx {
-                peer: ann.peer_id(),
-                sid: s.id,
-                ctl: s.ctl.clone(),
-                asked: s.asked.clone(),
-                feats: s.feats.clone(),
-                probe_ack: s.probe_ack.clone(),
-            }
-        };
+        let (id, ctx, _hangs) = small_ones(&ann, &bob, &from).await;
         let held = |t: &mut Transfer| (t.line.unpacked.len() as u64) << 20;
         for file in 0..40 {
             let packed = Packed {

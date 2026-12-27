@@ -16,9 +16,11 @@ What you get
   SPAKE2, so a code can only be guessed online, and only three times before
   it burns. Servers, relays and DHTs only ever see ciphertext.
 - **You see exactly what you receive.** Before you accept, the offer shows
-  the sender's identity and fingerprint, the SAS words to compare, every
-  file with its size and BLAKE3 root, and the exact destination path. You
-  can accept only some files or choose a different folder.
+  who it's from and whether you know them, the words to compare with them,
+  the files with their sizes, and where they go. You can accept only some
+  files or choose a different folder. (With very many files you see the first
+  ones, and get all or none.) `fsh accept` also shows the sender's fingerprint
+  and each file's BLAKE3 root.
 - **Transfers that survive anything.** The receiver pulls chunks and checks
   each one against the signed manifest. Progress is written to disk.
   Transfers resume after network cuts, relay or server restarts, crashes on
@@ -113,12 +115,12 @@ get`/`set` edit it through the daemon):
 
 ```toml
 [node]
-accept_from_contacts = false   # take files from people you know without asking
+accept_from_contacts = false   # take files from verified contacts without asking
 
 [transports]
 tcp = true            # direct connections
-quic = true           # QUIC + NAT traversal
-ice = true            # hole punching signalled via the rendezvous server
+quic = false          # opt-in: QUIC, faster over long distances
+ice = false           # opt-in, with quic: hole punching signalled via the rendezvous server
 relay = true          # fall back to the server's relay
 webrtc = true         # direct connections with browsers
 
@@ -145,6 +147,22 @@ advertise = true      # list our relay in the public directory when serving
 access = "pass"
 trusted_issuers = ["self"]
 ```
+
+### Moving to a new computer
+
+Your contacts know this device by its key. To go on as the same one elsewhere:
+
+1. End FileShare on both computers: quit the app, and `fsh daemon stop`.
+2. Copy its folder with the key, contacts and transfers: `~/.local/state/fileshare`
+   on Linux, `~/Library/Application Support/fileshare` on macOS,
+   `%APPDATA%\fileshare` on Windows. And `daemon.toml` with your settings.
+3. Delete the folder on the old computer, or don't start FileShare there again.
+   With the same key on two, what's sent to you arrives at either of them.
+
+Files you were sending have to be at the same place there; otherwise their
+transfers wait for them. Whoever has the folder can pass for you, so don't
+send it to anyone. Without it, the new computer is a new device: add your
+contacts again, and have them remove the old one.
 
 Testing
 -------

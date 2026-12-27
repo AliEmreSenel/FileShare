@@ -743,8 +743,19 @@ mod tests {
         // It wouldn't start with that.
         for key in ["transports.tcp_bind", "transports.quic_bind"] {
             assert!(handler.set(key, "0.0.0.0".into()).is_err());
-            handler.set(key, "0.0.0.0:0".into()).unwrap();
+            handler.set(key, "127.0.0.1:0".into()).unwrap();
         }
+        // They count from the next start, unless they're put back.
+        assert!(handler.outstanding());
+        let was = DaemonConfig::default().transports;
+        handler
+            .set("transports.tcp_bind", was.tcp_bind.into())
+            .unwrap();
+        assert!(handler.outstanding());
+        handler
+            .set("transports.quic_bind", was.quic_bind.into())
+            .unwrap();
+        assert!(!handler.outstanding());
         let set = |key: &str, value| handler.set(key, value).unwrap();
         set("node.display_name", "Ann's phone".into());
         assert_eq!(node.display_name().as_deref(), Some("Ann's phone"));
@@ -762,6 +773,10 @@ mod tests {
         set("node.download_limit", 6000.into());
         let limits = node.rate_limits();
         assert_eq!((limits.upload, limits.download), (Some(5000), Some(6000)));
+        set("mailbox.enabled", true.into());
+        set("discovery.bluetooth", false.into());
+        set("node.accept_from_contacts", true.into());
+        assert!(!handler.outstanding());
     }
 
     /// Changing one setting changes that one.

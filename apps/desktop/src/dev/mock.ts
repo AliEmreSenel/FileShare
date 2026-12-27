@@ -23,12 +23,14 @@ const data: Record<string, unknown> = {
   get_status: {
     peer_id: 'me', fingerprint: 'q7x2-91af', name: 'Ali’s iPhone', listen: [], discovery: [],
     version: '0.2.0', mode: 'embedded', download_dir: '/Users/ali/Documents', state_dir: '/x',
+    servers: { set: 1, connected: scenario === 'alone' ? 0 : 1 }, restart: scenario === 'alone',
   },
   list_peers: empty ? [] : [
     { peer: 'p1', name: 'Maya', handle: null, verified: true, auto_accept: false, dest_dir: null, addresses: [], last_seen: now },
     { peer: 'p2', name: 'Work laptop', handle: null, verified: false, auto_accept: true, dest_dir: null, addresses: [], last_seen: now },
     { peer: 'p3', name: 'Jonas', handle: null, verified: false, auto_accept: false, dest_dir: null, addresses: [], last_seen: now },
   ],
+  free_space: 12_300_000_000,
   list_nearby_peers: empty ? [] : [
     { peer: 'p2', seq: 1, expires_at: now + 99, name: 'Work laptop', handle: null, addresses: [] },
     { peer: 'p9', seq: 1, expires_at: now + 99, name: 'Living room PC', handle: null, addresses: [] },
@@ -36,6 +38,8 @@ const data: Record<string, unknown> = {
   list_transfers: empty ? [] : [
     transfer({ id: '1'.repeat(32), status: 'AwaitingDecision', peer: 'p3', peer_name: 'Jonas',
       message: 'Holiday photos!', files: [file(0, 'Holiday/IMG_2041.jpg', 3_400_000), file(1, 'Holiday/IMG_2042.jpg', 2_900_000), file(2, 'Holiday/clip.mov', 48_000_000)], bytes_total: 54_300_000 }),
+    transfer({ id: 'a'.repeat(32), status: 'AwaitingDecision', peer: 'x4mm2k', peer_name: 'Mum’s new phone', stranger: true,
+      files: [file(0, 'Look at this.zip', 91_000_000_000)], bytes_total: 91_000_000_000 }),
     transfer({ id: '2'.repeat(32), role: 'Sender', peer: 'p2', peer_name: 'Work laptop',
       files: [file(0, 'Quarterly report.pdf', 12_000_000, 7_000_000)], bytes_total: 12_000_000, bytes_done: 7_000_000 }),
     transfer({ id: '5'.repeat(32), role: 'Sender', status: 'Offered', peer: 'p1', peer_name: 'Maya',
@@ -59,7 +63,7 @@ const data: Record<string, unknown> = {
     transports: { tcp: true, tcp_bind: '', quic: true, quic_bind: '', relay: true, webrtc: true },
     discovery: { lan: true, rendezvous: true, rendezvous_servers: ['wss://fs.myc.li'], mainline: true, kad: false, nostr: true, nostr_relays: [] },
     relay: { serve: 'off' },
-    mailbox: { enabled: false, max_bytes: 1048576 },
+    mailbox: { enabled: false, max_bytes: 1048576, ttl_secs: 604800 },
     gui: { notify_offers: true, notify_completions: true },
   },
   create_code: { code: '42-orbit-maple', qr_uri: 'fileshare://x', qr_svg: '<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="#000"/></svg>' },

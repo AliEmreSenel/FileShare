@@ -89,6 +89,7 @@ export const api = {
   /** Only a browser: save all that came in with a transfer, again. */
   save: host.save,
   /** Show a received file in the file manager. */
+  freeSpace: host.freeSpace,
   revealPath: host.revealPath,
   restartApp: host.restart,
   takePendingDeepLinks: host.takeLinks,

@@ -119,6 +119,7 @@ export const host: Host = {
   pickFilesOrFolders,
   pickDestinationFolder,
   openPath: (id, path) => invoke('open_path', { id, path }),
+  freeSpace: (path) => invoke('free_space', { path }),
   revealPath: (id, path) => invoke('reveal_path', { id, path }),
   restart: () => invoke('restart_app'),
   takeLinks: () => invoke('take_pending_deep_links'),

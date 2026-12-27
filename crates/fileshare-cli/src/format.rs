@@ -7,7 +7,7 @@ use fileshare_core::{
     store::{PeerEntry, Status},
     wire::Role,
 };
-use fileshare_ipc::{Group, GroupPerson, Known, StatusResult, Way};
+use fileshare_ipc::{Group, GroupPerson, Known, Servers, StatusResult, Way};
 use qrcode::{render::unicode, QrCode};
 use std::path::Path;
 
@@ -54,6 +54,19 @@ pub fn format_status(st: &StatusResult) -> String {
     };
     out.push_str(&format!("Listen:      {listen}\n"));
     out.push_str(&format!("Discovery:   {disc}\n"));
+    if let Some(Servers { set, connected }) = st.servers {
+        let only = if set > 0 && connected == 0 {
+            ": people on other networks may be out of reach"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "Servers:     {connected} of {set} connected{only}\n"
+        ));
+    }
+    if st.restart {
+        out.push_str("Some settings only count once FileShare was started again.\n");
+    }
     out
 }
 
@@ -259,7 +272,7 @@ pub fn human_rate(limit: Option<u64>) -> String {
 }
 
 /// Parse `2MB/s`, `500k`, `1.5MiB`, `750000`, or `off` / `none` / `0`
-/// (no limit). k/M/G are powers of 1000; KiB/MiB/GiB of 1024.
+/// (no limit). As everywhere in FileShare, a MB is 1024 KB.
 pub fn parse_rate(s: &str) -> Result<Option<u64>, String> {
     let t = s.trim().to_ascii_lowercase();
     let t = t
@@ -270,32 +283,9 @@ pub fn parse_rate(s: &str) -> Result<Option<u64>, String> {
     if matches!(t, "off" | "none" | "unlimited" | "0" | "") {
         return Ok(None);
     }
-    let split = t
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(t.len());
-    let (num, unit) = t.split_at(split);
-    let n: f64 = num
-        .parse()
-        .map_err(|_| format!("not a speed: {s:?} (try 2MB/s, 500k or off)"))?;
-    let mult: f64 = match unit.trim() {
-        "" | "b" => 1.0,
-        "k" | "kb" => 1e3,
-        "kib" => 1024.0,
-        "m" | "mb" => 1e6,
-        "mib" => 1024.0 * 1024.0,
-        "g" | "gb" => 1e9,
-        "gib" => 1024.0 * 1024.0 * 1024.0,
-        other => {
-            return Err(format!(
-                "unknown unit {other:?} in {s:?} (use k, MB, MiB ...)"
-            ))
-        }
-    };
-    let bytes = (n * mult).round();
-    if bytes < 1.0 {
-        return Ok(None);
-    }
-    Ok(Some(bytes as u64))
+    let rate = crate::relay::parse_size(t);
+    let rate = rate.map_err(|e| format!("{e} (try 2MB/s, 500k or off)"))?;
+    Ok(Some(rate).filter(|&r| r > 0))
 }
 
 /// The other network a transfer goes over, when it isn't FileShare's own:
@@ -550,6 +540,7 @@ pub fn format_group(g: &Group) -> String {
         let how = match p.shares {
             Some(true) => "passes on what's sent",
             _ if p.to.contains("://") => "only gets what's sent",
+            Some(false) if p.left => "left: only gets what you send",
             Some(false) => "said no: only gets what you send",
             None if p.unheard => "hasn't heard of it yet",
             None => "hasn't answered yet",
@@ -902,15 +893,20 @@ pub fn render_qr_unicode(data: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod rate_tests {
-    use super::parse_rate;
+    use super::{human_bytes, parse_rate};
 
     #[test]
     fn parses_speeds() {
-        assert_eq!(parse_rate("2MB/s"), Ok(Some(2_000_000)));
-        assert_eq!(parse_rate("500k"), Ok(Some(500_000)));
+        // The same that's shown then.
+        for shown in ["2.00 MiB/s", "500.00 KiB/s"] {
+            let rate = parse_rate(shown).unwrap();
+            assert_eq!(format!("{}/s", human_bytes(rate.unwrap())), shown);
+        }
+        assert_eq!(parse_rate("2MB/s"), Ok(Some(2 << 20)));
+        assert_eq!(parse_rate("500k"), Ok(Some(500 << 10)));
         assert_eq!(parse_rate("1.5MiB"), Ok(Some(1_572_864)));
         assert_eq!(parse_rate("750000"), Ok(Some(750_000)));
-        assert_eq!(parse_rate("10 kbps"), Ok(Some(10_000)));
+        assert_eq!(parse_rate("10 kbps"), Ok(Some(10 << 10)));
         assert_eq!(parse_rate("off"), Ok(None));
         assert_eq!(parse_rate("0"), Ok(None));
         assert!(parse_rate("fast").is_err());

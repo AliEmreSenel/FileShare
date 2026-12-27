@@ -485,6 +485,10 @@ export const host: Host = {
   pickDestinationFolder: async () => null,
   openPath: async (id, path) => saveFile(await call('received_path', { id, path })),
   save: (t) => save(t, whole),
+  freeSpace: async () => {
+    const { quota, usage } = (await navigator.storage?.estimate?.()) ?? {};
+    return quota === undefined || usage === undefined ? null : quota - usage;
+  },
   revealPath: async () => {},
   restart: async () => (connection === 'elsewhere' ? useHere() : location.reload()),
   takeLinks: async () => takeLink(),

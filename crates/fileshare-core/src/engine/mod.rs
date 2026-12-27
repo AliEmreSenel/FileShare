@@ -4361,22 +4361,27 @@ impl Node {
                     return None;
                 }
             } else {
-                // For what was asked for there's room.
+                // For what was asked for there's room. It may be there twice, if it
+                // was given up in between.
                 t.stalls = false;
-                let asked = |c: &OneOf| {
+                let mut seen = HashSet::new();
+                let asked = chunks.iter().map(|c| {
                     let of = t.inflight.get(&at(c)).map_or(0, |of| of.len);
-                    if u64::from(c.len) <= of {
+                    if u64::from(c.len) <= of && seen.insert(at(c)) {
                         c.len as usize
                     } else {
                         0
                     }
-                };
-                let room = chunks.iter().map(asked).sum::<usize>() as u64;
+                });
+                let asked: Vec<_> = asked.collect();
+                let room = asked.iter().sum::<usize>() as u64;
                 if !all.takes(t.load(), room, size) {
                     tracing::debug!("more of {id} comes than can be written");
                     let (mut from, mut some) = (0, Vec::new());
+                    let mut asked = asked.into_iter();
                     chunks.retain(|c| {
-                        let its = data.get(from..from + asked(c)).unwrap_or_default();
+                        let most = asked.next().unwrap_or_default();
+                        let its = data.get(from..from + most).unwrap_or_default();
                         some.extend_from_slice(its);
                         from += c.len as usize;
                         !its.is_empty()
@@ -8563,7 +8568,7 @@ fn describe_write_error(e: &Error, file: &str, dir: &Path, doing: &str) -> Strin
             if io.kind() == std::io::ErrorKind::PermissionDenied
                 || io.kind() == std::io::ErrorKind::ReadOnlyFilesystem =>
         {
-            format!("FileShare isn't allowed to write to {dir} (to save \"{file}\"). Paused: allow access or pick another folder, then resume.")
+            format!("FileShare isn't allowed to write to {dir} (to save \"{file}\"). Paused: allow access, then resume.")
         }
         Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
             format!("What had arrived of \"{file}\" keeps disappearing from {dir}. Paused: resume to get it once more.")

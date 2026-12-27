@@ -250,4 +250,4 @@ export function formatLimit(bps: number | null | undefined): string {
 }
 
 /** Speed limit choices offered in menus, bytes per second. */
-export const LIMIT_PRESETS = [100_000, 250_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000, 25_000_000];
+export const LIMIT_PRESETS = [100, 250, 500, 1024, 2048, 5120, 10_240, 25_600].map((kb) => kb * 1024);

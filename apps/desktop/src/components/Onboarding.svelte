@@ -86,21 +86,17 @@
       .then((r) => r.relays)
       .catch(() => relays);
   }
-  $: if (step === 'connection' && !poll) {
+  /** Until the step is left: it may only come later. */
+  function look(on: boolean) {
+    if (poll) clearInterval(poll);
+    poll = null;
+    if (!on) return;
     checkStart = Date.now();
     void check();
     poll = setInterval(check, 1500);
-  } else if (step !== 'connection' && poll) {
-    clearInterval(poll);
-    poll = null;
   }
-  $: if (poll && server !== 'checking') {
-    clearInterval(poll);
-    poll = null;
-  }
-  onDestroy(() => {
-    if (poll) clearInterval(poll);
-  });
+  $: look(step === 'connection');
+  onDestroy(() => look(false));
 
   async function allowNotifications() {
     const from = step;

@@ -22,7 +22,7 @@
   import ModuleActions from './components/ModuleActions.svelte';
   import { again, slowed, Transfers } from './lib/live';
   import { backCloses, steady } from './lib/page';
-  import { linkedBy, modules, peerLabel, unnamed, unsaved } from './lib/via';
+  import { cutOff, linkedBy, modules, peerLabel, unnamed, unsaved } from './lib/via';
   import { asPerson, bundles, everyoneIn, newIn, isLive, nameIn, type Bundle } from './lib/groups';
   import { isKeyed, named, networks, people as known, through, together } from './lib/people';
   import {
@@ -261,6 +261,7 @@
   /** For who can't see the row that appears, or the line at the top. */
   $: tell([
     ...(trouble ? [{ id: trouble, what: () => trouble! }] : []),
+    ...($cutOff ? [{ id: CUT_OFF, what: () => CUT_OFF }] : []),
     ...transfers
       .filter((t) => t.status === 'AwaitingDecision')
       .map((t) => ({ id: t.id, what: () => `${apart(peerLabel(t, $modules))} wants to send you ${describeFiles(t)}.` })),
@@ -404,9 +405,8 @@
         if (!peers.some((p) => p.peer === ev.peer)) void loadPeers();
         break;
       case 'peer_updated':
-        // They told us their name: refresh contacts and their transfers.
+        // What their transfers say of them comes by itself.
         void loadPeers();
-        void loadTransfers().catch(() => {});
         // Or they're blocked, and what they ask isn't shown.
         if (groups.length > 0) void loadGroups();
         break;
@@ -440,7 +440,14 @@
   // happened meanwhile.
   const loadStatus = again(async () => {
     status = await api.getStatus().catch(() => status);
+    const { set = 0, connected = 0 } = status?.servers ?? {};
+    alone = set > 0 && connected === 0 ? (alone ?? Date.now()) : null;
+    // It takes a moment at the start.
+    $cutOff = alone !== null && Date.now() - alone > 10_000;
   });
+  /** Since when it has no connection to a server. */
+  let alone: number | null = null;
+  const CUT_OFF = "No connection to the FileShare server. People on other networks may be out of reach.";
   const loadPeers = again(async () => {
     [peers, who] = await Promise.all([api.listPeers().catch(() => peers), api.peopleList().catch(() => who)]);
   });
@@ -554,6 +561,16 @@
     } catch (e) {
       notify('error', String(e));
     }
+  }
+
+  /** What they offer is declined with that. */
+  async function block(peer: string, name: string) {
+    await act(async () => {
+      await api.blockPeer(peer, true);
+      sheet = null;
+      notify('info', `Blocked ${name}. Unblock in Settings.`);
+    });
+    await Promise.all([loadPeers(), loadGroups()]);
   }
 
   const onSave = api.save && ((t: TransferSummary) => act(() => api.save!(t)));
@@ -710,12 +727,13 @@
     );
 
     // Every 2 s: who is nearby, and the modules while their settings show.
-    // Every 8 s: the modules otherwise.
+    // Every 8 s: the modules otherwise, and whether a server is there.
     let ticks = 0;
     timer = setInterval(async () => {
       ticks += 1;
       speeds = slowed(speeds, Date.now());
       await loadNearby();
+      if (ticks % 4 === 0) void loadStatus();
       if (sheet?.kind === 'settings' || ticks % 4 === 0) await loadModules();
     }, 2000);
   });
@@ -835,6 +853,8 @@
         <button type="button" class="btn" onclick={() => void api.restartApp()}>Restart FileShare</button>
       {/if}
     </div>
+  {:else if $cutOff}
+    <div class="conn soft"><span>{CUT_OFF}</span></div>
   {/if}
 
   <main inert={away} use:steady>
@@ -968,6 +988,7 @@
         sheet = null;
         void pickAndSend(p);
       }}
+      onBlock={block}
       onNotify={notify}
       onClose={() => (sheet = null)}
     />
@@ -1018,8 +1039,8 @@
       onVerifyPeer={async (peer) => {
         await act(() => api.updatePeer({ peer, verified: true }));
         await loadPeers();
-        await loadTransfers().catch(() => {});
       }}
+      onBlock={block}
       onClose={() => (sheet = null)}
     />
   {/key}
@@ -1276,6 +1297,10 @@
     border-radius: 12px;
     background: var(--danger-soft);
     font-size: 14px;
+  }
+
+  .conn.soft {
+    background: var(--accent-soft);
   }
 
   .conn span {

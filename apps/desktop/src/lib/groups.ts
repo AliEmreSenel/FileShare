@@ -43,7 +43,7 @@ export function listed(names: string[]): string {
 export function said(p: GroupPerson): string {
   if (p.to.includes('://')) return 'Gets files from you';
   if (p.shares) return 'Joined';
-  if (p.shares === false) return "Didn't join, gets files from you";
+  if (p.shares === false) return `${p.left ? 'Left' : "Didn't join"}, gets files from you`;
   return p.unheard ? "Hasn't seen the invitation yet" : "Hasn't answered yet";
 }
 

@@ -83,6 +83,8 @@ export interface TransferSummary {
   peer_name: string | null;
   peer_fingerprint: string;
   peer_verified: boolean;
+  /** They aren't one of the user's contacts. */
+  stranger?: boolean;
   sas: string;
   status: TransferStatus;
   paused_local: boolean;
@@ -203,6 +205,10 @@ export interface GuiStatus {
   metered?: boolean;
   pause_on_metered?: boolean;
   limits?: RateLimits;
+  /** Those for finding devices. Missing if none are used. */
+  servers?: { set: number; connected: number } | null;
+  /** Settings were changed that only count once FileShare was started again. */
+  restart?: boolean;
   mode: 'daemon' | 'embedded';
   download_dir: string;
   state_dir: string;
@@ -259,6 +265,7 @@ export interface AppConfig {
   mailbox?: {
     enabled: boolean;
     max_bytes: number;
+    ttl_secs: number;
   };
   relay?: {
     serve: 'off' | 'auto' | 'on';
@@ -399,6 +406,8 @@ export interface GroupPerson {
   /** They pass on what's sent to the group, or don't want to. Absent: they
    * haven't said. */
   shares?: boolean;
+  /** They did, and don't want to any more. */
+  left?: boolean;
   /** Their device doesn't know of the group yet. */
   unheard?: boolean;
 }

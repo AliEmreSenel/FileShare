@@ -13,6 +13,7 @@
   export let onAccept: (id: string, files: number[] | null, destDir: string) => void;
   export let onReject: (id: string) => void;
   export let onVerifyPeer: (peerId: string) => void;
+  export let onBlock: (peerId: string, name: string) => void;
   export let onClose: () => void;
   export let speed = 0;
 
@@ -26,6 +27,10 @@
       ? [...offer.files].sort((a, b) => Number(!!(b.failed ?? b.waits)) - Number(!!(a.failed ?? a.waits))).slice(0, most)
       : offer.files;
   let destDir = offer.dest_dir || defaultDownloadDir;
+  /** In that folder. */
+  let free: number | null = null;
+  $: if (deciding) void api.freeSpace(destDir).then((bytes) => (free = bytes), () => (free = null));
+  $: tight = deciding && free !== null && free < (canChoose ? chosenBytes : offer.bytes_total);
   let showWords = false;
 
   $: name = peerLabel(offer, $modules);
@@ -78,16 +83,25 @@
 </script>
 
 <Sheet title={deciding ? `From ${name}` : offer.role === 'Receiver' ? `From ${name}` : `To ${name}`} {onClose}>
-  <!-- Only worth asking before accepting something from someone we haven't
-       verified; once files are moving it's too late to matter. -->
-  {#if deciding && !offer.peer_verified && !foreign}
+  {#if deciding && offer.stranger}
+    <div class="group stranger">
+      <p>Not one of your contacts: anyone can call themselves {name}. Accepting adds them.</p>
+      <button type="button" class="btn plain" onclick={() => onBlock(offer.peer, name)}>Decline and block</button>
+    </div>
+  {/if}
+
+  <!-- Only worth asking before anything goes to or comes from someone we
+       haven't verified; once files are moving it's too late to matter. -->
+  {#if (deciding || offer.status === 'Offered') && !offer.peer_verified && !foreign}
     <div class="group sas">
       <button type="button" class="sas-head" onclick={() => (showWords = !showWords)} aria-expanded={showWords}>
         <Icon name="shield" size={18} />
         <span>Not verified yet · {showWords ? 'hide' : 'check safety words'}</span>
       </button>
       {#if showWords}
-        <p class="sas-hint">Ask {name} if they see the same words.</p>
+        <p class="sas-hint">
+          Ask {name} if they see the same words: {deciding ? 'on this transfer, or on' : 'in the question, or on'} your page in their list of people.
+        </p>
         <div class="words">
           {#each words as w}<span>{w}</span>{/each}
         </div>
@@ -199,10 +213,16 @@
     <div class="group">
       <button type="button" class="cell" onclick={changeDest}>
         <Icon name="folder" size={18} />
-        <span class="cell-main"><span class="cell-title">{baseName(destDir) || destDir}</span></span>
+        <span class="cell-main" title={destDir}>
+          <span class="cell-title">{baseName(destDir) || destDir}</span>
+          <span class="cell-sub">{destDir}</span>
+        </span>
         <span class="btn plain">Change</span>
       </button>
     </div>
+  {/if}
+  {#if tight}
+    <p class="hint bad">Only {formatBytes(free!)} free {isWeb || isMobile ? 'on this device' : 'there'}, so it may not fit.</p>
   {/if}
 
   <svelte:fragment slot="footer">
@@ -263,6 +283,16 @@
     cursor: pointer;
   }
 
+  .stranger {
+    padding: 12px 16px 6px;
+    margin-bottom: 12px;
+    font-size: 14px;
+  }
+
+  .stranger p {
+    margin: 0 0 4px;
+  }
+
   .sas-hint {
     margin: 4px 0 0;
     font-size: 14px;
@@ -297,10 +327,6 @@
     font-size: 13px;
   }
 
-  .bad {
-    color: var(--danger);
-  }
-
   .prio {
     font: inherit;
     font-size: 13px;
@@ -315,6 +341,10 @@
     margin: 6px 4px 0;
     font-size: 12px;
     color: var(--text-3);
+  }
+
+  .bad {
+    color: var(--danger);
   }
 
   .fbar {

@@ -535,6 +535,9 @@ pub struct GroupPerson {
     /// haven't said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shares: Option<bool>,
+    /// They did, and don't want to any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left: bool,
     /// Their device doesn't know of the group yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unheard: bool,

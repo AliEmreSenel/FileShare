@@ -31,6 +31,8 @@
 
   let name = person.name;
   let words: string[] = [];
+  /** Also once it's verified: they may still have to look. */
+  let showWords = false;
   let confirmRemove = false;
   let identities: IdentityInfo[] = [];
   let preferredIdentity = person.peer?.preferred_identity ?? '';
@@ -56,8 +58,8 @@
   }
 
   onMount(async () => {
-    if (peerId && !person.verified) await loadWords();
     if (peerId) {
+      await loadWords();
       const idRes = await api.identitiesList().catch(() => null);
       identities = idRes?.identities ?? [];
     }
@@ -98,7 +100,7 @@
     try {
       await api.updatePeer({ peer: peerId, ...patch });
       await onChanged();
-      if (patch.verified) person = { ...person, verified: true };
+      if (patch.verified !== undefined) person = { ...person, verified: patch.verified };
       if (patch.preferred_identity !== undefined) await loadWords();
     } catch (e) {
       preferredIdentity = person.peer?.preferred_identity ?? '';
@@ -189,12 +191,21 @@
     {#if !person.verified && words.length > 0}
       <h3 class="group-title">Safety check</h3>
       <div class="group sas">
-        <p class="muted">Compare these words with the ones on their screen. If they match, nobody is in between.</p>
+        <p class="muted">Compare these words with the ones on your page in their list of people. If they match, nobody is in between.</p>
         <div class="words">{#each words as w}<span>{w}</span>{/each}</div>
         <button type="button" class="btn plain" onclick={() => setFlag({ verified: true })}>They match</button>
       </div>
     {:else if person.verified}
-      <p class="verified"><Icon name="shield" size={16} /> Verified</p>
+      <button type="button" class="verified" onclick={() => (showWords = !showWords)} aria-expanded={showWords}>
+        <Icon name="shield" size={16} /> Verified · {showWords ? 'hide' : 'show'} the safety words
+      </button>
+      {#if showWords}
+        <div class="group sas">
+          <p class="muted">You said that these are also on your page in their list of people.</p>
+          <div class="words">{#each words as w}<span>{w}</span>{/each}</div>
+          <button type="button" class="btn plain" onclick={() => setFlag({ verified: false })}>They don’t match</button>
+        </div>
+      {/if}
     {/if}
 
   {/if}
@@ -329,6 +340,10 @@
 </Sheet>
 
 <style>
+  .cell-title {
+    white-space: normal;
+  }
+
   .head {
     display: flex;
     flex-direction: column;
@@ -387,9 +402,13 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
+    width: 100%;
+    padding: 0;
+    border: none;
+    background: none;
     color: var(--ok);
     font-weight: 600;
-    margin-top: 6px;
+    margin: 6px 0 10px;
   }
 
   .way {

@@ -145,6 +145,11 @@ impl Member {
         self.got < seq && self.yes != Some(false)
     }
 
+    /// Whether they said yes before they said no.
+    pub fn left(&self) -> bool {
+        self.yes == Some(false) && self.n > 1
+    }
+
     /// They haven't heard of it at all.
     pub fn unheard(&self) -> bool {
         self.got == 0

@@ -128,7 +128,7 @@ other what the group is sent, so it takes about as long for all as for one.
 
 | method | params | result |
 | --- | --- | --- |
-| `groups.list` | – | `[{to, name, me, owner?, asks, people: [{to, name?, shares?, unheard?, new?}]}]`. `me` is which of the user's identities is in it, `owner` who made it, if that isn't the user. While it `asks` the user hasn't said yet whether they want to be in it. `shares`: what they said to that; `unheard`: their device doesn't know of it yet; `new`: who made the group let them in since the user joined or was last told who's in it |
+| `groups.list` | – | `[{to, name, me, owner?, asks, people: [{to, name?, shares?, left?, unheard?, new?}]}]`. `me` is which of the user's identities is in it, `owner` who made it, if that isn't the user. While it `asks` the user hasn't said yet whether they want to be in it. `shares`: what they said to that; `left`: they had said yes before; `unheard`: their device doesn't know of it yet; `new`: who made the group let them in since the user joined or was last told who's in it |
 | `groups.create` | `{name, people: [way]}` | `{to}`; they're all asked |
 | `groups.change` | `{group, name?, add?: [way], remove?: [way]}` | `true`; for who made it. Who said no is asked again if they're added |
 | `groups.answer` | `{group, yes}` | `true` |

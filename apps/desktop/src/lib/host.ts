@@ -34,6 +34,8 @@ export interface Host {
   openPath(id: string, path: string): Promise<void>;
   /** A browser: save all that came in with this transfer, again. */
   save?(t: TransferSummary): Promise<void>;
+  /** How many bytes fit into a folder, if that can be told. */
+  freeSpace(dir: string): Promise<number | null>;
   /** Show a received file in the file manager. */
   revealPath(id: string, path: string): Promise<void>;
   /** Start again, or here instead of in another tab. */

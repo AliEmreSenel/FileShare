@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import CopyButton from './CopyButton.svelte';
   import Sheet from './Sheet.svelte';
   import { whileOpen } from '../lib/page';
   import Avatar from './Avatar.svelte';
@@ -193,7 +194,7 @@
       {#if code.qr_svg}<div class="qr">{@html code.qr_svg}</div>{/if}
       <p class="hint">Works once, for 10 minutes. Keep this open until they're added.</p>
       <div class="row">
-        <button type="button" class="btn" onclick={() => navigator.clipboard?.writeText(code!.code)}>Copy</button>
+        <CopyButton text={code.code} label="Copy" />
         <button type="button" class="btn" onclick={showCode}>New code</button>
       </div>
     {:else if codeErr}

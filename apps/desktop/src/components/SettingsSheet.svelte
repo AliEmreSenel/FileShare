@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
+  import CopyButton from './CopyButton.svelte';
   import ModuleSettings from './ModuleSettings.svelte';
   import { follow } from '../lib/page';
   import { api, askToNotify, baseName, isMac, isMobile, isWeb, mayNotify, pickDestinationFolder } from '../lib/api';
@@ -29,7 +30,6 @@
   let known = name;
   $: [name, known] = follow(name, known, status?.name ?? '');
   let qr: QrPayload | null = null;
-  let restartNeeded = false;
   let identities: IdentityInfo[] = [];
   let newIdentityLabel = '';
   let blocked: PeerEntry[] = [];
@@ -75,10 +75,10 @@
   let refused = 0;
   let advanced = false;
 
-  async function set(key: string, value: unknown, needsRestart = false) {
+  async function set(key: string, value: unknown) {
     try {
       cfg = await api.setConfig(key, value);
-      if (needsRestart) restartNeeded = true;
+      await onStatusChanged();
     } catch (e) {
       refused++;
       onNotify('error', `Could not change setting: ${String(e)}`);
@@ -86,15 +86,7 @@
   }
 
   const limitChoices = (cur?: number | null) => [...new Set([...LIMIT_PRESETS, ...(cur ? [cur] : [])])].sort((a, b) => a - b);
-  async function setLimit(key: 'node.upload_limit' | 'node.download_limit', v: string) {
-    await set(key, v ? Number(v) : null);
-    await onStatusChanged();
-  }
-
-  async function setAccept(on: boolean) {
-    await set('node.accept_from_contacts', on);
-    await onStatusChanged();
-  }
+  const setLimit = (key: 'node.upload_limit' | 'node.download_limit', v: string) => set(key, v ? Number(v) : null);
 
   // Closed with the keyboard, say: the field doesn't lose the focus first.
   onDestroy(saveName);
@@ -103,19 +95,30 @@
     const n = name.trim();
     if (n === known) return;
     await set('node.display_name', n || null);
-    await onStatusChanged();
   }
 
   async function toggleQr() {
-    qr = qr ? null : await api.myQr().catch(() => null);
+    try {
+      qr = qr ? null : await api.myQr();
+    } catch (e) {
+      onNotify('error', String(e));
+    }
   }
 
   async function changeDownloads() {
     const picked = await pickDestinationFolder(status?.download_dir);
-    if (picked) {
-      await set('node.download_dir', picked);
-      await onStatusChanged();
+    if (picked) await set('node.download_dir', picked);
+  }
+
+  let restarting = false;
+  async function restart() {
+    restarting = true;
+    try {
+      await api.restartApp();
+    } catch (e) {
+      onNotify('error', `Couldn't start again: ${String(e)}`);
     }
+    restarting = false;
   }
 
   let busy = false;
@@ -140,8 +143,7 @@
   async function setDefaultIdentity(slug: string) {
     try {
       await api.identitiesSetDefault(slug);
-      await refreshIdentities();
-      restartNeeded = true;
+      await Promise.all([refreshIdentities(), onStatusChanged()]);
     } catch (e) {
       onNotify('error', String(e));
     }
@@ -177,14 +179,19 @@
     </button>
     {#if qr}
       {#if qr.svg}<div class="qr">{@html qr.svg}</div>{/if}
-      <button type="button" class="btn plain" onclick={() => navigator.clipboard?.writeText(qr!.uri)}>
-        Copy link
-      </button>
+      <CopyButton text={qr.uri} label="Copy link" />
     {/if}
   </div>
 
-  {#if restartNeeded}
-    <p class="restart">Some changes apply the next time FileShare starts.</p>
+  {#if status?.restart}
+    <div class="restart">
+      {#if isMobile && !isWeb}
+        Some changes only count once you close FileShare and open it again.
+      {:else}
+        <span>Some changes only count once FileShare has started again. Transfers go on after that.</span>
+        <button type="button" class="btn" disabled={restarting} onclick={restart}>{isWeb ? 'Reload' : 'Restart'}</button>
+      {/if}
+    </div>
   {/if}
 
   {#if identities.length > 0}
@@ -253,7 +260,7 @@
           <input
             type="checkbox"
             checked={cfg.relay.serve !== 'off'}
-            onchange={(e) => set('relay.serve', e.currentTarget.checked ? 'auto' : 'off', true)}
+            onchange={(e) => set('relay.serve', e.currentTarget.checked ? 'auto' : 'off')}
           />
           <span></span>
         </span>
@@ -266,7 +273,7 @@
           <span class="cell-sub">
             {cfg.discovery.rendezvous_servers.length === 0
               ? 'Needs a FileShare server (Advanced → Servers).'
-              : `Files up to ${formatBytes(cfg.mailbox.max_bytes)} wait on your FileShare server, sealed so only they can open them, until their device picks them up.`}
+              : `Files up to ${formatBytes(cfg.mailbox.max_bytes)} wait on your FileShare server, sealed so only they can open them. Their device picks them up within ${Math.round(cfg.mailbox.ttl_secs / 86_400)} days, if this is switched on there too.`}
           </span>
         </span>
         <span class="switch">
@@ -287,7 +294,7 @@
           <span class="cell-sub">Without asking: from devices you've verified, and from contacts of modules that receive files. You can leave someone out on their page.</span>
         </span>
         <span class="switch">
-          <input type="checkbox" checked={cfg.node.accept_from_contacts} onchange={(e) => setAccept(e.currentTarget.checked)} />
+          <input type="checkbox" checked={cfg.node.accept_from_contacts} onchange={(e) => set('node.accept_from_contacts', e.currentTarget.checked)} />
           <span></span>
         </span>
       </label>
@@ -400,7 +407,7 @@
                 <span class="cell-sub">{detail}</span>
               </span>
               <span class="switch">
-                <input type="checkbox" checked={on} onchange={(e) => set(key, e.currentTarget.checked, true)} />
+                <input type="checkbox" checked={on} onchange={(e) => set(key, e.currentTarget.checked)} />
                 <span></span>
               </span>
             </label>
@@ -431,7 +438,7 @@
             <input
               type="checkbox"
               checked={cfg.node?.dedup ?? true}
-              onchange={(e) => set('node.dedup', e.currentTarget.checked, true)}
+              onchange={(e) => set('node.dedup', e.currentTarget.checked)}
             />
             <span></span>
           </span>
@@ -446,8 +453,7 @@
             onchange={(e) =>
               set(
                 'discovery.rendezvous_servers',
-                e.currentTarget.value.split(',').map((s) => s.trim()).filter(Boolean),
-                true
+                e.currentTarget.value.split(',').map((s) => s.trim()).filter(Boolean)
               )}
           />
         </div>
@@ -466,6 +472,10 @@
 </Sheet>
 
 <style>
+  .cell-title {
+    white-space: normal;
+  }
+
   .me {
     display: flex;
     flex-direction: column;
@@ -510,10 +520,16 @@
   }
 
   .restart {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    gap: 12px;
     margin: 8px 0 0;
     padding: 10px 14px;
     border-radius: 12px;
-    background: var(--accent-soft);
+    background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--bg);
     font-size: 14px;
   }
 

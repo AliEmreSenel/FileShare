@@ -245,6 +245,7 @@ impl Groups {
             },
             to,
             shares,
+            left: false,
             unheard,
             new: false,
         };
@@ -266,7 +267,10 @@ impl Groups {
             people: (g.people.iter())
                 .map(|p| {
                     let unheard = p.peer.is_some() && p.unheard();
-                    person(p.to.clone(), &p.calls, p.yes, unheard)
+                    GroupPerson {
+                        left: p.left(),
+                        ..person(p.to.clone(), &p.calls, p.yes, unheard)
+                    }
                 })
                 .collect(),
         });

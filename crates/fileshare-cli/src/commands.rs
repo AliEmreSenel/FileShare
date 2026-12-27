@@ -287,6 +287,14 @@ pub enum PeersSub {
     },
     /// Make one way to reach someone a person of its own again.
     Split { way: String },
+    /// Take nothing from a device any more, and end what's going on with it. It
+    /// isn't told.
+    Block { peer: String },
+    /// Take connections from a blocked device again.
+    Unblock { peer: String },
+    /// Forget a contact, with its name and settings. It can still offer files,
+    /// as a stranger.
+    Remove { peer: String },
     /// Accept files from this contact without asking, or ask again. For all
     /// contacts: `fsh config set node.accept_from_contacts true`.
     Accept {
@@ -1425,6 +1433,26 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
             };
             print_ok(json, &done, &format!("Files from {who} are {how}."))
         }
+        PeersSub::Block { peer } => {
+            let peer = parse_peer_id(&peer)?;
+            let done = b.peers_block(peer, true).await;
+            done.map_err(|e| e.to_string())?;
+            let done = serde_json::json!({ "ok": true, "peer": peer, "blocked": true });
+            print_ok(json, &done, &format!("Blocked {peer}."))
+        }
+        PeersSub::Unblock { peer } => {
+            let peer = parse_peer_id(&peer)?;
+            let done = b.peers_block(peer, false).await;
+            done.map_err(|e| e.to_string())?;
+            let done = serde_json::json!({ "ok": true, "peer": peer, "blocked": false });
+            print_ok(json, &done, &format!("{peer} isn't blocked any more."))
+        }
+        PeersSub::Remove { peer } => {
+            let peer = parse_peer_id(&peer)?;
+            b.peers_remove(peer).await.map_err(|e| e.to_string())?;
+            let done = serde_json::json!({ "ok": true, "peer": peer, "removed": true });
+            print_ok(json, &done, &format!("Removed {peer}."))
+        }
         PeersSub::List => {
             let list = Known::devices(&*b).await.map_err(|e| e.to_string())?;
             if json {
@@ -1748,6 +1776,9 @@ async fn handle_config(b: Arc<dyn Backend>, cmd: ConfigCmd, json: bool) -> Resul
                     "{}",
                     serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
                 );
+                if b.status().await.is_ok_and(|s| s.restart) {
+                    eprintln!("Some settings only count once FileShare was started again.");
+                }
             }
             Ok(())
         }

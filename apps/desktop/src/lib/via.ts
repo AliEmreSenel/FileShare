@@ -20,6 +20,9 @@ const can = (what: 'pause' | 'retry') => (t: Address, modules: Module[]) =>
 export const canPause = can('pause');
 export const canRetry = can('retry');
 
+/** This device has no connection to a server for finding others. */
+export const cutOff = writable(false);
+
 /** Transfers whose files the browser is about to get. */
 export const saving = writable<ReadonlySet<string>>(new Set());
 /** Those it couldn't get: FileShare has the only copy. */

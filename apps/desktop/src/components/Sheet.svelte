@@ -19,7 +19,8 @@
   $: void (title, tick().then(hold));
 
   function onKey(e: KeyboardEvent) {
-    if (e.key === 'Escape') onClose();
+    // While writing Japanese, say, it takes the suggestions away.
+    if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) onClose();
   }
 </script>
 

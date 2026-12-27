@@ -282,6 +282,31 @@ pub async fn reveal_path(
     crate::reveal::reveal(&path)
 }
 
+/// How many bytes fit into a folder, which may have to be made first. Nothing if
+/// the system doesn't say.
+#[tauri::command]
+pub async fn free_space(path: std::path::PathBuf) -> Option<u64> {
+    let ask = move || {
+        let there = path.ancestors().find(|p| p.exists())?;
+        #[cfg(unix)]
+        return rustix::fs::statvfs(there)
+            .ok()
+            .map(|s| s.f_bavail * s.f_frsize);
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+            let there: Vec<u16> = there.as_os_str().encode_wide().chain([0]).collect();
+            let mut free = 0;
+            let none = std::ptr::null_mut();
+            // SAFETY: the path ends with a zero, and what's null isn't wanted.
+            let said = unsafe { GetDiskFreeSpaceExW(there.as_ptr(), &mut free, none, none) };
+            (said != 0).then_some(free)
+        }
+    };
+    tauri::async_runtime::spawn_blocking(ask).await.ok()?
+}
+
 /// Start FileShare again: `fileshared`, to which the app connects again by itself.
 /// Or all of it, if that's in the app or can't be reached.
 #[tauri::command]

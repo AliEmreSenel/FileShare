@@ -566,6 +566,7 @@ pub fn run() {
             commands::call,
             commands::open_path,
             commands::reveal_path,
+            commands::free_space,
             commands::restart_app,
             commands::take_pending_deep_links,
             commands::take_pending_share,

@@ -5,7 +5,7 @@
 use fileshare_core::{store::Status, Identity, PeerId};
 use fileshare_daemon::{start_embedded, DaemonOptions, EmbeddedDaemon};
 use fileshare_ipc::{
-    protocol::{Group, SendParams},
+    protocol::{Group, SendParams, Servers},
     Backend,
 };
 use fileshare_rendezvous::server::{axum_handler, Hub, HubConfig};
@@ -209,6 +209,12 @@ async fn a_group_is_asked_agrees_and_shares() {
     bob.call("leave", json!({ "group": made })).await;
     eve.until("told that bob left", |g| who(g.unwrap()).is_empty())
         .await;
+    // Who made it can tell them from someone who never joined.
+    let left = |g: Option<&Group>| {
+        let mut left: Vec<_> = g.unwrap().people.iter().filter(|p| p.left).collect();
+        left.pop().is_some_and(|p| p.to == bob.id.to_string()) && left.is_empty()
+    };
+    ann.until("told that bob left", left).await;
     assert_eq!(bob.only_group().await, None);
     let wrong = json!({ "group": made, "add": [bob.id.to_string()] });
     let wrong = eve.is.backend.call_ext("groups.change", wrong).await;
@@ -216,6 +222,29 @@ async fn a_group_is_asked_agrees_and_shares() {
     ann.call("leave", json!({ "group": made })).await;
     eve.until("told that there's no group", |g| g.is_none())
         .await;
+}
+
+/// It says whether it's connected to its servers.
+#[tokio::test(flavor = "multi_thread")]
+async fn whether_a_server_is_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = a_server().await;
+    let nothing = "ws://127.0.0.1:1/v2/ws".to_string();
+    for (name, server, there) in [("ann", server, 1), ("bob", nothing, 0)] {
+        let device = Device::start(tmp.path(), name, &server).await;
+        let is = Servers {
+            set: 1,
+            connected: there,
+        };
+        let said = async || device.is.backend.status().await.unwrap().servers;
+        for _ in 0..100 {
+            if said().await == Some(is) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(said().await, Some(is));
+    }
 }
 
 /// Someone in a group is told who was let in after them, before anything goes

@@ -1293,6 +1293,17 @@ mod tests {
         assert_eq!(news.of(&t), None);
     }
 
+    /// Anyone can call themselves what a contact is called.
+    #[test]
+    fn an_offer_says_if_its_from_a_stranger() {
+        let mut t = to_ann();
+        t.role = Role::Receiver;
+        assert_eq!(offer_text(&t).0, "Ann wants to send you files");
+        t.stranger = true;
+        let says = "Ann, not a contact, wants to send you files";
+        assert_eq!(offer_text(&t).0, says);
+    }
+
     /// Whoever offers something and takes it back, again and again, can't fill
     /// the screen, and leaves nothing on it.
     #[test]

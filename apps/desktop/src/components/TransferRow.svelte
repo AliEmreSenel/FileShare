@@ -5,7 +5,7 @@
   import { isMobile, isWeb } from '../lib/api';
   import type { TransferSummary } from '../lib/types';
   import { people, seedOf } from '../lib/people';
-  import { canPause, canRetry, peerLabel, modules, saving, transferVia, unsaved } from '../lib/via';
+  import { canPause, canRetry, cutOff, peerLabel, modules, saving, transferVia, unsaved } from '../lib/via';
 
   export let t: TransferSummary;
   export let speed = 0;
@@ -39,7 +39,7 @@
   // named here changes, not ones read inside the function.
   $: line = lost
     ? `${what} · came in, but couldn't be saved. Press "Save" to try again`
-    : statusLine(t, pct, info, speed, what, hashing);
+    : statusLine(t, pct, info, speed, what, hashing, $cutOff);
 
   function statusLine(
     t: TransferSummary,
@@ -48,15 +48,17 @@
     speed: number,
     what: string,
     hashing: unknown,
+    cutOff: boolean,
   ): string {
     const needsDecision = t.status === 'AwaitingDecision';
     const active = t.status === 'Active';
     const incoming = t.role === 'Receiver';
     const size = formatBytes(t.bytes_total);
-    if (needsDecision) return `wants to send ${what} · ${size}`;
+    if (needsDecision) return `${t.stranger ? "isn't in your contacts · " : ''}wants to send ${what} · ${size}`;
     if (t.preparing && !info.isPaused) return `${what} · ${t.bytes_total ? `preparing ${Math.floor(pct)}% of ${size}` : 'looking for the files'}`;
     if (t.status === 'Offered' && !t.preparing) {
-      const waits = t.unheard ? "they'll be asked when their device is online" : 'waiting for them to accept';
+      const unheard = cutOff ? "they'll be asked once you're connected" : "they'll be asked when their device is online";
+      const waits = t.unheard ? unheard : 'waiting for them to accept';
       // It can't send from there otherwise.
       return `${what} · ${waits}${isWeb ? '. Keep this page open' : isMobile ? '. Keep FileShare open' : ''}`;
     }

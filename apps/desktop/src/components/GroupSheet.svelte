@@ -18,6 +18,7 @@
   /** It's there now. */
   export let onMade: (to: string) => void = () => {};
   export let onSend: (p: Person) => void = () => {};
+  export let onBlock: (peer: string, name: string) => void;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
   export let onClose: () => void;
   const close = whileOpen(() => onClose());
@@ -140,6 +141,10 @@
           <button type="button" class="btn" disabled={busy} onclick={leave}>No, thanks</button>
           <button type="button" class="btn primary" disabled={busy} onclick={() => change(() => api.groupsAnswer(group!.to, true))}>Join</button>
         </div>
+        {#if !people.some(isKeyed(group.owner!.to))}
+          <p class="muted">{nameIn(group.owner!)} isn’t in your contacts.</p>
+          <button type="button" class="btn plain" disabled={busy} onclick={() => onBlock(group!.owner!.to, nameIn(group!.owner!))}>Block them</button>
+        {/if}
       {:else}
         <button type="button" class="btn primary send" disabled={all.length === 0} onclick={() => onSend(asPerson(group!, people))}>
           <Icon name="send" size={18} /> Send files
@@ -187,6 +192,11 @@
           <div class="cell">
             <span class="cell-main">
               <span class="cell-title">{own ? 'Delete the group for everyone?' : `Leave ${group.name}?`}</span>
+              {#if !own}
+                <span class="cell-sub">
+                  You’re not seen in it any more, and pass nothing on. {nameIn(group.owner!)} can still offer you what they send to the group.
+                </span>
+              {/if}
             </span>
             <button type="button" class="btn" onclick={() => (leaving = false)}>Keep</button>
             <button type="button" class="btn danger" disabled={busy} onclick={leave}>{own ? 'Delete' : 'Leave'}</button>

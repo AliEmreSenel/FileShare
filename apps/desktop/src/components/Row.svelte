@@ -175,6 +175,19 @@
     font-size: 14px;
   }
 
+  /* With whom, and why it stands still, have to be legible. */
+  @media (max-width: 480px) {
+    .title,
+    .row:not(.attention) .sub {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      line-clamp: 2;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+  }
+
   @media (max-width: 420px) {
     .attention {
       flex-wrap: wrap;

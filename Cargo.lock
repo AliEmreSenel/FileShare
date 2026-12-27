@@ -2483,6 +2483,7 @@ dependencies = [
  "fileshare-ipc",
  "jni 0.21.1",
  "libc",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tauri",
@@ -2498,6 +2499,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
