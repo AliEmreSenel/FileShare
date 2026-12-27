@@ -3,8 +3,7 @@ mod common;
 use async_trait::async_trait;
 use fileshare_core::{
     crypto::noise::{NoiseXxAesGcm, SUITE_AESGCM},
-    engine::{events::Event, AcceptOptions, NodeBuilder, NodeConfig, SendOptions},
-    store::Status,
+    engine::{events::Event, AcceptOptions, NodeBuilder, NodeConfig, SendOptions, Status},
     transport::{Address, AsyncLink, Link, Listener, Signals, Transport},
     Identity, PeerId, Result,
 };
@@ -125,8 +124,8 @@ async fn transfer(drop_first: bool) {
         loop {
             let receiver = b.transfer(&id).unwrap();
             let sender = a.transfer(&id).unwrap();
-            assert!(!matches!(receiver.status, Status::Failed { .. }));
-            assert!(!matches!(sender.status, Status::Failed { .. }));
+            assert!(!matches!(receiver.status, Status::Cancelled { .. }));
+            assert!(!matches!(sender.status, Status::Cancelled { .. }));
             if receiver.status == Status::Completed && sender.status == Status::Completed {
                 assert_eq!(
                     std::fs::read(receiver.files[0].destination.as_ref().unwrap()).unwrap(),

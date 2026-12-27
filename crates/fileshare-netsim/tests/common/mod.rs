@@ -3,9 +3,8 @@
 use fileshare_core::{
     cdc::How,
     discovery::MemDiscovery,
-    engine::{AcceptOptions, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
+    engine::{AcceptOptions, Node, NodeBuilder, NodeConfig, SendOptions, Status, TransferSummary},
     manifest::TransferId,
-    store::Status,
     transport::{Address, Transport},
     Identity,
 };
@@ -345,8 +344,8 @@ pub async fn wait_status(
             }
             if tokio::time::Instant::now() >= deadline {
                 panic!(
-                    "timeout ({timeout:?}) waiting for {what}; state: {:?} {}/{} (paused_local={}, paused_remote={})",
-                    t.status, t.bytes_done, t.bytes_total, t.paused_local, t.paused_remote
+                    "timeout ({timeout:?}) waiting for {what}; state: {:?} {}/{} {:?}",
+                    t.status, t.bytes_done, t.bytes_total, t.waits
                 );
             }
         } else if tokio::time::Instant::now() >= deadline {

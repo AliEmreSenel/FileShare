@@ -13,8 +13,8 @@
 //!   over [`SimNet`].
 //! - [`SimRelayServer`] + [`SimRelayTransport`]: simulated reliable relay over
 //!   [`SimTcpStream`] (`PacketProto::Tcp`) with crash/restart support.
-//! - [`MitmTransport`] & [`MaliciousServerPeer`]: byte-stream MITM, packet-level
-//!   MITM, session replay, and manifest/hash/chunk substitution harness.
+//! - [`MitmTransport`] & [`rude_session`]: byte-stream MITM, packet-level
+//!   MITM, session replay, and someone who doesn't keep to the protocol.
 
 pub mod link;
 pub mod mitm;
@@ -26,10 +26,7 @@ pub mod rng;
 pub mod socket;
 
 pub use link::{LinkProfile, LossModel};
-pub use mitm::{
-    MaliciousAttack, MaliciousServerPeer, MitmController, MitmStats, MitmStreamPolicy,
-    MitmTransport,
-};
+pub use mitm::{rude_session, MitmController, MitmStats, MitmStreamPolicy, MitmTransport};
 pub use nat::{FirewallPolicy, NatConfig, NatKind, NatRouter, PacketProto};
 pub use net::{
     v4, v6, HostId, NetStats, PacketMitmConfig, SimInterface, SimNet, SocketId, VpnTunnel,

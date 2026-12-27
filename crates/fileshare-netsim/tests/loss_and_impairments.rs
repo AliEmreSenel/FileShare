@@ -12,8 +12,7 @@ use common::{
 use fileshare_core::{
     cdc::How,
     discovery::MemDiscovery,
-    engine::{NodeConfig, TransferSummary},
-    store::Status,
+    engine::{NodeConfig, Status, TransferSummary},
 };
 use fileshare_netsim::{
     v4, LinkProfile, LossModel, SimInterface, SimNet, SimQuicConfig, SimRelayServer,

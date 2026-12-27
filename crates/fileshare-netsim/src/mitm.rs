@@ -1,33 +1,23 @@
 //! Malicious-actor harness:
 //! - Byte-stream MITM (`MitmTransport`) capable of dropping, replaying,
 //!   reordering, bit-flipping, and injecting bytes into `Link` streams.
-//! - Session recorder / replayer (`SessionRecorder`) to replay old session bytes.
-//! - Protocol-level malicious server/peer (`MaliciousPeer`) that attempts
-//!   manifest substitution, signature tampering, path-traversal manifests,
-//!   chunk-hash substitution, forged chunk injection, and old-offer replay.
+//! - A session that says whatever a test wants it to ([`rude_session`]).
 
 use crate::rng::SimRng;
 use async_trait::async_trait;
 use fileshare_core::{
-    crypto::{self, HandshakeParams, SecureChannel, SecureSuite},
+    crypto::{self, HandshakeParams, SecureChannel},
     id::PeerId,
-    manifest::{chunk_hash, root, FileEntry, Manifest, SignedManifest, TransferId},
-    transport::{Address, AsyncLink, Link, Listener, Transport},
-    wire::{Msg, OfferReply},
-    Identity, PROTOCOL_VERSION, PROTOCOL_VERSION_CUTS,
+    transport::{Address, Link, Listener, Transport},
+    wire::Msg,
+    Identity, PROTOCOL_VERSION,
 };
 use std::{
     collections::VecDeque,
-    io,
-    pin::Pin,
     sync::{Arc, Mutex},
-    task::{Context, Poll},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::mpsc,
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Stream-level man-in-the-middle fault policy applied to bytes passing
 /// through a wrapped [`Link`].
@@ -332,343 +322,25 @@ fn wrap_link_mitm(link: Link, ctl: MitmController, record_outbound: bool) -> Lin
     }
 }
 
-/// Wrapper for [`AsyncLink`] that reads exact bytes or inspects protocol traffic.
-pub struct RecordingLink {
-    inner: Box<dyn AsyncLink>,
-    transcript: Arc<Mutex<Vec<u8>>>,
+/// A session with `victim` that says whatever it's told to: for someone who doesn't keep to the
+/// rules. What's sent is up to them: [`Msg::encode`] refuses what nobody should send.
+pub async fn rude_session(
+    who: &Identity,
+    transport: &dyn Transport,
+    at: &Address,
+    victim: PeerId,
+) -> fileshare_core::Result<SecureChannel> {
+    let link = transport.dial(at).await?;
+    let to = HandshakeParams {
+        expect: Some(victim),
+        pake: None,
+    };
+    let mut ch = crypto::connect(&crypto::noise::suites(), link, who, &to).await?;
+    let hello = Msg::Hello {
+        version: PROTOCOL_VERSION,
+        agent: "rude/1.0".into(),
+        features: Vec::new(),
+    };
+    ch.tx.send(&hello.encode()?).await?;
+    Ok(ch)
 }
-
-impl RecordingLink {
-    pub fn new(inner: Box<dyn AsyncLink>) -> (Self, Arc<Mutex<Vec<u8>>>) {
-        let t = Arc::new(Mutex::new(Vec::new()));
-        (
-            Self {
-                inner,
-                transcript: t.clone(),
-            },
-            t,
-        )
-    }
-}
-
-impl AsyncRead for RecordingLink {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = &res {
-            let newly = &buf.filled()[before..];
-            if !newly.is_empty() {
-                self.transcript.lock().unwrap().extend_from_slice(newly);
-            }
-        }
-        res
-    }
-}
-
-impl AsyncWrite for RecordingLink {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-/// Protocol-level attack modes executed by [`MaliciousServerPeer`].
-#[derive(Clone, Debug)]
-pub enum MaliciousAttack {
-    /// Send a valid `SignedManifest` signed by `other_sender` (not matching the
-    /// Noise session identity).
-    WrongSenderSignedManifest { other_sender: Identity },
-    /// Flip a byte inside `SignedManifest.bytes` so the signature fails.
-    TamperedManifestBytes,
-    /// Send a signed manifest with a path-traversal filename (`../escape.txt`).
-    PathTraversalManifest,
-    /// Send a valid signed manifest, wait for `OfferReply::Accept`, then reply
-    /// to `GetChunkMap` with substituted chunk hashes that aren't those of the root.
-    SubstituteChunkHashes,
-    /// Send a valid signed manifest and valid chunk hashes, wait for
-    /// `Msg::Request`, then reply with forged chunk bytes (`0xDEADBEEF...`).
-    SubstituteChunkData,
-    /// Replay an already-captured `Msg::Offer` (or old `SignedManifest`) with
-    /// mismatched digest / stale session state.
-    ReplayManifest(SignedManifest),
-}
-
-/// A malicious protocol peer/server running over a real `Transport` + Noise XX
-/// channel to test `fileshare-core`'s cryptographic and integrity defenses.
-pub struct MaliciousServerPeer {
-    pub identity: Identity,
-    suites: Vec<Arc<dyn SecureSuite>>,
-}
-
-impl MaliciousServerPeer {
-    pub fn new(identity: Identity) -> Self {
-        Self {
-            identity,
-            suites: crypto::noise::suites(),
-        }
-    }
-
-    pub fn peer_id(&self) -> PeerId {
-        self.identity.peer_id()
-    }
-
-    /// Connect to `target_addr` (expecting `victim_peer`) and execute `attack`.
-    /// Returns the `TransferId` used in the attack and any protocol messages
-    /// observed back from the victim before disconnect/failure.
-    pub async fn run_attack(
-        &self,
-        transport: Arc<dyn Transport>,
-        target_addr: &Address,
-        victim_peer: PeerId,
-        attack: MaliciousAttack,
-    ) -> fileshare_core::Result<(TransferId, Vec<Msg>)> {
-        let link = transport.dial(target_addr).await?;
-        let mut ch: SecureChannel = crypto::connect(
-            &self.suites,
-            link,
-            &self.identity,
-            &HandshakeParams {
-                expect: Some(victim_peer),
-                pake: None,
-            },
-        )
-        .await?;
-
-        ch.tx
-            .send(
-                &Msg::Hello {
-                    version: PROTOCOL_VERSION,
-                    agent: "malicious-relay/1.0".into(),
-                    features: vec!["resume".into()],
-                }
-                .encode()?,
-            )
-            .await?;
-
-        // Two chunks: the hash of a single one is known by the offer.
-        let real_data = b"verified-authentic-payload-bytes-for-test".repeat(160);
-        let chunk_size = 4096u32;
-        let real_chunks: Vec<_> = real_data.chunks(chunk_size as usize).collect();
-        let real_list = real_chunks.iter().map(|c| (c.len() as u32, chunk_hash(c)));
-        let real_list: Vec<_> = real_list.collect();
-        let size = real_data.len() as u64;
-        let real_root = root(PROTOCOL_VERSION_CUTS, chunk_size, size, &real_list);
-        let tid = TransferId::random();
-
-        let (signed_manifest, effective_tid) = match &attack {
-            MaliciousAttack::WrongSenderSignedManifest { other_sender } => {
-                let m = Manifest {
-                    version: PROTOCOL_VERSION_CUTS,
-                    transfer_id: tid,
-                    sender: other_sender.peer_id(),
-                    recipient: Some(victim_peer),
-                    created_at: 0,
-                    chunk_size,
-                    files: vec![FileEntry {
-                        path: "secret.bin".into(),
-                        size: real_data.len() as u64,
-                        root: real_root,
-                        mode: None,
-                        mtime: None,
-                        mime: None,
-                    }],
-                    message: Some("forged sender".into()),
-                    part: None,
-                    share: None,
-                };
-                (m.sign(other_sender)?, tid)
-            }
-            MaliciousAttack::TamperedManifestBytes => {
-                let m = Manifest {
-                    version: PROTOCOL_VERSION_CUTS,
-                    transfer_id: tid,
-                    sender: self.identity.peer_id(),
-                    recipient: Some(victim_peer),
-                    created_at: 0,
-                    chunk_size,
-                    files: vec![FileEntry {
-                        path: "tampered.bin".into(),
-                        size: real_data.len() as u64,
-                        root: real_root,
-                        mode: None,
-                        mtime: None,
-                        mime: None,
-                    }],
-                    message: None,
-                    part: None,
-                    share: None,
-                };
-                let mut s = m.sign(&self.identity)?;
-                let last = s.bytes.len() - 1;
-                s.bytes[last] ^= 0x55;
-                (s, tid)
-            }
-            MaliciousAttack::PathTraversalManifest => {
-                let m = Manifest {
-                    version: PROTOCOL_VERSION_CUTS,
-                    transfer_id: tid,
-                    sender: self.identity.peer_id(),
-                    recipient: Some(victim_peer),
-                    created_at: 0,
-                    chunk_size,
-                    files: vec![FileEntry {
-                        path: "../escaped.bin".into(),
-                        size: real_data.len() as u64,
-                        root: real_root,
-                        mode: None,
-                        mtime: None,
-                        mime: None,
-                    }],
-                    message: None,
-                    part: None,
-                    share: None,
-                };
-                // Sign raw bytes bypassing Manifest::validate() to test receiver validation.
-                let bytes = postcard::to_stdvec(&m)?;
-                let mut input = b"fileshare v2 manifest\0".to_vec();
-                input.extend_from_slice(&bytes);
-                let sig = self.identity.sign(&input).to_vec();
-                (SignedManifest { bytes, sig }, tid)
-            }
-            MaliciousAttack::SubstituteChunkHashes | MaliciousAttack::SubstituteChunkData => {
-                let m = Manifest {
-                    version: PROTOCOL_VERSION_CUTS,
-                    transfer_id: tid,
-                    sender: self.identity.peer_id(),
-                    recipient: Some(victim_peer),
-                    created_at: 0,
-                    chunk_size,
-                    files: vec![FileEntry {
-                        path: "payload.bin".into(),
-                        size: real_data.len() as u64,
-                        root: real_root,
-                        mode: None,
-                        mtime: None,
-                        mime: None,
-                    }],
-                    message: Some("attack".into()),
-                    part: None,
-                    share: None,
-                };
-                (m.sign(&self.identity)?, tid)
-            }
-            MaliciousAttack::ReplayManifest(old) => {
-                let m: Manifest = postcard::from_bytes(&old.bytes)?;
-                (old.clone(), m.transfer_id)
-            }
-        };
-
-        ch.tx
-            .send(
-                &Msg::Offer {
-                    manifest: signed_manifest,
-                }
-                .encode()?,
-            )
-            .await?;
-
-        let mut observed = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline {
-            let Ok(res) = tokio::time::timeout(Duration::from_millis(500), ch.rx.recv()).await
-            else {
-                break;
-            };
-            let Ok(bytes) = res else {
-                break;
-            };
-            let Ok(msg) = Msg::decode(&bytes) else {
-                break;
-            };
-            observed.push(msg.clone());
-            match (&attack, msg) {
-                (MaliciousAttack::SubstituteChunkHashes, Msg::GetChunkMap { id, file, .. })
-                    if id == effective_tid =>
-                {
-                    let bogus = real_list.iter().map(|c| (c.0, [0xAA; 32]));
-                    let _ = ch
-                        .tx
-                        .send(
-                            &Msg::ChunkMap {
-                                id,
-                                file,
-                                start: 0,
-                                chunks: bogus.collect(),
-                            }
-                            .encode()?,
-                        )
-                        .await;
-                }
-                (MaliciousAttack::SubstituteChunkData, Msg::GetChunkMap { id, file, .. })
-                    if id == effective_tid =>
-                {
-                    let _ = ch
-                        .tx
-                        .send(
-                            &Msg::ChunkMap {
-                                id,
-                                file,
-                                start: 0,
-                                chunks: real_list.clone(),
-                            }
-                            .encode()?,
-                        )
-                        .await;
-                }
-                (MaliciousAttack::SubstituteChunkData, Msg::Request { id, file, ranges })
-                    if id == effective_tid =>
-                {
-                    for r in ranges {
-                        for i in 0..r.count {
-                            let index = r.start + i as u64;
-                            let Some(real) = real_chunks.get(index as usize) else {
-                                continue;
-                            };
-                            let forged = vec![0xDEu8; real.len()];
-                            let _ = ch
-                                .tx
-                                .send(
-                                    &Msg::Chunk {
-                                        id,
-                                        file,
-                                        index,
-                                        data: forged,
-                                    }
-                                    .encode()?,
-                                )
-                                .await;
-                        }
-                    }
-                }
-                (
-                    _,
-                    Msg::OfferReply {
-                        reply: OfferReply::Reject { .. },
-                        ..
-                    },
-                ) => break,
-                _ => {}
-            }
-        }
-
-        Ok((effective_tid, observed))
-    }
-}
-
-/// Helper to spawn a passive MITM channel logger/injector on top of a `mpsc` if needed.
-pub fn _mitm_marker(_tx: mpsc::UnboundedSender<()>) {}

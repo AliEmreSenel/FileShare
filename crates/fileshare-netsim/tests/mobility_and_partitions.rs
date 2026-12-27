@@ -8,7 +8,7 @@ use common::{
     assert_received_tree_exact, assert_terminal_completed, make_quic_pair, replay_seed,
     send_and_accept, spawn_custom_peer, wait_status, write_standard_tree, DEFAULT_CHUNK_SIZE,
 };
-use fileshare_core::{discovery::MemDiscovery, store::Status, transport::Address};
+use fileshare_core::{discovery::MemDiscovery, engine::Status, transport::Address};
 use fileshare_netsim::{
     v4, v6, LinkProfile, LossModel, SimInterface, SimNet, SimQuicConfig, SimQuicTransport,
 };

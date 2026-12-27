@@ -10,7 +10,8 @@ use common::{
 };
 use fileshare_core::{
     discovery::MemDiscovery,
-    store::{RateLimits, Status},
+    engine::{Reason, Status},
+    store::RateLimits,
 };
 use fileshare_netsim::{v4, LinkProfile, LossModel, SimNet, SimQuicConfig, SimRelayServer};
 use std::{net::SocketAddr, time::Duration};
@@ -220,7 +221,7 @@ async fn pause_resume_both_sides_during_chaos() {
     )
     .await;
 
-    // Receiver pauses; sender must observe paused_remote and after in-flight
+    // Receiver pauses; the sender must hear of it and after in-flight
     // chunks drain, progress must halt completely.
     b.node.pause(id).unwrap();
     wait_status(
@@ -228,7 +229,7 @@ async fn pause_resume_both_sides_during_chaos() {
         id,
         Duration::from_secs(30),
         "sender observes remote pause",
-        |t| t.paused_remote,
+        |t| t.waits_for(Reason::Paused),
     )
     .await;
     // Allow already-dispatched in-flight QUIC chunks (up to max_inflight) to finish draining.
@@ -249,7 +250,7 @@ async fn pause_resume_both_sides_during_chaos() {
         id,
         Duration::from_secs(30),
         "receiver observes sender pause",
-        |t| t.paused_remote,
+        |t| t.waits_for(Reason::Paused),
     )
     .await;
     b.node.resume(id).unwrap();
@@ -306,7 +307,7 @@ async fn cancel_from_either_side_during_chaos_cleans_staging() {
         |t| t.bytes_done > 0,
     )
     .await;
-    a.node.cancel(id1, "sender-abort").unwrap();
+    a.node.cancel(id1, false).unwrap();
     let rb1 = wait_status(
         &b.node,
         id1,
@@ -317,7 +318,7 @@ async fn cancel_from_either_side_during_chaos_cleans_staging() {
     .await;
     assert!(matches!(
         rb1.status,
-        Status::Cancelled { by_local: false, ref reason } if reason == "sender-abort"
+        Status::Cancelled { by_local: false, ref reason } if reason.is_empty()
     ));
     common::assert_nothing_left(&b.download_dir());
 
@@ -332,7 +333,7 @@ async fn cancel_from_either_side_during_chaos_cleans_staging() {
     )
     .await;
     net.partition(a.host, b.host);
-    b.node.cancel(id2, "receiver-abort").unwrap();
+    b.node.cancel(id2, false).unwrap();
     common::assert_nothing_left(&b.download_dir());
     tokio::time::sleep(Duration::from_secs(5)).await;
     net.heal(a.host, b.host);
@@ -348,7 +349,7 @@ async fn cancel_from_either_side_during_chaos_cleans_staging() {
     assert!(
         matches!(
             sa2.status,
-            Status::Cancelled { by_local: false, ref reason } if reason == "receiver-abort"
+            Status::Cancelled { by_local: false, ref reason } if reason.is_empty()
         ),
         "sender status after heal: {:?}",
         sa2.status

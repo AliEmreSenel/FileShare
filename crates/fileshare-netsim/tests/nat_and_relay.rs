@@ -10,7 +10,7 @@ use common::{
     assert_received_tree_exact, assert_terminal_completed, replay_seed, send_and_accept,
     spawn_peer_with_config, wait_status, write_compact_tree, DEFAULT_CHUNK_SIZE,
 };
-use fileshare_core::{discovery::MemDiscovery, store::Status, transport::Address};
+use fileshare_core::{discovery::MemDiscovery, engine::Status, transport::Address};
 use fileshare_netsim::{
     v4, FirewallPolicy, LinkProfile, NatConfig, NatKind, PacketProto, SimNet, SimQuicConfig,
     SimRelayServer,

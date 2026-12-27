@@ -2,29 +2,33 @@
 //! - Packet-level MITM (drop, replay, flip, inject, reorder).
 //! - Stream-level MITM on Noise XX handshake & AEAD records.
 //! - Old-session byte-transcript replay attack.
-//! - Malicious relay/server substituting manifests, tampering signatures,
-//!   sending path-traversal manifests, substituting chunk hashes, and forging
-//!   chunk payloads.
+//! - Someone who sends files they shouldn't, other bytes than they said, and nonsense.
 
 mod common;
 
 use common::{
     assert_received_tree_exact, assert_terminal_completed, fast_node_config, make_quic_pair,
     replay_seed, send_and_accept, spawn_custom_peer, wait_status, write_compact_tree,
-    write_standard_tree, DEFAULT_CHUNK_SIZE,
+    write_standard_tree, SimPeer, DEFAULT_CHUNK_SIZE,
 };
 use fileshare_core::{
+    crypto::SecureChannel,
     discovery::MemDiscovery,
-    engine::{AcceptOptions, Event},
-    store::Status,
+    engine::{
+        list::{Entry, List},
+        rules::{End, Said, Says, Waits, Wanted},
+        AcceptOptions, Event, SendOptions, Status, TransferSummary,
+    },
+    manifest::{chunk_hash, TransferId},
     transport::Transport,
+    wire::{Msg, Not, Region, Sharing, Why},
     Identity,
 };
 use fileshare_netsim::{
-    v4, LinkProfile, MaliciousAttack, MaliciousServerPeer, MitmController, MitmStreamPolicy,
-    MitmTransport, PacketMitmConfig, SimNet, SimQuicConfig, SimQuicTransport,
+    rude_session, v4, LinkProfile, MitmController, MitmStreamPolicy, MitmTransport,
+    PacketMitmConfig, SimNet, SimQuicConfig, SimQuicTransport, SimRng,
 };
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, ops::Range, sync::Mutex, time::Duration};
 
 #[tokio::test(start_paused = true)]
 async fn packet_level_mitm_drop_replay_flip_inject_reorder() {
@@ -315,164 +319,343 @@ async fn session_replay_attack_is_rejected() {
     b.assert_outside_untouched();
 }
 
-#[tokio::test(start_paused = true)]
-async fn malicious_server_manifest_and_hash_and_chunk_substitution() {
-    let seed = replay_seed(6004);
+/// Alice and Bob, and someone who says what they like to Bob.
+async fn with_someone_rude(
+    seed: u64,
+) -> (SimPeer, SimPeer, Identity, impl AsyncFn() -> SecureChannel) {
     let net = SimNet::new(seed);
-    let ip_v = v4(10, 9, 0, 1);
-    let ip_m = v4(10, 9, 0, 2);
-    let hv = net.add_host("victim", ip_v);
-    let hm = net.add_host("malice", ip_m);
+    let quic = SimQuicConfig::default();
+    let (ip_a, ip_b, ip_r) = (v4(10, 9, 0, 1), v4(10, 9, 0, 2), v4(10, 9, 0, 3));
+    let (alice, bob, _) = make_quic_pair(&net, ip_a, ip_b, quic.clone(), |_| {}).await;
+    let host = net.add_host("rude", ip_r);
+    let via = SimQuicTransport::bind(net, host, SocketAddr::new(ip_r, 4433), quic).unwrap();
+    let who = Identity::from_seed([0x42; 32]);
+    let (me, at, to) = (who.clone(), bob.quic_addr().unwrap(), bob.node.peer_id());
+    let open = async move || rude_session(&me, &*via, &at, to).await.unwrap();
+    (alice, bob, who, open)
+}
 
-    let qv = SimQuicTransport::bind(
-        net.clone(),
-        hv,
-        SocketAddr::new(ip_v, 4433),
-        SimQuicConfig::default(),
-    )
-    .unwrap();
-    let qm = SimQuicTransport::bind(
-        net.clone(),
-        hm,
-        SocketAddr::new(ip_m, 4433),
-        SimQuicConfig::default(),
-    )
-    .unwrap();
+fn gives(files: u64, bytes: u64) -> Said {
+    Said {
+        n: 1,
+        says: Says::Gives,
+        waits: Waits::NONE,
+        wanted: Wanted {
+            files,
+            bytes,
+            without: 0,
+        },
+    }
+}
 
-    let disc = MemDiscovery::default();
-    let rng = net.fork_rng();
-    let sv: [u8; 32] = rng.random_bytes(32).try_into().unwrap();
-    let tmp_v = tempfile::tempdir().unwrap();
-    let victim = spawn_custom_peer(
-        "victim",
-        hv,
-        disc,
-        fast_node_config(tmp_v.path()),
-        sv,
-        vec![(qv.clone(), qv.advertised_addresses())],
-    )
-    .await;
-    let victim_addr = qv.advertised_addresses()[0].clone();
-    let victim_pid = victim.node.peer_id();
+/// A page of a list with one file.
+fn page_of(path: &str, size: u64) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut list = List::new(dir.path().join("list")).unwrap();
+    let entry = Entry {
+        path: path.into(),
+        size,
+        mtime: None,
+        mode: None,
+    };
+    list.push(entry).unwrap();
+    list.save().unwrap();
+    list.raw(0).unwrap().unwrap()
+}
 
-    let malice_id = Identity::from_seed([0x42; 32]);
-    let other_id = Identity::from_seed([0x99; 32]);
-    let malice = MaliciousServerPeer::new(malice_id);
-    let malice_pid = malice.peer_id();
+fn offer(id: TransferId, size: u64, page: Vec<u8>) -> Vec<u8> {
+    let offer = Msg::Offer {
+        id,
+        said: gives(1, size),
+        note: None,
+        share: None,
+        pages: 1,
+        page,
+    };
+    offer.encode().unwrap()
+}
 
-    // 1. Wrong sender signed manifest -> rejected at auth check, no transfer stored.
-    let (tid1, _) = malice
-        .run_attack(
-            qm.clone(),
-            &victim_addr,
-            victim_pid,
-            MaliciousAttack::WrongSenderSignedManifest {
-                other_sender: other_id,
+/// What they say next, unless that's nothing for a while.
+async fn hear(ch: &mut SecureChannel) -> Option<Msg> {
+    let next = tokio::time::timeout(Duration::from_secs(5), ch.rx.recv()).await;
+    Msg::decode(&next.ok()?.ok()?).ok()
+}
+
+#[tokio::test(start_paused = true)]
+async fn nobody_writes_outside_the_folder() {
+    let (_, bob, _, open) = with_someone_rude(replay_seed(6004)).await;
+    let id = TransferId::random();
+    let mut page = page_of("aa/escaped.bin", 5);
+    let at = page.windows(3).position(|w| w == b"aa/").unwrap();
+    page[at..at + 3].copy_from_slice(b"../");
+    let mut ch = open().await;
+    ch.tx.send(&offer(id, 5, page)).await.unwrap();
+    while hear(&mut ch).await.is_some() {}
+    assert!(bob.node.transfer(&id).is_none());
+    bob.assert_outside_untouched();
+}
+
+/// Other bytes than what they said the file is made of, or what can't be.
+#[tokio::test(start_paused = true)]
+async fn what_is_not_what_was_said_never_counts() {
+    let (_, bob, _, open) = with_someone_rude(replay_seed(6005)).await;
+    let real = b"verified-authentic-payload-bytes-for-test".repeat(160);
+    let size = real.len() as u64;
+    let hash = chunk_hash(&real);
+    let len = real.len() as u32;
+    let lies: [&[(u32, [u8; 32])]; 5] = [
+        &[(len, hash)],
+        &[(len, [0xAA; 32])],
+        &[(len - 1, hash)],
+        &[(len, hash), (len, hash)],
+        &[],
+    ];
+    for cuts in lies {
+        let id = TransferId::random();
+        let mut ch = open().await;
+        let page = page_of("payload.bin", size);
+        ch.tx.send(&offer(id, size, page)).await.unwrap();
+        let asks = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+        wait_status(&bob.node, id, Duration::from_secs(10), "an offer", asks).await;
+        bob.node.accept(id, AcceptOptions::default()).unwrap();
+        let mut asked = 0;
+        while let Some(msg) = hear(&mut ch).await {
+            let answer = match msg {
+                Msg::GetCuts { id, of } => Msg::Cuts {
+                    id,
+                    of,
+                    cuts: cuts.to_vec(),
+                    not: Vec::new(),
+                },
+                Msg::Get { id, what } => Msg::Pieces {
+                    id,
+                    data: vec![0xDE; what.iter().map(|(_, len)| *len as usize).sum()],
+                    what,
+                    by: Vec::new(),
+                },
+                _ => continue,
+            };
+            asked += 1;
+            if asked > 20 || ch.tx.send(&answer.encode().unwrap()).await.is_err() {
+                break;
+            }
+        }
+        assert!(asked > 0);
+        let t = bob.node.transfer(&id).unwrap();
+        assert_ne!(t.status, Status::Completed);
+        assert_eq!((t.bytes_done, t.counts.done), (0, 0));
+        assert!(!bob.download_dir().join("payload.bin").exists());
+        bob.node.cancel(id, false).unwrap();
+        bob.node.remove(id).unwrap();
+    }
+    bob.assert_outside_untouched();
+}
+
+/// Numbers that are often a problem, or just any.
+fn number(rng: &SimRng) -> u64 {
+    let some = [0, 1, 2, 5, 904, 6560, 6561, 1 << 20, 16 << 20, 1 << 32];
+    let more = [1 << 62, i64::MAX as u64, u64::MAX - 1, u64::MAX];
+    match rng.gen_range_usize(0, 4) {
+        0 => rng.next_u64(),
+        1 => more[rng.choose_index(more.len())],
+        _ => some[rng.choose_index(some.len())],
+    }
+}
+
+fn range(rng: &SimRng) -> Range<u64> {
+    let from = number(rng);
+    match rng.gen_range_usize(0, 4) {
+        0 => from..number(rng),
+        _ => from..from.saturating_add(number(rng)),
+    }
+}
+
+fn any(rng: &SimRng, ids: &[TransferId]) -> Msg {
+    fn some<T>(rng: &SimRng, one: impl Fn() -> T) -> Vec<T> {
+        let n = rng.gen_range_usize(0, 4);
+        (0..n).map(|_| one()).collect()
+    }
+    let id = ids[rng.choose_index(ids.len())];
+    let bytes = || rng.random_bytes(rng.gen_range_usize(0, 2000));
+    let region = || Region {
+        files: range(rng),
+        bytes: range(rng),
+    };
+    let at = || (number(rng), number(rng) as u32);
+    let not = || {
+        let all = [Why::Away, Why::Gone, Why::Unreadable, Why::Changed];
+        let more = [Why::Left, Why::Unsaved];
+        let all = [&all[..], &more].concat();
+        Not {
+            files: range(rng),
+            why: all[rng.choose_index(all.len())],
+            said: number(rng),
+        }
+    };
+    let said = || {
+        let all = [Says::Gives, Says::Thinks, Says::Takes, Says::Has];
+        let all = [&all[..], &[Says::No, Says::Stops]].concat();
+        let waits = postcard::to_stdvec(&(number(rng) as u16)).unwrap();
+        Said {
+            n: number(rng),
+            says: all[rng.choose_index(all.len())],
+            waits: postcard::from_bytes(&waits).unwrap(),
+            wanted: Wanted {
+                files: number(rng),
+                bytes: number(rng),
+                without: number(rng),
             },
-        )
-        .await
-        .unwrap();
-    assert!(victim.node.transfer(&tid1).is_none());
+        }
+    };
+    let page = || match rng.chance(0.5) {
+        true => page_of("payload.bin", number(rng) >> 3),
+        false => bytes(),
+    };
+    match rng.gen_range_usize(0, 17) {
+        0 => Msg::Offer {
+            id,
+            said: said(),
+            note: None,
+            share: rng.chance(0.3).then_some(ids[0]),
+            pages: number(rng),
+            page: page(),
+        },
+        1 | 2 => Msg::Say {
+            id,
+            said: said(),
+            heard: number(rng),
+        },
+        3 => Msg::Over {
+            id,
+            how: [None, Some(End::Complete), Some(End::Declined)][rng.choose_index(3)],
+        },
+        4 => Msg::GetList {
+            id,
+            page: number(rng),
+        },
+        5 => Msg::List {
+            id,
+            page: number(rng),
+            data: page(),
+        },
+        6 | 7 => Msg::GetCuts { id, of: region() },
+        8 => Msg::Cuts {
+            id,
+            of: region(),
+            cuts: some(rng, || (number(rng) as u32, [7; 32])),
+            not: some(rng, not),
+        },
+        9 | 10 => Msg::Get {
+            id,
+            what: some(rng, at),
+        },
+        11 => Msg::Pieces {
+            id,
+            what: some(rng, at),
+            by: some(rng, || "zstd".to_string()),
+            data: bytes(),
+        },
+        12 => Msg::Without {
+            id,
+            what: some(rng, at),
+            not: some(rng, not),
+        },
+        13 | 14 => Msg::Got {
+            id,
+            files: number(rng),
+            bytes: number(rng),
+            new: some(rng, || range(rng)),
+        },
+        15 => Msg::Shares {
+            id,
+            what: match rng.gen_range_usize(0, 5) {
+                0 => Sharing::Turn {
+                    nth: number(rng) as u32,
+                    of: number(rng) as u32,
+                    near: Vec::new(),
+                },
+                1 => Sharing::Here { new: true },
+                2 => Sharing::Has {
+                    ranges: some(rng, || range(rng)),
+                },
+                3 => Sharing::Asked {
+                    ranges: some(rng, || range(rng)),
+                },
+                _ => Sharing::Gone,
+            },
+        },
+        _ => Msg::Signal { data: bytes() },
+    }
+}
 
-    // 2. Tampered manifest bytes -> signature verification fails, no transfer stored.
-    let (tid2, _) = malice
-        .run_attack(
-            qm.clone(),
-            &victim_addr,
-            victim_pid,
-            MaliciousAttack::TamperedManifestBytes,
-        )
-        .await
-        .unwrap();
-    assert!(victim.node.transfer(&tid2).is_none());
+/// They send Bob whatever, about what he sends them and what they send him. He goes on, and so
+/// does what Alice sends him.
+#[tokio::test(start_paused = true)]
+async fn nonsense_harms_nobody_else() {
+    static WRONG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let at = info.location().map(ToString::to_string).unwrap_or_default();
+        if at.contains("fileshare-core") {
+            WRONG.lock().unwrap().push(info.to_string());
+        }
+        before(info);
+    }));
+    let seed = replay_seed(6006);
+    let (alice, bob, who, open) = with_someone_rude(seed).await;
+    let rng = SimRng::new(seed);
+    let (set, expected) = write_standard_tree(&alice.src_dir(), 16 << 10, &rng);
+    let patience = Duration::from_secs(60);
+    let honest = send_and_accept(&alice, &bob, &set, patience).await;
 
-    // 3. Path traversal manifest (`../escaped.bin`) -> validation rejects, canary untouched.
-    let (tid3, _) = malice
-        .run_attack(
-            qm.clone(),
-            &victim_addr,
-            victim_pid,
-            MaliciousAttack::PathTraversalManifest,
-        )
-        .await
-        .unwrap();
-    assert!(victim.node.transfer(&tid3).is_none());
-    victim.assert_outside_untouched();
-
-    // 4. Malicious server sends valid signed manifest, user accepts, server substitutes chunk hashes.
-    let v_clone = victim.node.clone();
-    let accept_task = tokio::spawn(async move {
-        let mut ev = v_clone.subscribe();
-        loop {
-            if let Ok(Event::OfferReceived { transfer }) = ev.recv().await {
-                if transfer.peer == malice_pid {
-                    let _ = v_clone.accept(transfer.id, AcceptOptions::default());
-                    return transfer.id;
+    let mine = bob.src_dir().join("payload.bin");
+    std::fs::write(&mine, vec![7; 6560]).unwrap();
+    let page = page_of("payload.bin", 6560);
+    let mut said = 0;
+    // Much of it ends what it's about, so there's always something new.
+    for _ in 0..8 {
+        let (to, what) = (who.peer_id(), vec![mine.clone()]);
+        let sent = bob.node.start_send(to, what, SendOptions::default()).await;
+        let ids = [sent.unwrap(), TransferId::random(), TransferId([9; 16])];
+        for round in 0..8 {
+            let mut ch = open().await;
+            let offer = offer(ids[1], 6560, page.clone());
+            if ch.tx.send(&offer).await.is_err() {
+                continue;
+            }
+            while let Some(msg) = hear(&mut ch).await {
+                if matches!(msg, Msg::Say { id, .. } | Msg::Over { id, .. } if id == ids[1]) {
+                    break;
                 }
             }
-        }
-    });
-    let (tid4, _) = malice
-        .run_attack(
-            qm.clone(),
-            &victim_addr,
-            victim_pid,
-            MaliciousAttack::SubstituteChunkHashes,
-        )
-        .await
-        .unwrap();
-    let accepted_id = accept_task.await.unwrap();
-    assert_eq!(accepted_id, tid4);
-    let summary4 = wait_status(
-        &victim.node,
-        tid4,
-        Duration::from_secs(10),
-        "fails on bogus hashes",
-        |t| matches!(t.status, Status::Failed { .. }),
-    )
-    .await;
-    assert!(
-        matches!(summary4.status, Status::Failed { ref reason } if reason.contains("doesn't match what they offered")),
-        "expected clear hash mismatch error, got: {:?}",
-        summary4.status
-    );
-    assert!(!victim.download_dir().join("payload.bin").exists());
-
-    // 5. Malicious server sends valid hashes, then substitutes forged chunk data!
-    let v_clone2 = victim.node.clone();
-    let accept_task2 = tokio::spawn(async move {
-        let mut ev = v_clone2.subscribe();
-        loop {
-            if let Ok(Event::OfferReceived { transfer }) = ev.recv().await {
-                if transfer.peer == malice_pid && transfer.id != tid4 {
-                    let _ = v_clone2.accept(transfer.id, AcceptOptions::default());
-                    return transfer.id;
+            if round == 1 {
+                let _ = bob.node.accept(ids[1], AcceptOptions::default());
+            }
+            for _ in 0..40 {
+                // Mostly what isn't refused at once, as that ends the session.
+                let right = std::iter::repeat_with(|| any(&rng, &ids).encode().ok());
+                let raw = match rng.chance(0.95) {
+                    true => right.flatten().next().unwrap(),
+                    false => postcard::to_stdvec(&any(&rng, &ids)).unwrap(),
+                };
+                let sent = ch.tx.send(&raw).await.is_ok();
+                let next = tokio::time::timeout(Duration::from_millis(20), ch.rx.recv());
+                // It ended the session: the next one goes on.
+                if !sent || next.await.is_ok_and(|r| r.is_err()) {
+                    break;
                 }
+                said += 1;
             }
         }
-    });
-    let (tid5, _) = malice
-        .run_attack(
-            qm.clone(),
-            &victim_addr,
-            victim_pid,
-            MaliciousAttack::SubstituteChunkData,
-        )
-        .await
-        .unwrap();
-    let _ = accept_task2.await.unwrap();
-    let t5 = victim.node.transfer(&tid5).unwrap();
-    assert_ne!(
-        t5.status,
-        Status::Completed,
-        "forged chunk must never complete"
-    );
-    assert_eq!(
-        t5.bytes_done, 0,
-        "forged chunk must never count as verified progress"
-    );
-    assert!(!victim.download_dir().join("payload.bin").exists());
-    victim.assert_outside_untouched();
+    }
+    assert!(said > 300, "only {said}");
+    let done = |t: &TransferSummary| t.status.is_final();
+    wait_status(&bob.node, honest, patience, "the honest one", done).await;
+    assert_terminal_completed(&alice.node, &bob.node, honest);
+    assert_received_tree_exact(&bob.download_dir(), &expected);
+    bob.assert_outside_untouched();
+    let wrong = WRONG.lock().unwrap();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[tokio::test(start_paused = true)]

@@ -3,10 +3,7 @@
 mod common;
 
 use common::{make_quic_pair, send_and_accept, wait_status};
-use fileshare_core::{
-    engine::{NodeConfig, TransferSummary},
-    store::Status,
-};
+use fileshare_core::engine::{NodeConfig, Status, TransferSummary};
 use fileshare_netsim::{LinkProfile, SimNet, SimQuicConfig};
 use std::time::Duration;
 use tokio::time::Instant;

@@ -3,8 +3,7 @@ use fileshare_core::{
     cdc::How,
     crypto::PakeCode,
     discovery::{Discovery, PeerRecord},
-    engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions},
-    store::Status,
+    engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, Status},
     transport::{Address, Transport},
     Identity,
 };

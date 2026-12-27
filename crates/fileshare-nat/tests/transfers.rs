@@ -11,8 +11,7 @@ use std::{
 use async_trait::async_trait;
 use fileshare_core::{
     cdc::How,
-    engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions},
-    store::Status,
+    engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, Status},
     transport::{Address, Transport},
     Identity,
 };
