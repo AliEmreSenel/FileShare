@@ -40,14 +40,17 @@ pub mod events;
 pub(crate) mod fsio;
 mod limits;
 mod line;
+pub mod list;
 mod marks;
 mod names;
 mod parts;
 mod paths;
+mod ranges;
 mod rules;
 mod shares;
 mod staged;
 mod volume;
+pub mod walk;
 pub use fsio::place;
 pub use limits::{SharedPolicy, Trust};
 

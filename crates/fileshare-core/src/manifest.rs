@@ -502,7 +502,7 @@ fn reserved(c: char) -> bool {
 }
 
 /// Names that are taken, in a few bytes each: there can be millions in a folder.
-type Names = HashSet<u64>;
+pub(crate) type Names = HashSet<u64>;
 
 /// This name, or one like it that every system can store.
 pub fn storable(name: &str) -> String {
@@ -524,7 +524,7 @@ pub fn storable(name: &str) -> String {
 
 /// The name a file or folder is sent under: its own, or one like it that every
 /// system can store and that nothing in `taken`, the ones next to it, has.
-fn sent_name(name: &OsStr, taken: &mut Names) -> String {
+pub(crate) fn sent_name(name: &OsStr, taken: &mut Names) -> String {
     let name = storable(&name.to_string_lossy());
     // Some systems don't tell upper from lower case.
     let mut free = |n: &str| {

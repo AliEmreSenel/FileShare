@@ -1,0 +1,499 @@
+//! The list of a transfer's files: there can be millions, so it's kept on the disk, in pages. All
+//! files one after the other are one long tape: a file is found by its number, by a byte of the tape
+//! that's in it, or by its folder.
+
+use crate::{manifest::validate_rel_path, Error, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    cmp::Ordering,
+    collections::VecDeque,
+    fs::File,
+    io::Write as _,
+    ops::Range,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+/// About how large a page is, before it's compressed. In tests a few files are several pages.
+const PAGE: usize = if cfg!(test) { 256 } else { 64 << 10 };
+/// The largest that's taken from someone else.
+const MOST: usize = 1 << 20;
+/// The longest tape: sums of two never overflow.
+const MOST_BYTES: u64 = 1 << 62;
+/// So many pages are kept in memory.
+const KEPT: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// With its folders, and `/` between them.
+    pub path: String,
+    pub size: u64,
+    /// When it was last changed, in seconds since 1970.
+    pub mtime: Option<i64>,
+    pub mode: Option<u32>,
+}
+
+/// One of them, and where it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub index: u64,
+    /// Its first byte on the tape.
+    pub start: u64,
+    pub entry: Entry,
+}
+
+impl Listed {
+    pub fn bytes(&self) -> Range<u64> {
+        self.start..self.start + self.entry.size
+    }
+}
+
+/// What's directly in a folder: a file, or another folder and all that's in there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Child {
+    pub name: String,
+    pub folder: bool,
+    /// Which files that is.
+    pub files: Range<u64>,
+    pub bytes: Range<u64>,
+}
+
+/// Folder by folder: what's in one is never apart.
+fn order(a: &str, b: &str) -> Ordering {
+    a.split('/').cmp(b.split('/'))
+}
+
+struct Page {
+    first: u64,
+    start: u64,
+    at: u64,
+    len: usize,
+}
+
+struct Open {
+    first: u64,
+    /// Where each begins, and where the last one ends.
+    starts: Vec<u64>,
+    all: Vec<Entry>,
+}
+
+pub struct List {
+    path: PathBuf,
+    pages: Vec<Page>,
+    end: u64,
+    files: u64,
+    bytes: u64,
+    last: String,
+    /// Those that go into the next page, and how much that is.
+    next: (Vec<Entry>, usize),
+    seen: Mutex<VecDeque<(usize, Arc<Open>)>>,
+}
+
+impl List {
+    /// A new one, in place of what was there.
+    pub fn new(path: PathBuf) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        File::create(&path)?;
+        Ok(Self {
+            path,
+            pages: Vec::new(),
+            end: 0,
+            files: 0,
+            bytes: 0,
+            last: String::new(),
+            next: Default::default(),
+            seen: Mutex::default(),
+        })
+    }
+
+    /// One that was all there when it was [saved](Self::save).
+    pub fn open(path: PathBuf) -> Result<Self> {
+        let all = std::fs::read(&path)?;
+        let mut it = Self {
+            path,
+            pages: Vec::new(),
+            end: 0,
+            files: 0,
+            bytes: 0,
+            last: String::new(),
+            next: Default::default(),
+            seen: Mutex::default(),
+        };
+        let mut rest = &all[..];
+        let number = |rest: &mut &[u8]| {
+            let (n, more) = rest.split_first_chunk::<8>()?;
+            *rest = more;
+            Some(u64::from_le_bytes(*n))
+        };
+        while !rest.is_empty() {
+            let head = number(&mut rest)
+                .zip(number(&mut rest))
+                .zip(number(&mut rest));
+            let page = head.and_then(|((len, files), bytes)| {
+                rest.split_off(..usize::try_from(len).ok()?)?;
+                Some((len as usize, files, bytes))
+            });
+            let Some((len, files, bytes)) = page else {
+                return Err(Error::malformed("the list of files is damaged"));
+            };
+            it.note(len, files, bytes);
+        }
+        if let Some(n) = it.pages.len().checked_sub(1) {
+            it.last = it
+                .page(n)?
+                .all
+                .last()
+                .map(|e| e.path.clone())
+                .unwrap_or_default();
+        }
+        Ok(it)
+    }
+
+    fn note(&mut self, len: usize, files: u64, bytes: u64) {
+        let (first, start, at) = (self.files, self.bytes, self.end + 24);
+        self.pages.push(Page {
+            first,
+            start,
+            at,
+            len,
+        });
+        self.end = at + len as u64;
+        self.files += files;
+        self.bytes += bytes;
+    }
+
+    pub fn files(&self) -> u64 {
+        self.files
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn pages(&self) -> u64 {
+        self.pages.len() as u64
+    }
+
+    /// The next one, in order.
+    pub fn push(&mut self, entry: Entry) -> Result<()> {
+        self.next.1 += entry.path.len() + 16;
+        self.next.0.push(entry);
+        match self.next.1 < PAGE {
+            true => Ok(()),
+            false => self.flush(),
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        let (all, _) = std::mem::take(&mut self.next);
+        if all.is_empty() {
+            return Ok(());
+        }
+        let page = zstd::bulk::compress(&postcard::to_stdvec(&all)?, 3)?;
+        self.add(&page)
+    }
+
+    /// Nothing more comes. It's there after a crash, too.
+    pub fn save(&mut self) -> Result<()> {
+        self.flush()?;
+        Ok(File::options().write(true).open(&self.path)?.sync_all()?)
+    }
+
+    /// The next page, as it is on the other device. What's in it may be anything.
+    pub fn add(&mut self, page: &[u8]) -> Result<()> {
+        let all = Self::read(page)?;
+        if all.is_empty() {
+            return Err(Error::malformed("a page without files"));
+        }
+        let mut bytes = self.bytes;
+        let mut last = self.last.as_str();
+        for e in &all {
+            validate_rel_path(&e.path)?;
+            let below = e
+                .path
+                .strip_prefix(last)
+                .is_some_and(|p| p.starts_with('/'));
+            if !last.is_empty() && (below || order(last, &e.path) != Ordering::Less) {
+                return Err(Error::malformed("files in the wrong order"));
+            }
+            last = &e.path;
+            bytes = bytes.saturating_add(e.size);
+        }
+        if bytes > MOST_BYTES {
+            return Err(Error::malformed("more than any disk can hold"));
+        }
+        let (files, bytes) = (all.len() as u64, bytes - self.bytes);
+        let mut file = File::options().append(true).open(&self.path)?;
+        // One that was written in part is written again.
+        file.set_len(self.end)?;
+        let head = [page.len() as u64, files, bytes].map(u64::to_le_bytes);
+        file.write_all(&[head.as_flattened(), page].concat())?;
+        self.last = last.to_string();
+        self.note(page.len(), files, bytes);
+        Ok(())
+    }
+
+    fn read(page: &[u8]) -> Result<Vec<Entry>> {
+        Ok(postcard::from_bytes(&zstd::bulk::decompress(page, MOST)?)?)
+    }
+
+    /// As it goes to the other device.
+    pub fn raw(&self, n: u64) -> Result<Option<Vec<u8>>> {
+        let page = usize::try_from(n).ok().and_then(|n| self.pages.get(n));
+        let Some(page) = page else { return Ok(None) };
+        let mut raw = vec![0; page.len];
+        super::fsio::read_at(&File::open(&self.path)?, &mut raw, page.at)?;
+        Ok(Some(raw))
+    }
+
+    fn page(&self, n: usize) -> Result<Arc<Open>> {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = seen.iter().position(|(of, _)| *of == n) {
+            let it = seen.remove(i).unwrap();
+            seen.push_front(it.clone());
+            return Ok(it.1);
+        }
+        let raw = self.raw(n as u64)?;
+        let all = Self::read(&raw.ok_or_else(|| Error::malformed("no such page"))?)?;
+        let Page { first, start, .. } = self.pages[n];
+        let ends = all.iter().scan(start, |at, e| {
+            *at += e.size;
+            Some(*at)
+        });
+        let starts = [start].into_iter().chain(ends).collect();
+        let open = Arc::new(Open { first, starts, all });
+        seen.push_front((n, open.clone()));
+        seen.truncate(KEPT);
+        Ok(open)
+    }
+
+    fn one(page: &Open, i: usize) -> Listed {
+        Listed {
+            index: page.first + i as u64,
+            start: page.starts[i],
+            entry: page.all[i].clone(),
+        }
+    }
+
+    pub fn get(&self, index: u64) -> Result<Listed> {
+        if index >= self.files {
+            return Err(Error::malformed("no such file"));
+        }
+        let page = self.page(self.pages.partition_point(|p| p.first <= index) - 1)?;
+        Ok(Self::one(&page, (index - page.first) as usize))
+    }
+
+    /// Where the file begins, or the tape ends.
+    pub fn start(&self, index: u64) -> Result<u64> {
+        match index < self.files {
+            true => Ok(self.get(index)?.start),
+            false => Ok(self.bytes),
+        }
+    }
+
+    pub fn span(&self, files: Range<u64>) -> Result<Range<u64>> {
+        Ok(self.start(files.start)?..self.start(files.end)?)
+    }
+
+    /// The one that this byte is in.
+    pub fn at(&self, byte: u64) -> Result<Listed> {
+        if byte >= self.bytes {
+            return Err(Error::malformed("no such byte"));
+        }
+        let page = self.page(self.pages.partition_point(|p| p.start <= byte) - 1)?;
+        let i = page.starts.partition_point(|s| *s <= byte) - 1;
+        Ok(Self::one(&page, i))
+    }
+
+    /// The first `most` of these at once.
+    pub fn some(&self, files: Range<u64>, most: usize) -> Result<Vec<Listed>> {
+        let end = files.end.min(self.files);
+        let mut all = Vec::new();
+        let mut at = files.start;
+        while at < end && all.len() < most {
+            let page = self.page(self.pages.partition_point(|p| p.first <= at) - 1)?;
+            let from = (at - page.first) as usize;
+            let to = page.all.len().min(from + most - all.len());
+            let to = to.min((end - page.first) as usize);
+            all.extend((from..to).map(|i| Self::one(&page, i)));
+            at = page.first + to as u64;
+        }
+        Ok(all)
+    }
+
+    /// The first after `from` that doesn't come `before` something, as those after it don't.
+    fn first(&self, from: u64, before: impl Fn(&str) -> bool) -> Result<u64> {
+        let (mut low, mut step) = (from, 1);
+        let mut high = loop {
+            let at = low.saturating_add(step).min(self.files);
+            if at == self.files || !before(&self.get(at)?.entry.path) {
+                break at;
+            }
+            (low, step) = (at, step * 2);
+        };
+        // What's at `low` is before it, or it's the first.
+        while low + 1 < high {
+            let mid = low + (high - low) / 2;
+            match before(&self.get(mid)?.entry.path) {
+                true => low = mid,
+                false => high = mid,
+            }
+        }
+        Ok(high)
+    }
+
+    /// The files in this folder; in "" they all are.
+    pub fn folder(&self, folder: &str) -> Result<Range<u64>> {
+        if folder.is_empty() || self.files == 0 {
+            return Ok(0..self.files);
+        }
+        let before = |p: &str| order(p, folder) == Ordering::Less;
+        let from = match before(&self.get(0)?.entry.path) {
+            true => self.first(0, before)?,
+            false => 0,
+        };
+        Ok(from..self.within(from, folder)?)
+    }
+
+    /// Up to where those from this one on are in the folder.
+    fn within(&self, from: u64, folder: &str) -> Result<u64> {
+        let is_in = |p: &str| p.strip_prefix(folder).is_some_and(|p| p.starts_with('/'));
+        match from < self.files && is_in(&self.get(from)?.entry.path) {
+            true => self.first(from, is_in),
+            false => Ok(from),
+        }
+    }
+
+    /// What's directly in a folder, `most` at a time: from the file `from` on, where the last
+    /// answer ended.
+    pub fn browse(&self, folder: &str, from: u64, most: usize) -> Result<Vec<Child>> {
+        let all = self.folder(folder)?;
+        let mut at = all.start.max(from);
+        let mut children = Vec::new();
+        while at < all.end && children.len() < most {
+            let Listed { entry, start, .. } = self.get(at)?;
+            let skip = if folder.is_empty() {
+                0
+            } else {
+                folder.len() + 1
+            };
+            let rest = &entry.path[skip..];
+            let (name, more) = rest
+                .split_once('/')
+                .map_or((rest, false), |(n, _)| (n, true));
+            let to = match more {
+                true => self.within(at, &entry.path[..skip + name.len()])?,
+                false => at + 1,
+            };
+            children.push(Child {
+                name: name.to_string(),
+                folder: more,
+                files: at..to,
+                bytes: start..self.start(to)?,
+            });
+            at = to;
+        }
+        Ok(children)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, size: u64) -> Entry {
+        Entry {
+            path: path.into(),
+            size,
+            mtime: Some(5),
+            mode: None,
+        }
+    }
+
+    fn a_list(dir: &std::path::Path) -> List {
+        let mut list = List::new(dir.join("list")).unwrap();
+        for n in 0..40 {
+            list.push(entry(&format!("a/{n:02}"), n % 3)).unwrap();
+        }
+        // What's in a folder is before what only begins like it.
+        for path in ["a/x/1", "a/x/y/2", "a/x!", "a.txt", "b/z/1", "b/z/2"] {
+            list.push(entry(path, 10)).unwrap();
+        }
+        list.save().unwrap();
+        list
+    }
+
+    #[test]
+    fn it_finds_files_by_number_byte_and_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = a_list(dir.path());
+        let mut sent = List::new(dir.path().join("sent")).unwrap();
+        assert!(made.pages() > 3);
+        for n in 0..made.pages() {
+            sent.add(&made.raw(n).unwrap().unwrap()).unwrap();
+        }
+        let opened = List::open(dir.path().join("sent")).unwrap();
+        for list in [made, sent, opened] {
+            assert_eq!((list.files(), list.bytes()), (46, 39 + 60));
+            let mut start = 0;
+            for n in 0..46 {
+                let it = list.get(n).unwrap();
+                assert_eq!((it.index, it.start), (n, start));
+                for byte in it.bytes() {
+                    assert_eq!(list.at(byte).unwrap(), it);
+                }
+                start += it.entry.size;
+            }
+            assert!(list.get(46).is_err() && list.at(99).is_err());
+            assert_eq!(list.some(30..99, 12).unwrap().len(), 12);
+            assert_eq!(list.some(40..99, 12).unwrap().len(), 6);
+            assert_eq!(list.folder("a").unwrap(), 0..43);
+            assert_eq!(list.folder("a/x").unwrap(), 40..42);
+            assert_eq!(list.folder("b/z").unwrap(), 44..46);
+            assert_eq!(list.folder("b/y").unwrap(), 44..44);
+            assert!(list.folder("c").unwrap().is_empty());
+            let names = |folder, from, most| {
+                let all = list.browse(folder, from, most).unwrap();
+                all.into_iter()
+                    .map(|c| (c.name, c.folder, c.files))
+                    .collect::<Vec<_>>()
+            };
+            let of = |n: &str, folder, files| (n.to_string(), folder, files);
+            assert_eq!(
+                names("", 0, 2),
+                [of("a", true, 0..43), of("a.txt", false, 43..44)]
+            );
+            assert_eq!(names("", 44, 9), [of("b", true, 44..46)]);
+            assert_eq!(
+                names("a", 39, 2),
+                [of("39", false, 39..40), of("x", true, 40..42)]
+            );
+            assert_eq!(list.browse("a/x", 0, 9).unwrap()[1].bytes, 49..59);
+        }
+    }
+
+    #[test]
+    fn what_someone_sends_is_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut list = List::new(dir.path().join("list")).unwrap();
+        let page =
+            |all: &[Entry]| zstd::bulk::compress(&postcard::to_stdvec(all).unwrap(), 3).unwrap();
+        list.add(&page(&[entry("b", 1)])).unwrap();
+        for wrong in [
+            &[entry("a", 1)][..],
+            &[entry("b", 1)],
+            &[entry("c", 1), entry("c", 1)],
+            &[entry("c", 1), entry("c/d", 1)],
+            &[entry("../c", 1)],
+            &[entry("c", u64::MAX)],
+            &[],
+        ] {
+            assert!(list.add(&page(wrong)).is_err());
+        }
+        assert!(list.add(b"nonsense").is_err());
+        list.add(&page(&[entry("c", 2)])).unwrap();
+        assert_eq!((list.files(), list.bytes()), (2, 3));
+    }
+}
