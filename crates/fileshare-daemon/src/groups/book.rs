@@ -1,10 +1,7 @@
-//! Who's in which group, and who knows that.
-//!
-//! A group is its maker's: only their device says who's in it. Everyone else
-//! says of themselves whether they want to be. Both say what they have to until
-//! the other one has heard it, so whatever's lost, and whoever was away, in the
-//! end it's the same for both.
+//! Who's in which group, and who knows that. What's said about it, and what
+//! comes of that, is in [`super::rules`].
 
+use super::rules::{next, Answers, Asked, Is, Maker, Said, Says};
 use fileshare_core::{
     manifest::{hidden, TransferId},
     PeerId,
@@ -21,40 +18,33 @@ const STRANGE: usize = 8;
 /// Someone who wasn't there for so long isn't looked for any more.
 const LONG: u64 = 30 * 24 * 3600;
 
-/// What the devices say to each other.
+/// What the devices say to each other, as [`Says`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Note {
-    /// Its maker: this is how it is.
     Is {
         id: TransferId,
         name: String,
-        /// Greater with each change.
-        seq: u64,
         /// Everyone who wants to be in it, with the name they gave.
         people: Vec<(PeerId, Option<String>)>,
-        /// Which time you were asked, and what you said last that was heard.
-        asked: u64,
-        heard: u64,
-        yes: Option<bool>,
+        #[serde(flatten)]
+        it: Is,
     },
-    /// Its maker: since this change you aren't in it, or there's no such group.
-    Not { id: TransferId, seq: Option<u64> },
-    /// To its maker: I know of this change, and want to be in it, or don't. Or
-    /// the user wasn't there yet.
+    Not {
+        id: TransferId,
+        seq: Option<u64>,
+    },
     Said {
         id: TransferId,
-        seq: u64,
-        asked: u64,
-        /// Greater with each answer, and which of them you've heard.
-        n: u64,
-        heard: u64,
-        yes: Option<bool>,
+        #[serde(flatten)]
+        it: Said,
         #[serde(default)]
         name: Option<String>,
     },
-    /// To its maker: I know that I'm not in it, since then.
-    Bye { id: TransferId, seq: Option<u64> },
+    Bye {
+        id: TransferId,
+        seq: Option<u64>,
+    },
 }
 
 /// Someone in a group of this device's user.
@@ -65,13 +55,8 @@ pub(super) struct Member {
     pub peer: Option<PeerId>,
     /// What they call themselves.
     pub calls: Option<String>,
-    /// They pass on what's sent to the group.
-    pub yes: Option<bool>,
-    /// The change with which they were asked, and their last answer.
-    asked: u64,
-    n: u64,
-    /// The last change they know of.
-    got: u64,
+    #[serde(flatten)]
+    pub knows: Asked,
     /// When something last changed that they are to know.
     at: u64,
 }
@@ -91,15 +76,10 @@ pub(super) struct Theirs {
     pub id: TransferId,
     pub owner: PeerId,
     pub name: String,
-    seq: u64,
     /// Everyone else.
     pub people: Vec<(PeerId, Option<String>)>,
-    asked: u64,
-    n: u64,
-    /// With a no it's only here until its maker knows, and so that the user
-    /// isn't asked the same twice.
-    pub yes: Option<bool>,
-    heard: u64,
+    #[serde(flatten)]
+    pub knows: Answers,
     /// Who was in it when the user joined, or was last told who's new.
     #[serde(default)]
     seen: Vec<PeerId>,
@@ -125,62 +105,23 @@ pub(super) struct Book {
 }
 
 impl Member {
-    fn new(to: String, asked: u64, at: u64) -> Self {
-        Self {
-            peer: to.parse().ok(),
-            to,
-            calls: None,
-            yes: None,
-            asked,
-            n: 0,
-            got: 0,
-            at,
-        }
-    }
-
-    /// There's something they don't know. Who doesn't want to be in it needn't.
-    fn waits(&self, seq: u64) -> bool {
-        self.got < seq && self.yes != Some(false)
-    }
-
-    /// Whether they said yes before they said no.
-    pub fn left(&self) -> bool {
-        self.yes == Some(false) && self.n > 1
-    }
-
-    /// They haven't heard of it at all.
-    pub fn unheard(&self) -> bool {
-        self.got == 0
+    fn agrees(&self) -> bool {
+        self.knows.yes == Some(true)
     }
 }
 
 impl Own {
     /// Everyone's to know.
-    fn changed(&mut self, now: u64) {
-        self.seq += 1;
+    fn changed(&mut self, seq: u64, now: u64) {
+        self.seq = seq;
         self.people.iter_mut().for_each(|p| p.at = now);
-    }
-
-    fn is(&self, to: &Member) -> Note {
-        let agreed = self.people.iter().filter(|p| p.yes == Some(true));
-        Note::Is {
-            id: self.id,
-            name: self.name.clone(),
-            seq: self.seq,
-            people: agreed
-                .filter_map(|p| Some((p.peer?, p.calls.clone())))
-                .collect(),
-            asked: to.asked,
-            heard: to.n,
-            yes: to.yes,
-        }
     }
 }
 
 impl Theirs {
     /// Whether the user is in it, and doesn't know that this one is.
     pub fn is_new(&self, who: &PeerId) -> bool {
-        self.yes == Some(true) && !self.seen.contains(who)
+        self.knows.yes == Some(true) && !self.seen.contains(who)
     }
 
     fn newcomers(&mut self) -> Vec<PeerId> {
@@ -188,31 +129,6 @@ impl Theirs {
         let seen = std::mem::replace(&mut self.seen, all);
         let new = self.seen.iter().filter(|who| !seen.contains(who));
         new.copied().collect()
-    }
-
-    fn said(&self) -> Note {
-        Note::Said {
-            id: self.id,
-            seq: self.seq,
-            asked: self.asked,
-            n: self.n,
-            heard: self.heard,
-            yes: self.yes,
-            name: None,
-        }
-    }
-
-    fn waits(&self) -> bool {
-        self.n > self.heard
-    }
-}
-
-impl Gone {
-    fn not(&self) -> Note {
-        Note::Not {
-            id: self.id,
-            seq: Some(self.seq),
-        }
     }
 }
 
@@ -222,6 +138,37 @@ impl Book {
         for g in &mut self.theirs {
             g.people.retain(|(who, _)| who != me);
         }
+    }
+
+    /// What the user, who made this group, knows of someone.
+    fn maker(&self, id: TransferId, who: &PeerId) -> Maker {
+        let g = self.own.iter().find(|g| g.id == id);
+        let mut gone = self.gone.iter().filter(|g| g.id == id && g.who == *who);
+        Maker {
+            seq: g.map(|g| g.seq),
+            one: g.and_then(|g| Some(g.people.iter().find(|p| p.peer == Some(*who))?.knows)),
+            gone: gone.next().map(|g| g.seq),
+        }
+    }
+
+    fn note(&self, id: TransferId, says: Says) -> Option<Note> {
+        Some(match says {
+            Says::Is(it) => {
+                let g = self.own.iter().find(|g| g.id == id)?;
+                let agreed = g.people.iter().filter(|p| p.agrees());
+                Note::Is {
+                    id,
+                    name: g.name.clone(),
+                    people: agreed
+                        .filter_map(|p| Some((p.peer?, p.calls.clone())))
+                        .collect(),
+                    it,
+                }
+            }
+            Says::Not(seq) => Note::Not { id, seq },
+            Says::Said(it) => Note::Said { id, it, name: None },
+            Says::Bye(seq) => Note::Bye { id, seq },
+        })
     }
 
     /// What `from` said to `me`, and what to say to it. `known`: the user knows
@@ -234,159 +181,159 @@ impl Book {
         known: bool,
         now: u64,
     ) -> Option<Note> {
-        match note {
+        let (id, says) = match note {
             Note::Is {
                 id,
                 name,
-                seq,
-                mut people,
-                asked,
-                heard,
-                yes,
+                people,
+                it,
             } => {
-                if self.own.iter().any(|g| g.id == id) {
-                    return None;
-                }
-                people.retain(|(who, _)| *who != me);
-                let at = self.theirs.iter().position(|g| g.id == id);
-                let at = at.or_else(|| {
-                    let open = |g: &&Theirs| g.yes.is_none();
-                    let theirs = self.theirs.iter().filter(|g| g.owner == from).count();
-                    let room = known || self.theirs.iter().filter(open).count() < STRANGE;
-                    (theirs < MANY && room && people.len() <= MOST).then(|| {
-                        self.theirs.push(Theirs {
-                            id,
-                            owner: from,
-                            name: String::new(),
-                            seq: 0,
-                            people: Vec::new(),
-                            asked: 0,
-                            n: 0,
-                            yes: None,
-                            heard: 0,
-                            seen: Vec::new(),
-                            at: now,
-                        });
-                        self.theirs.len() - 1
-                    })
-                })?;
-                let g = &mut self.theirs[at];
-                if g.owner != from || (asked, seq) < (g.asked, g.seq) || people.len() > MOST {
-                    return None;
-                }
-                if asked > g.asked {
-                    (g.asked, g.n, g.heard, g.yes, g.at) = (asked, 0, 0, None, now);
-                }
-                (g.name, g.seq, g.people) = (called(&name), seq, people);
-                for (_, name) in &mut g.people {
-                    *name = name.as_deref().map(called);
-                }
-                if heard > g.n || heard == g.n && yes != g.yes {
-                    // What this device said there before is lost here.
-                    g.n = heard + 1;
-                }
-                g.heard = g.heard.max(heard);
-                Some(g.said())
+                let people = people.into_iter().filter(|(who, _)| *who != me);
+                let is = (name, people.collect(), it);
+                (id, self.hears_is(from, id, is, known, now))
             }
             Note::Not { id, seq } => {
                 let theirs = |g: &Theirs| g.id == id && g.owner == from;
-                // Unless they were asked again since.
-                let still = |g: &Theirs| seq.is_none_or(|seq| seq >= g.asked);
-                self.theirs.retain(|g| !(theirs(g) && still(g)));
-                Some(Note::Bye { id, seq })
-            }
-            Note::Said {
-                id,
-                seq,
-                asked,
-                n,
-                heard,
-                yes,
-                name,
-            } => {
-                let no = |seq| Some(Note::Not { id, seq });
-                let Some(g) = self.own.iter_mut().find(|g| g.id == id) else {
-                    return no(None);
-                };
-                let whole = g.seq;
-                let theirs = |p: &Member| p.peer == Some(from);
-                let Some(at) = g.people.iter().position(theirs) else {
-                    return no(Some(whole));
-                };
-                let p = &mut g.people[at];
-                if asked == p.asked {
-                    let was = (p.yes == Some(true)).then(|| p.calls.clone());
-                    if n >= p.n {
-                        p.calls = name.as_deref().map(called).or(p.calls.take());
-                    }
-                    p.got = p.got.max(seq.min(whole));
-                    let news = n > p.n;
-                    if news {
-                        (p.yes, p.n) = (yes, n);
-                    }
-                    let known = !news && (seq, n, heard) == (whole, p.n, n);
-                    if was != (p.yes == Some(true)).then(|| p.calls.clone()) {
-                        g.changed(now);
-                    } else if known {
-                        return None;
-                    }
+                let at = self.theirs.iter().position(theirs);
+                let mut knows = at.map(|at| self.theirs[at].knows);
+                let says = Answers::hears(&mut knows, Says::Not(seq));
+                if let Some(at) = at.filter(|_| knows.is_none()) {
+                    self.theirs.remove(at);
                 }
-                Some(g.is(&g.people[at]))
+                (id, says)
             }
-            Note::Bye { id, seq } => {
-                let theirs = |g: &Gone| g.id == id && g.who == from;
-                let since = |g: &Gone| seq.is_none_or(|seq| seq >= g.seq);
-                self.gone.retain(|g| !(theirs(g) && since(g)));
-                let mut own = self.own.iter_mut().filter(|g| g.id == id);
-                let mut people = own.by_ref().flat_map(|g| &mut g.people);
-                // Asked once more meanwhile.
-                if let Some(p) = people.find(|p| p.peer == Some(from)) {
-                    p.got = 0;
-                }
-                None
+            Note::Said { id, it, name } => (id, self.hears(from, id, Says::Said(it), name, now)),
+            Note::Bye { id, seq } => (id, self.hears(from, id, Says::Bye(seq), None, now)),
+        };
+        self.note(id, says?)
+    }
+
+    /// Its maker says how it is.
+    fn hears_is(
+        &mut self,
+        from: PeerId,
+        id: TransferId,
+        (name, people, is): (String, Vec<(PeerId, Option<String>)>, Is),
+        known: bool,
+        now: u64,
+    ) -> Option<Says> {
+        if self.own.iter().any(|g| g.id == id) || people.len() > MOST {
+            return None;
+        }
+        let at = self.theirs.iter().position(|g| g.id == id);
+        if at.is_some_and(|at| self.theirs[at].owner != from) {
+            return None;
+        }
+        let was = at.map(|at| self.theirs[at].knows);
+        let mut knows = was;
+        let says = Answers::hears(&mut knows, Says::Is(is));
+        let Some(knows) = knows.filter(|k| k.is_of(&is)) else {
+            return says;
+        };
+        let at = at.or_else(|| {
+            let open = |g: &&Theirs| g.knows.yes.is_none();
+            let theirs = self.theirs.iter().filter(|g| g.owner == from).count();
+            let room = known || self.theirs.iter().filter(open).count() < STRANGE;
+            (theirs < MANY && room).then(|| {
+                self.theirs.push(Theirs {
+                    id,
+                    owner: from,
+                    name: String::new(),
+                    people: Vec::new(),
+                    knows,
+                    seen: Vec::new(),
+                    at: now,
+                });
+                self.theirs.len() - 1
+            })
+        })?;
+        let g = &mut self.theirs[at];
+        if knows.asked != g.knows.asked {
+            g.at = now;
+        }
+        (g.knows, g.name) = (knows, called(&name));
+        let people = people.into_iter();
+        g.people = people
+            .map(|(who, name)| (who, name.as_deref().map(called)))
+            .collect();
+        says
+    }
+
+    /// Someone says something of a group of the user's.
+    fn hears(
+        &mut self,
+        from: PeerId,
+        id: TransferId,
+        says: Says,
+        name: Option<String>,
+        now: u64,
+    ) -> Option<Says> {
+        let mut it = self.maker(id, &from);
+        let name = name.as_deref().map(called);
+        let own = self.own.iter_mut().find(|g| g.id == id);
+        let p = |p: &&mut Member| p.peer == Some(from);
+        // They call themselves otherwise now, if that's not an old message.
+        let renamed = own.and_then(|g| g.people.iter_mut().find(p)).filter(|p| {
+            let counts = matches!(says, Says::Said(said) if p.knows.counts(&said));
+            counts && name.is_some() && p.calls != name
+        });
+        let is_new = renamed.map(|p| p.calls = name).is_some();
+        let says = it.hears(says, is_new, now);
+        if let Some(g) = self.own.iter_mut().find(|g| g.id == id) {
+            if let Some(seq) = it.seq.filter(|seq| *seq != g.seq) {
+                g.changed(seq, now);
+            }
+            if let Some((p, knows)) = g.people.iter_mut().find(p).zip(it.one) {
+                p.knows = knows;
             }
         }
+        if it.gone.is_none() {
+            self.gone.retain(|g| !(g.id == id && g.who == from));
+        }
+        says
     }
 
     /// Someone's there: all that's between them and the user, whether they've
     /// heard it or not. They may have lost it.
     pub fn greet(&self, who: PeerId) -> Vec<Note> {
-        let own = self.own.iter().flat_map(|g| {
-            let theirs = |p: &&Member| p.peer == Some(who) && p.yes != Some(false);
-            g.people.iter().filter(theirs).map(|p| g.is(p))
-        });
+        let own = self.between().filter(|(_, p, _)| *p == who);
+        let own = own.filter_map(|(id, ..)| self.note(id, self.maker(id, &who).says()?));
         let theirs = self.theirs.iter().filter(|g| g.owner == who);
-        let theirs = theirs.filter(|g| g.yes != Some(false) || g.waits());
-        let gone = self.gone.iter().filter(|g| g.who == who);
-        let gone = gone.map(Gone::not);
-        own.chain(theirs.map(Theirs::said)).chain(gone).collect()
+        let theirs = theirs.filter_map(|g| self.note(g.id, g.knows.says()?));
+        own.chain(theirs).collect()
+    }
+
+    /// Everyone who's in a group of the user's, or doesn't know that they aren't
+    /// any more, and when that changed.
+    fn between(&self) -> impl Iterator<Item = (TransferId, PeerId, u64)> + '_ {
+        let own = self.own.iter().flat_map(|g| {
+            let people = g.people.iter();
+            people.filter_map(|p| Some((g.id, p.peer?, p.at)))
+        });
+        own.chain(self.gone.iter().map(|g| (g.id, g.who, g.at)))
     }
 
     /// What someone hasn't heard, as far as is known.
     pub fn unheard(&self, now: u64) -> Vec<(PeerId, Note)> {
-        let own = self.own.iter().flat_map(|g| {
-            let waits = g
-                .people
-                .iter()
-                .filter(|p| p.waits(g.seq) && lately(p.at, now));
-            waits.filter_map(|p| Some((p.peer?, g.is(p))))
+        let own = self.between().filter(|(.., at)| lately(*at, now));
+        let own = own.filter_map(|(id, who, _)| {
+            let it = self.maker(id, &who);
+            Some((who, self.note(id, it.says().filter(|_| it.waits())?)?))
         });
         let theirs = self.theirs.iter();
-        let theirs = theirs.filter(|g| g.waits() && lately(g.at, now));
-        let gone = self.gone.iter().filter(|g| lately(g.at, now));
-        own.chain(theirs.map(|g| (g.owner, g.said())))
-            .chain(gone.map(|g| (g.who, g.not())))
+        let theirs = theirs.filter(|g| g.knows.waits() && lately(g.at, now));
+        own.chain(theirs.filter_map(|g| Some((g.owner, self.note(g.id, g.knows.says()?)?))))
             .collect()
     }
 
     /// Those who agreed with each other to pass on what they're sent.
     pub fn together(&self, me: PeerId) -> Vec<HashSet<PeerId>> {
         let own = self.own.iter().map(|g| {
-            let agreed = g.people.iter().filter(|p| p.yes == Some(true));
+            let agreed = g.people.iter().filter(|p| p.agrees());
             let agreed = agreed.filter_map(|p| p.peer);
             agreed.chain([me]).collect()
         });
-        let theirs = self.theirs.iter().filter(|g| g.yes == Some(true));
+        let theirs = self.theirs.iter().filter(|g| g.knows.yes == Some(true));
         let theirs = theirs.map(|g| {
             let all = g.people.iter().map(|p| p.0);
             all.chain([me, g.owner]).collect()
@@ -396,7 +343,7 @@ impl Book {
 
     /// The user wanted to be in a group with them.
     pub fn has(&self, who: &PeerId) -> bool {
-        let agreed = |g: &Theirs| g.yes == Some(true) && g.owner == *who;
+        let agreed = |g: &Theirs| g.knows.yes == Some(true) && g.owner == *who;
         let mut own = self.own.iter().flat_map(|g| &g.people);
         own.any(|p| p.peer == Some(*who)) || self.theirs.iter().any(agreed)
     }
@@ -419,28 +366,34 @@ impl Book {
         remove: &[String],
         now: u64,
     ) -> bool {
+        let was = self.clone();
         let Some(g) = self.own.iter_mut().find(|g| g.id == id) else {
             return false;
         };
-        let was = g.clone();
-        g.changed(now);
+        g.changed(next(g.seq, now), now);
         if let Some(name) = name {
             g.name = called(name);
         }
         let (gone, stay) = (g.people.drain(..)).partition(|p| remove.contains(&p.to));
         g.people = stay;
         for to in add {
-            let new = Member::new(to, g.seq, now);
-            self.gone.retain(|g| g.id != id || Some(g.who) != new.peer);
-            // Who said no is asked once more.
-            match g.people.iter_mut().find(|p| p.to == new.to) {
-                Some(p) if p.yes == Some(false) => *p = new,
-                Some(_) => {}
-                None => g.people.push(new),
+            let at = g.people.iter().position(|p| p.to == to);
+            let knows = Asked::again(at.map(|at| g.people[at].knows), g.seq);
+            let peer = to.parse().ok();
+            self.gone.retain(|g| g.id != id || Some(g.who) != peer);
+            match at {
+                Some(at) => g.people[at].knows = knows,
+                None => g.people.push(Member {
+                    to,
+                    peer,
+                    calls: None,
+                    knows,
+                    at: now,
+                }),
             }
         }
         if g.people.len() > MOST {
-            *g = was;
+            *self = was;
             return false;
         }
         let seq = g.seq;
@@ -465,8 +418,9 @@ impl Book {
     /// The user wants to be in it, or doesn't.
     pub fn answer(&mut self, id: TransferId, yes: bool, now: u64) {
         let g = self.theirs.iter_mut().find(|g| g.id == id);
-        if let Some(g) = g.filter(|g| g.yes != Some(yes)) {
-            (g.yes, g.n, g.at) = (Some(yes), g.n + 1, now);
+        if let Some(g) = g.filter(|g| g.knows.yes != Some(yes)) {
+            g.knows.answer(yes);
+            g.at = now;
             g.newcomers();
         }
     }
@@ -490,7 +444,7 @@ impl Book {
     pub fn end(&mut self, id: TransferId, now: u64) {
         if let Some(at) = self.own.iter().position(|g| g.id == id) {
             let g = self.own.remove(at);
-            self.leave_out(id, g.seq + 1, g.people, now);
+            self.leave_out(id, next(g.seq, now), g.people, now);
         }
     }
 }
@@ -527,18 +481,26 @@ mod tests {
 
     /// Every other message gets lost, until nobody has anything to say.
     fn settle(books: &mut [Book; N]) {
-        let mut way = Vec::new();
+        deliver(books, Vec::new(), 0, |n| n % 2 == 0);
+    }
+
+    fn deliver(
+        books: &mut [Book; N],
+        mut way: Vec<(PeerId, PeerId, Note)>,
+        now: u64,
+        comes: impl Fn(usize) -> bool,
+    ) {
         for n in 0..100 {
             for (i, book) in books.iter().enumerate() {
-                let said = book.unheard(0).into_iter();
+                let said = book.unheard(now).into_iter();
                 way.extend(said.map(|(to, note)| (key(i), to, note)));
             }
             if way.is_empty() {
                 return;
             }
             for (i, (from, to, note)) in std::mem::take(&mut way).into_iter().enumerate() {
-                let book = (0..N).find(|b| key(*b) == to).filter(|_| (n + i) % 2 == 0);
-                let said = book.and_then(|b| books[b].hear(to, from, note, true, 0));
+                let book = (0..N).find(|b| key(*b) == to).filter(|_| comes(n + i));
+                let said = book.and_then(|b| books[b].hear(to, from, note, true, now));
                 way.extend(said.map(|note| (to, from, note)));
             }
         }
@@ -556,7 +518,7 @@ mod tests {
         books[0].make(G, "G");
         assert!(books[0].change(G, None, who.to_vec(), &[], 0));
         settle(&mut books);
-        assert_eq!(books[1].theirs[0].yes, None);
+        assert_eq!(books[1].theirs[0].knows.yes, None);
         for (i, yes) in [(1, true), (2, false)] {
             books[i].answer(G, yes, 0);
         }
@@ -575,6 +537,37 @@ mod tests {
         assert!(books[2].theirs.is_empty());
     }
 
+    /// An older state of a device, from a backup, learns what happened since.
+    #[test]
+    fn a_backup_hears_what_it_lacks() {
+        let mut books = [(); N].map(|()| Book::default());
+        let to = |i| vec![key(i).to_string()];
+        let settle = |books: &mut _, there, now| deliver(books, there, now, |_| true);
+        books[0].make(G, "G");
+        assert!(books[0].change(G, None, to(1), &[], 10));
+        settle(&mut books, vec![], 10);
+        books[1].answer(G, true, 11);
+        settle(&mut books, vec![], 11);
+        let old = books.clone();
+        books[1].answer(G, false, 12);
+        assert!(books[0].change(G, Some("H"), to(2), &[], 13));
+        settle(&mut books, vec![], 13);
+        for back in [0, 1] {
+            let mut books = books.clone();
+            books[back] = old[back].clone();
+            let mut there = Vec::new();
+            for (a, b) in [(0, 1), (1, 0), (0, 2), (2, 0)] {
+                let said = books[a].greet(key(b)).into_iter();
+                there.extend(said.map(|n| (key(a), key(b), n)));
+            }
+            settle(&mut books, there, 20);
+            let (own, theirs) = (&books[0].own[0], &books[1].theirs[0]);
+            assert_eq!(own.people[0].knows.yes, theirs.knows.yes);
+            // Who was let in after the backup isn't in it.
+            assert_eq!(own.people.len(), books[2].theirs.len() + 1);
+        }
+    }
+
     /// Whoever's let in later isn't sent anything before the user was told.
     #[test]
     fn who_comes_later_is_new() {
@@ -583,14 +576,17 @@ mod tests {
         let mut is = |book: &mut Book, people: &[usize]| {
             seq += 1;
             let people = people.iter().map(|i| (key(*i), None)).collect();
-            let is = Note::Is {
-                id: G,
-                name: "G".into(),
+            let it = Is {
                 seq,
-                people,
                 asked: 1,
                 heard: 0,
                 yes: None,
+            };
+            let is = Note::Is {
+                id: G,
+                name: "G".into(),
+                people,
+                it,
             };
             book.hear(me, key(9), is, true, 0);
         };
@@ -614,11 +610,13 @@ mod tests {
             let is = Note::Is {
                 id: TransferId([n as u8, (n >> 8) as u8].repeat(8).try_into().unwrap()),
                 name: "\u{1f600}\n".repeat(500),
-                seq: 1,
                 people: Vec::new(),
-                asked: 1,
-                heard: 0,
-                yes: None,
+                it: Is {
+                    seq: 1,
+                    asked: 1,
+                    heard: 0,
+                    yes: None,
+                },
             };
             let (stranger, friend) = (key(1), key(2));
             let from = if n % 2 == 0 { stranger } else { friend };

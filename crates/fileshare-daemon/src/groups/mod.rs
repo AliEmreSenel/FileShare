@@ -2,6 +2,7 @@
 //! they have, if they said yes to that. Who's in which one is in [`book`].
 
 mod book;
+mod rules;
 
 use self::book::{Book, Note};
 use crate::{
@@ -283,15 +284,15 @@ impl Groups {
             asks: false,
             people: (g.people.iter())
                 .map(|p| {
-                    let unheard = p.peer.is_some() && p.unheard();
+                    let unheard = p.peer.is_some() && p.knows.unheard();
                     GroupPerson {
-                        left: p.left(),
-                        ..person(p.to.clone(), &p.calls, p.yes, unheard)
+                        left: p.knows.left(),
+                        ..person(p.to.clone(), &p.calls, p.knows.yes, unheard)
                     }
                 })
                 .collect(),
         });
-        let theirs = book.theirs.iter().filter(|g| match g.yes {
+        let theirs = book.theirs.iter().filter(|g| match g.knows.yes {
             None => !self.is_blocked(&g.owner),
             yes => yes == Some(true),
         });
@@ -301,7 +302,7 @@ impl Groups {
                 to: to(&g.id),
                 name: g.name.clone(),
                 owner: Some(person(g.owner.to_string(), &calls, Some(true), false)),
-                asks: g.yes.is_none(),
+                asks: g.knows.yes.is_none(),
                 people: (g.people.iter())
                     .map(|(p, calls)| GroupPerson {
                         // Who's blocked isn't sent anything.

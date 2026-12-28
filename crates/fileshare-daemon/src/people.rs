@@ -543,8 +543,11 @@ fn names<'a>(
 
 pub(crate) fn way(way: &str) -> Result<String> {
     let way = way.trim();
-    let known = way.parse::<PeerId>().is_ok() || way.contains("://");
-    match known && way.len() <= LONGEST {
+    if let Ok(peer) = way.parse::<PeerId>() {
+        // The same, however it's written.
+        return Ok(peer.to_string());
+    }
+    match way.contains("://") && way.len() <= LONGEST {
         true => Ok(way.into()),
         false => Err(IpcError::InvalidParams(format!(
             "{way:?} is neither a device nor anyone a module reaches"
@@ -853,7 +856,8 @@ mod tests {
     fn a_way_is_a_device_or_someone_a_module_reaches() {
         let device = fileshare_core::Identity::generate().peer_id();
         assert_eq!(way(" x://ann ").unwrap(), "x://ann");
-        assert!(way(&device.to_string()).is_ok());
+        let id = device.to_string();
+        assert_eq!(way(&id.to_ascii_uppercase()).unwrap(), id);
         for no in ["", "ann", &format!("x://{}", "a".repeat(2000))] {
             assert!(matches!(way(no), Err(IpcError::InvalidParams(_))));
         }
