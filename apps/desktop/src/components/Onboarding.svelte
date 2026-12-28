@@ -6,7 +6,7 @@
   import { steady } from '../lib/page';
   import Toggle from './Toggle.svelte';
   import { serverState, type ServerState, type Step } from '../lib/onboarding';
-  import { passesOn, passOn } from '../lib/relay';
+  import { PASS_ON_MEANS, passesOn, passOn } from '../lib/relay';
   import type { AppConfig, GuiStatus, RelayInfo } from '../lib/types';
 
   export let status: GuiStatus | null;
@@ -181,7 +181,7 @@
             on={passesOn(cfg) !== ''}
             onSet={(on) => change(async () => (cfg = await passOn(cfg!, on ? 'open' : '')))}
           >
-            When they can't connect directly. They're encrypted, take at most 2 MB/s, and never mobile data.
+            {PASS_ON_MEANS}
           </Toggle>
         {/if}
       </div>

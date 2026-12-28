@@ -8,7 +8,7 @@
   import { api, askToNotify, baseName, isMobile, isWeb, mayNotify, pickDestinationFolder } from '../lib/api';
   import type { MayNotify } from '../lib/host';
   import Toggle from './Toggle.svelte';
-  import { passesOn, passOn } from '../lib/relay';
+  import { PASS_ON_MEANS, passesOn, passOn } from '../lib/relay';
   import { unnamed } from '../lib/via';
   import { formatBytes, formatLimit, LIMIT_PRESETS } from '../lib/format';
   import type {
@@ -263,7 +263,7 @@
             <label class="cell column">
               <span class="cell-main">
                 <span class="cell-title">Pass on other people's transfers</span>
-                <span class="cell-sub">When they can't connect directly. They're encrypted, take at most 2 MB/s, and never mobile data.</span>
+                <span class="cell-sub">{PASS_ON_MEANS}</span>
               </span>
               <select class="input" value={relays} onchange={(e) => change(() => passOn(cfg!, e.currentTarget.value))}>
                 <option value="">Nobody's</option>
