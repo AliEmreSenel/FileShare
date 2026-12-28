@@ -473,6 +473,8 @@ pub(super) struct Keeps {
     /// Which one it is, here and to the sender.
     own: TransferId,
     sender: PeerId,
+    /// All who were sent it.
+    with: Vec<PeerId>,
     list: List,
     got: Got,
     dest: PathBuf,
@@ -752,9 +754,8 @@ impl State {
         let s = self.transfers.get_mut(own).and_then(|t| t.swarm.as_mut());
         if let Some(s) = s {
             s.given += bytes;
-            if let Some(o) = s.others.get_mut(who) {
-                o.past.given += bytes;
-            }
+            // Also of one who never said that they're there.
+            s.others.entry(*who).or_default().past.given += bytes;
         }
     }
 
@@ -792,6 +793,7 @@ impl State {
         let keeps = Keeps {
             own: *own,
             sender: t.rec.peer,
+            with: s.with.clone(),
             list,
             got: t.get.got.clone(),
             dest,
@@ -871,7 +873,8 @@ impl Node {
     /// What one of the others may ask for.
     fn of<'a>(&self, st: &'a State, peer: &PeerId, id: &TransferId) -> Option<Of<'a>> {
         if let Some(k) = st.keeps.get(id) {
-            return (!k.held && self.agreed(&k.sender, peer)).then_some(Of::Kept(k));
+            let may = !k.held && k.with.contains(peer) && self.agreed(&k.sender, peer);
+            return may.then_some(Of::Kept(k));
         }
         let t = st.transfers.get(&self.shared(st, peer, id)?)?;
         t.shares().then_some(Of::Going(t))
