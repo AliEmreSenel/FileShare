@@ -537,6 +537,7 @@ mod tests {
         cdc::How,
         discovery::MemDiscovery,
         engine::{
+            asked::{Asked, ServeReq, What},
             disk::{self, Hangs},
             list::List,
             AcceptOptions, Ctl, NodeBuilder, NodeConfig, Reason, SendOptions, SessCtx, Status,
@@ -544,6 +545,7 @@ mod tests {
         },
         store::RateLimits,
         transport::MemNetwork,
+        wire::Region,
         Identity,
     };
     use std::{
@@ -960,6 +962,74 @@ mod tests {
         ann.on_get(&over, id, waits().unwrap()).unwrap();
         ann.set_rate_limits(limit(None));
         until(&bob, id, |s| *s == Status::Completed).await;
+    }
+
+    /// Whatever they call them: two folders whose names differ only in capitals both have a place.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn folders_that_differ_only_in_capitals() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path()).await;
+        let from = ["A", "b"].map(|name| dir.path().join(name));
+        for (n, folder) in from.iter().enumerate() {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("1"), [n as u8]).unwrap();
+        }
+        let sent = ann.send(bob.peer_id(), from.to_vec(), SendOptions::default());
+        let id = sent.await.unwrap();
+        until(&bob, id, |s| *s == Status::AwaitingDecision).await;
+        let theirs = |t: &mut Transfer| {
+            let mut list = List::new(dir.path().join("list")).unwrap();
+            for of in t.list.as_ref().unwrap().some(0..2, 2).unwrap() {
+                let mut entry = of.entry;
+                entry.path = entry.path.replace('b', "a");
+                list.push(entry).unwrap();
+            }
+            list.save().unwrap();
+            t.list = Some(list);
+        };
+        bob.with(&id, theirs).unwrap();
+        bob.accept(id, AcceptOptions::default()).unwrap();
+        until(&bob, id, |s| *s == Status::Completed).await;
+        for (n, name) in ["A/1", "a/1"].iter().enumerate() {
+            let at = dir.path().join("bob/got").join(name);
+            assert_eq!(std::fs::read(at).unwrap(), [n as u8]);
+        }
+    }
+
+    /// A folder is gone, and back without one of its files by the time that's asked about again. The
+    /// others come.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_is_back_but_for_one_file_comes() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path()).await;
+        let [from, away, large] = ["few", "away", "large"].map(|name| dir.path().join(name));
+        std::fs::create_dir(&from).unwrap();
+        for n in 0..3u8 {
+            std::fs::write(from.join(n.to_string()), [n]).unwrap();
+        }
+        // It goes on meanwhile.
+        std::fs::write(&large, noise(2_000_000)).unwrap();
+        let options = SendOptions::default();
+        let sent = ann.send(bob.peer_id(), vec![from.clone(), large], options);
+        let id = sent.await.unwrap();
+        ann.set_transfer_rate_limit(id, Some(100_000)).unwrap();
+        until(&bob, id, |s| *s == Status::AwaitingDecision).await;
+        std::fs::rename(&from, &away).unwrap();
+        bob.accept(id, AcceptOptions::default()).unwrap();
+        let holds = |t: &mut Transfer| t.get.holds();
+        assert!(happens(|| bob.with(&id, holds) == Some(3)).await);
+        std::fs::rename(&away, &from).unwrap();
+        std::fs::remove_file(from.join("0")).unwrap();
+        let first = Region {
+            files: 0..1,
+            bytes: 0..1,
+        };
+        let what = What::Cuts(first);
+        let asks = ServeReq { id, what };
+        ann.serve(bob.peer_id(), asks, &Asked::default()).await;
+        ann.set_transfer_rate_limit(id, None).unwrap();
+        let placed = |t: &mut Transfer| (t.get.files(), t.get.holds());
+        assert!(happens(|| bob.with(&id, placed) == Some((3, 1))).await);
     }
 
     /// Without her list Ann can't say what's in her files, however often Bob asks: it's over, and she

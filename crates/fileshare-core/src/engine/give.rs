@@ -834,12 +834,15 @@ impl Node {
             });
             all.push((files, why, what));
         }
-        self.with(id, |t| {
+        self.deals(id, |t| {
             let none = t.give.held.is_empty();
             for (files, why, what) in &all {
-                t.give
-                    .held
-                    .insert(files.start, (files.end, *why, what.clone()));
+                let it = (files.end, *why, what.clone());
+                let before = t.give.held.insert(files.start, it);
+                // It's only this one by now, and they don't know that of the others.
+                if before.is_some_and(|(to, ..)| to > files.end) {
+                    t.rec.deal.again();
+                }
             }
             if none {
                 t.looked = 0;

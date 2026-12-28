@@ -1386,30 +1386,42 @@ impl Node {
             let all: Result<Vec<_>> = whole.iter().map(|f| list.get(*f)).collect();
             Some((all.ok()?, t.staging_dir()?, dest))
         });
-        let Some((all, staging, dest)) = wanted.flatten() else {
+        let Some((mut all, staging, dest)) = wanted.flatten() else {
             return self.moved(id, Vec::new(), Vec::new());
         };
         // A folder that's there already is another one: this one gets another name.
         let known = self.with(&id, |t| t.get.got.tops.clone());
         let (known, mut new) = (known.unwrap_or_default(), BTreeMap::new());
-        let mut held = Vec::new();
+        let (mut held, mut later) = (Vec::new(), HashSet::new());
         for of in &all {
             let Some((top, _)) = of.entry.path.split_once('/') else {
                 continue;
             };
-            if known.contains_key(top) || new.contains_key(top) {
+            if known.contains_key(top) || new.contains_key(top) || later.contains(top) {
                 continue;
             }
             let spot = loop {
                 match Spot::at(&dest.join(top)) {
-                    Some(spot) => break spot,
-                    None => std::thread::sleep(Duration::from_millis(5)),
+                    // Another of these may have it, if they differ only in capitals: with the next.
+                    None if held.is_empty() => std::thread::sleep(Duration::from_millis(5)),
+                    spot => break spot,
                 }
+            };
+            let Some(spot) = spot else {
+                later.insert(top.to_string());
+                continue;
             };
             let name = spot.path().file_name().unwrap_or_default();
             new.insert(top.to_string(), name.to_string_lossy().into_owned());
             held.push(spot);
         }
+        let top = |of: &Listed| {
+            of.entry
+                .path
+                .split_once('/')
+                .map(|(top, _)| top.to_string())
+        };
+        all.retain(|of| later.is_empty() || top(of).is_none_or(|top| !later.contains(&top)));
         let to = self.with(&id, |t| {
             if !new.is_empty() {
                 t.get.got.tops.extend(new);
