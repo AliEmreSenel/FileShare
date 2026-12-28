@@ -147,9 +147,7 @@ fn focus_main_window(app: &tauri::AppHandle) {
 const READY: &str = "Ready";
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn setup_desktop_tray(
-    app: &tauri::AppHandle,
-) -> tauri::Result<tauri::menu::MenuItem<tauri::Wry>> {
+fn setup_desktop_tray(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::MenuItem<tauri::Wry>> {
     let status_item = MenuItemBuilder::with_id("tray_status", READY)
         .enabled(false)
         .build(app)?;

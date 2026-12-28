@@ -187,10 +187,13 @@ impl Staged {
         let mut how = File::options();
         how.read(true).write(true).create(!self.old);
         let file = how.open(&self.at).or_else(|e| {
-            if e.kind() != io::ErrorKind::NotFound || self.old || made() {
+            if e.kind() != io::ErrorKind::NotFound || self.old {
                 return Err(e);
             }
-            std::fs::create_dir_all(dir)?;
+            // Or someone else has made it since: then it's there now.
+            if !made() {
+                std::fs::create_dir_all(dir)?;
+            }
             how.open(&self.at)
         })?;
         self.staging.made.store(true, Ordering::SeqCst);
@@ -371,4 +374,36 @@ pub fn keep(all: Vec<Unsafe>) -> Vec<Kept> {
         how,
     };
     all.into_iter().zip(how).map(kept).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    /// Its folder is made by who comes first, whoever else looks for it just then.
+    #[test]
+    fn all_can_begin_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..300 {
+            let (all, staging) = (Barrier::new(4), Arc::new(Staging::default()));
+            let at = dir.path().join(n.to_string());
+            std::thread::scope(|s| {
+                for file in 0..4 {
+                    let one = Staged::new(at.join(part_name(file)), false, staging.clone());
+                    let all = &all;
+                    s.spawn(move || {
+                        all.wait();
+                        one.write(b"some", 0).unwrap();
+                    });
+                }
+            });
+            // Once it was there it isn't made again.
+            std::fs::remove_dir_all(&at).unwrap();
+            let late = Staged::new(at.join(part_name(4)), false, staging);
+            let gone = late.write(b"some", 0).unwrap_err();
+            assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+            assert!(!at.exists());
+        }
+    }
 }
