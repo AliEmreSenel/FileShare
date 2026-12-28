@@ -131,7 +131,8 @@ impl Transfer {
     /// Its list, also if it's over: then it's `opened`.
     fn listed<'a>(&'a self, store: &FsStore, opened: &'a mut Option<List>) -> Option<&'a List> {
         if self.list.is_none() && self.rec.files > 0 {
-            *opened = List::open(store.list(&self.rec.id), self.rec.listed).ok();
+            let files = self.rec.listed.then_some(self.rec.files);
+            *opened = List::open(store.list(&self.rec.id), files).ok();
         }
         self.list.as_ref().or(opened.as_ref())
     }

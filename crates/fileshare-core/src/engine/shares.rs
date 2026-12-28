@@ -779,7 +779,7 @@ impl State {
         let Some((s, dest)) = keeps.zip(t.rec.dest.clone()) else {
             return;
         };
-        let list = match List::open(store.list(own), true) {
+        let list = match List::open(store.list(own), Some(t.rec.files)) {
             Ok(list) => list,
             Err(e) => return tracing::warn!("{own} isn't passed on: {e}"),
         };

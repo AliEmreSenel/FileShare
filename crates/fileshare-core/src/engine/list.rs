@@ -234,11 +234,11 @@ impl List {
         Ok(Self::empty(path))
     }
 
-    /// One that was there before. If it wasn't all [saved](Self::save), it ends where it isn't
-    /// what it was.
-    pub fn open(path: PathBuf, saved: bool) -> Result<Self> {
+    /// One that was there before, with so many files if it was all [saved](Self::save). If not, it
+    /// ends where it isn't what it was.
+    pub fn open(path: PathBuf, saved: Option<u64>) -> Result<Self> {
         let mut it = Self::empty(path);
-        if !saved {
+        let Some(saved) = saved else {
             let rest = std::fs::read(&it.path)?;
             let mut rest = &rest[..];
             while let Some(page) = Self::next_page(&mut rest) {
@@ -247,16 +247,17 @@ impl List {
                 }
             }
             return Ok(it);
-        }
+        };
         let damaged = || Error::malformed("the list of files is damaged");
         let len = len_of(&it.path)?;
         while it.end < len {
             let mut head = [0; 24];
             read_at(&it.path, it.end, &mut head).map_err(|_| damaged())?;
-            let [len, files, bytes] = Self::head(&head);
-            it.note(usize::try_from(len).map_err(|_| damaged())?, files, bytes);
+            let [page, files, bytes] = Self::head(&head);
+            let page = usize::try_from(page).ok().filter(|_| page < len);
+            it.note(page.ok_or_else(damaged)?, files, bytes);
         }
-        if it.end != len {
+        if (it.end, it.files) != (len, saved) {
             return Err(damaged());
         }
         Ok(it)
@@ -608,7 +609,7 @@ mod tests {
         for n in 0..made.pages() {
             sent.add(&made.raw(n).unwrap().unwrap()).unwrap();
         }
-        let opened = List::open(dir.path().join("sent"), true).unwrap();
+        let opened = List::open(dir.path().join("sent"), Some(46)).unwrap();
         for list in [made, sent, opened] {
             assert_eq!((list.files(), list.bytes()), (46, 39 + 60));
             let mut start = 0;
@@ -649,6 +650,20 @@ mod tests {
                 [of("39", false, 39..40), of("x", true, 40..42)]
             );
             assert_eq!(list.browse("a/x", 0, 9).unwrap()[1].bytes, 49..59);
+        }
+    }
+
+    /// Wherever it's cut, also between two pages.
+    #[test]
+    fn a_list_that_was_cut_is_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = a_list(dir.path()).files();
+        let all = std::fs::read(dir.path().join("list")).unwrap();
+        let cut = dir.path().join("cut");
+        for len in 0..=all.len() {
+            std::fs::write(&cut, &all[..len]).unwrap();
+            let opened = List::open(cut.clone(), Some(files));
+            assert_eq!(opened.is_ok(), len == all.len(), "{len}");
         }
     }
 

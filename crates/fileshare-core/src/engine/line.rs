@@ -1079,7 +1079,7 @@ mod tests {
         let id = sent.await.unwrap();
         until(&bob, id, |s| *s == Status::AwaitingDecision).await;
         let at = ann.inner.store.list(&id);
-        let damaged = List::open(at.clone(), true).unwrap();
+        let damaged = List::open(at.clone(), Some(1)).unwrap();
         ann.with(&id, |t| t.list = Some(damaged)).unwrap();
         std::fs::write(at, "").unwrap();
         bob.accept(id, AcceptOptions::default()).unwrap();
@@ -1102,7 +1102,7 @@ mod tests {
         until(&bob, id, |s| *s == Status::AwaitingDecision).await;
         let (at, away) = (ann.inner.store.list(&id), dir.path().join("away"));
         // Another one, that remembers no page.
-        let list = List::open(at.clone(), true).unwrap();
+        let list = List::open(at.clone(), Some(1)).unwrap();
         ann.with(&id, |t| t.list = Some(list)).unwrap();
         std::fs::rename(&at, &away).unwrap();
         std::fs::create_dir(&at).unwrap();

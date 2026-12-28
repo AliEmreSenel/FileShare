@@ -188,7 +188,8 @@ impl Transfer {
         if !self.is_open() || self.sends() && !self.rec.listed {
             return Ok(());
         }
-        let list = List::open(store.list(&self.rec.id), self.rec.listed)?;
+        let files = self.rec.listed.then_some(self.rec.files);
+        let list = List::open(store.list(&self.rec.id), files)?;
         self.pages = self.rec.pages;
         if !self.sends() {
             self.get.starts_over(&list)?;

@@ -206,7 +206,7 @@ mod tests {
             assert_eq!(done.deal.end(), Some(End::Complete));
             assert_eq!((done.note.as_deref(), done.files), (Some("hello"), 3));
             assert_eq!(done.done, (2, 15));
-            let list = List::open(store.list(&done.id), true).unwrap();
+            let list = List::open(store.list(&done.id), Some(3)).unwrap();
             let paths: Vec<_> = list
                 .some(0..3, 3)
                 .unwrap()

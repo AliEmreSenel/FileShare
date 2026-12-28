@@ -181,9 +181,10 @@ impl Node {
         let mut list: Option<(TransferId, List)> = None;
         for (piece, (of, at)) in found {
             if list.as_ref().is_none_or(|(id, _)| *id != of) {
-                let over = |t: &mut Transfer| t.list.is_none() && t.rec.listed;
-                let read = self.with(&of, over) == Some(true);
-                let read = read.then(|| List::open(self.inner.store.list(&of), true).ok());
+                let over =
+                    |t: &mut Transfer| (t.list.is_none() && t.rec.listed).then_some(t.rec.files);
+                let files = self.with(&of, over).flatten();
+                let read = files.map(|n| List::open(self.inner.store.list(&of), Some(n)).ok());
                 list = read.flatten().map(|list| (of, list));
             }
             let place = {

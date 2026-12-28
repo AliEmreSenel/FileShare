@@ -755,7 +755,7 @@ impl Node {
             // It may be a while since they came.
             let at = node.inner.store.list(&rec.id);
             let there = tokio::task::spawn_blocking(move || -> Result<Vec<_>> {
-                let list = List::open(at, true)?;
+                let list = List::open(at, Some(rec.files))?;
                 let folder = rec.dest.unwrap_or_default();
                 let mut all = Vec::new();
                 for files in got.placed.iter() {
