@@ -339,7 +339,7 @@ impl List {
 
     /// The next page, as it is on the other device. What's in it may be anything.
     pub fn add(&mut self, page: &[u8]) -> Result<()> {
-        let end = self.end;
+        let (end, last) = (self.end, self.last.clone());
         let head = self.take(page)?;
         let write = || {
             let mut file = File::options().append(true).open(&self.path)?;
@@ -351,6 +351,7 @@ impl List {
             // Whoever adds it once more adds it here.
             let of = self.pages.pop().map_or(0, |p| p.first);
             (self.files, self.bytes, self.end) = (of, self.bytes - head[2], end);
+            self.last = last;
             e.into()
         })
     }
@@ -670,6 +671,14 @@ mod tests {
             assert!(list.add(&page(wrong)).is_err());
         }
         assert!(list.add(b"nonsense").is_err());
+        // A page that can't be written comes once more.
+        let (at, away) = (dir.path().join("list"), dir.path().join("away"));
+        std::fs::rename(&at, &away).unwrap();
+        assert!(matches!(
+            list.add(&page(&[entry("c", 2)])),
+            Err(Error::Io(_))
+        ));
+        std::fs::rename(&away, &at).unwrap();
         list.add(&page(&[entry("c", 2)])).unwrap();
         assert_eq!((list.files(), list.bytes()), (2, 3));
     }
