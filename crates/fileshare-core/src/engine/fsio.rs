@@ -215,30 +215,41 @@ fn copy(from: &Path, to: &Path, over: &dyn Fn() -> bool) -> io::Result<()> {
     to.sync_all()
 }
 
+/// Not if something is there. Some systems find it under other names too, so it's they who say that,
+/// if they can.
+fn rename_only(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::{fs, io::Errno};
+        match fs::renameat_with(fs::CWD, from, fs::CWD, to, fs::RenameFlags::NOREPLACE) {
+            Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {}
+            done => return Ok(done?),
+        }
+    }
+    match taken(to) {
+        true => Err(io::ErrorKind::AlreadyExists.into()),
+        false => std::fs::rename(from, to),
+    }
+}
+
 /// Move a file, also to another disk: a folder can be a link to one. It's not
 /// there under its name before all of it is, and it's never in neither place.
 /// Unless it's `over` before that.
 fn rename(from: &Path, to: &Path, over: &dyn Fn() -> bool) -> io::Result<()> {
     #[cfg(all(test, target_os = "linux"))]
     disk::waits();
-    match std::fs::rename(from, to) {
+    match rename_only(from, to) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
         done => return done,
     }
     let near = near(from, to);
-    let moved = copy(from, &near, over)
-        // That may have taken minutes.
-        .and_then(|()| match taken(to) {
-            true => Err(io::ErrorKind::AlreadyExists.into()),
-            false => std::fs::rename(&near, to),
-        });
+    let moved = copy(from, &near, over).and_then(|()| rename_only(&near, to));
     if moved.is_err() {
         let _ = std::fs::remove_file(&near);
     }
     moved?;
-    if let Some(dir) = to.parent() {
-        sync_dir(dir);
-    }
+    // The folders it's in may be new as well.
+    to.ancestors().skip(1).for_each(sync_dir);
     // It's there, also if this one can't be deleted.
     let _ = std::fs::remove_file(from);
     Ok(())

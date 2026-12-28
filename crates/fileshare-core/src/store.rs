@@ -39,6 +39,8 @@ pub fn now_millis() -> u64 {
 /// other users of the computer see none of it.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
+    #[cfg(unix)]
+    let new = !dir.is_dir();
     std::fs::create_dir_all(dir)?;
     // A browser has a single program, without a number.
     let me = if cfg!(target_os = "wasi") {
@@ -66,8 +68,10 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         return Err(e.into());
     }
     #[cfg(unix)]
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
+    for dir in dir.ancestors().take(if new { usize::MAX } else { 1 }) {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
     }
     Ok(())
 }
