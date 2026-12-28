@@ -189,7 +189,8 @@ impl Node {
     /// The next page of the list came.
     pub(super) fn on_list(&self, ctx: &SessCtx, id: TransferId, page: u64, data: Vec<u8>) {
         let all = self.deals(&id, |t| {
-            let its = t.rec.peer == ctx.peer && t.page_from.is_some();
+            // Once it has all of them, nothing is added.
+            let its = t.rec.peer == ctx.peer && t.page_from.is_some() && !t.is_listed();
             let list = t.list.as_mut().filter(|list| its && list.pages() == page)?;
             match list.add(&data) {
                 Ok(()) => {}

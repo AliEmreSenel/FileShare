@@ -539,7 +539,7 @@ mod tests {
         engine::{
             asked::{Asked, ServeReq, What},
             disk::{self, Hangs},
-            list::List,
+            list::{Entry, List},
             AcceptOptions, Ctl, NodeBuilder, NodeConfig, Reason, SendOptions, SessCtx, Status,
             Wait,
         },
@@ -1030,6 +1030,41 @@ mod tests {
         ann.set_transfer_rate_limit(id, None).unwrap();
         let placed = |t: &mut Transfer| (t.get.files(), t.get.holds());
         assert!(happens(|| bob.with(&id, placed) == Some((3, 1))).await);
+    }
+
+    /// A page may come twice, or late, by another session than the last that was asked for it: the list
+    /// that's shown to Bob still doesn't get longer than Ann said it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_list_that_is_all_there_stays_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path()).await;
+        let from = dir.path().join("a");
+        std::fs::write(&from, "1").unwrap();
+        let sent = ann.send(bob.peer_id(), vec![from], SendOptions::default());
+        let id = sent.await.unwrap();
+        until(&bob, id, |s| *s == Status::AwaitingDecision).await;
+        let ctx = told(&ann, &bob, id, &[], 0).await;
+        let page = |name: &str| {
+            let mut list = List::new(dir.path().join(name)).unwrap();
+            let entry = Entry {
+                path: name.into(),
+                size: 1,
+                mtime: None,
+                mode: None,
+            };
+            list.push(entry).unwrap();
+            list.save().unwrap();
+            list.raw(0).unwrap().unwrap()
+        };
+        let asked = |t: &mut Transfer| {
+            t.pages = 2;
+            t.page_from = Some((u64::MAX, tokio::time::Instant::now()));
+        };
+        bob.with(&id, asked).unwrap();
+        bob.on_list(&ctx, id, 1, page("b"));
+        bob.on_list(&ctx, id, 2, page("c"));
+        let files = |t: &mut Transfer| t.list.as_ref().map(List::files);
+        assert_eq!(bob.with(&id, files).flatten(), Some(2));
     }
 
     /// Without her list Ann can't say what's in her files, however often Bob asks: it's over, and she
