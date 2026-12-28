@@ -168,12 +168,10 @@ pub fn place(from: &Path, path: &Path) -> Result<PathBuf> {
 }
 
 /// Where a file is on its way from one disk to `to`, on another: the same place
-/// each time, so that one that's cut short can be found.
-pub fn near(from: &Path, to: &Path) -> PathBuf {
-    let name = |p: &Path| p.file_name().unwrap_or_default().to_os_string();
-    let mut near = from.parent().map(name).unwrap_or_default();
-    near.push(name(from));
-    to.with_file_name(near)
+/// each time, so that one that's cut short is written over, and nobody else's.
+fn near(from: &Path, to: &Path) -> PathBuf {
+    let from = blake3::hash(from.as_os_str().as_encoded_bytes());
+    to.with_file_name(format!(".fileshare-{from}"))
 }
 
 /// Only one at a time on each disk: that's what they're best at, and it takes no
@@ -215,8 +213,8 @@ fn copy(from: &Path, to: &Path, over: &dyn Fn() -> bool) -> io::Result<()> {
     to.sync_all()
 }
 
-/// Not if something is there. Some systems find it under other names too, so it's they who say that,
-/// if they can.
+/// Not if something is there, also since a moment ago. Some systems find it under other names too, so
+/// it's they who say that, if they can.
 fn rename_only(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -226,10 +224,22 @@ fn rename_only(from: &Path, to: &Path) -> io::Result<()> {
             done => return Ok(done?),
         }
     }
-    match taken(to) {
-        true => Err(io::ErrorKind::AlreadyExists.into()),
-        false => std::fs::rename(from, to),
+    link_only(from, to)
+}
+
+/// The same for disks that can't do that by themselves.
+fn link_only(from: &Path, to: &Path) -> io::Result<()> {
+    use io::ErrorKind::{AlreadyExists, CrossesDevices};
+    let linked = std::fs::hard_link(from, to);
+    match linked.as_ref().map_err(|e| e.kind()) {
+        // It's there, also if its old name can't be deleted.
+        Ok(()) => _ = std::fs::remove_file(from),
+        Err(AlreadyExists | CrossesDevices) => return linked,
+        // A disk that can do neither, or it's a folder.
+        Err(_) if taken(to) => return Err(AlreadyExists.into()),
+        Err(_) => return std::fs::rename(from, to),
     }
+    Ok(())
 }
 
 /// Move a file, also to another disk: a folder can be a link to one. It's not
@@ -469,6 +479,42 @@ mod tests {
         assert_eq!(std::fs::read(&at).unwrap(), b"new");
         assert!(!from.exists());
         assert_eq!(std::fs::read_dir(there.path()).unwrap().count(), 2);
+    }
+
+    /// Whoever comes first has the name, and nobody takes it from them.
+    #[test]
+    fn a_name_is_only_given_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        for n in 0..300 {
+            let to = tmp.path().join(n.to_string());
+            let all = std::sync::Barrier::new(4);
+            let have = &|who: i32| {
+                let from = to.with_extension(who.to_string());
+                std::fs::write(&from, "new").unwrap();
+                all.wait();
+                link_only(&from, &to).is_ok() && !from.exists()
+            };
+            std::thread::scope(|s| {
+                let all = [0, 1, 2, 3].map(|who| s.spawn(move || have(who)));
+                let have = all.map(|one| one.join().unwrap());
+                assert_eq!(have.iter().filter(|has| **has).count(), 1);
+            });
+        }
+    }
+
+    /// Not even a file whose name is that of the one that moves, with its folder's before it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_is_written_over_on_the_way() {
+        let here = tempfile::tempdir().unwrap();
+        let there = tempfile::tempdir_in("/dev/shm").unwrap();
+        let from = here.path().join("trip/1.jpg");
+        std::fs::create_dir(here.path().join("trip")).unwrap();
+        std::fs::write(&from, "new").unwrap();
+        let old = there.path().join("trip1.jpg");
+        std::fs::write(&old, "old").unwrap();
+        place(&from, &there.path().join("1.jpg")).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
     }
 
     /// However many put files of the same name in the same place at once, all
