@@ -27,10 +27,12 @@ const REASONS: [(Waits, Reason); 6] = [
 /// Why a file can't be had.
 pub(super) fn why_not(path: &str, why: Why) -> String {
     match why {
-        Why::Away => format!("\"{path}\" isn't where it was: it was moved or deleted, or its drive is away."),
+        Why::Away => {
+            format!("\"{path}\" isn't where it was: it was moved or deleted, or its drive is away.")
+        }
         Why::Gone => format!("\"{path}\" isn't there any more. Pick it again to send it."),
         Why::Unreadable => format!("\"{path}\" can't be read."),
-        Why::Changed => format!("\"{path}\" isn't what it was when it was sent. Send it again to share the new version."),
+        Why::Changed => format!("\"{path}\" was changed after it was sent."),
         Why::Left => format!("\"{path}\" was left out."),
         Why::Unsaved => format!("\"{path}\" can't be saved."),
     }
@@ -43,8 +45,8 @@ fn theirs(reason: Reason, sends: bool) -> &'static str {
         Reason::Place => "The other device can't use the folder it's saved in right now.",
         Reason::Full => "There isn't enough free space on the other device.",
         Reason::Module => "A module is missing on the other device, or doesn't work.",
-        Reason::Files if sends => "They have all other files.",
-        Reason::Files => "The other device can't read what it sends right now.",
+        Reason::Files | Reason::Changed if sends => "They have all other files.",
+        Reason::Files | Reason::Changed => "The other device can't read what it sends right now.",
         Reason::Metered => "The other device waits for a network that isn't metered.",
     }
 }
@@ -55,7 +57,7 @@ fn ours(reason: Reason) -> &'static str {
         Reason::Metered => "Waits for a network that isn't metered.",
         Reason::Place => "It can't be saved right now.",
         Reason::Full => "There isn't enough free space.",
-        Reason::Files => "Some files can't be had right now.",
+        Reason::Files | Reason::Changed => "Some files can't be had right now.",
         Reason::Module => "A module is missing, or doesn't work.",
     }
 }
@@ -86,33 +88,44 @@ impl Transfer {
         let held = self.why_not_sent();
         all.extend(of(deal.theirs.waits).map(|(_, reason)| {
             let its = held.clone().filter(|_| reason == Reason::Files);
+            let changed = its.is_some() && !self.changed().is_empty();
             Wait {
                 // These files are here.
                 mine: its.is_some(),
-                reason,
+                reason: if changed { Reason::Changed } else { reason },
                 text: its.unwrap_or_else(|| theirs(reason, self.sends()).into()),
             }
         }));
         all
     }
 
-    /// Sender: what's wrong with those that they still want.
+    /// Sender: what's wrong with those that they still want. Those that were changed come first, as
+    /// their user is asked about them.
     fn why_not_sent(&self) -> Option<String> {
-        let (from, (_, why, what)) = self.give.held.first_key_value()?;
+        let is = |why: &Why| *why == Why::Changed;
+        let mut all: Vec<_> = self.give.held.iter().collect();
+        all.sort_by_key(|(_, (_, why, _))| !is(why));
+        let (from, (_, why, what)) = all.first()?;
         let first = what.clone().or_else(|| {
-            let of = self.list.as_ref()?.get(*from).ok()?;
+            let of = self.list.as_ref()?.get(**from).ok()?;
             Some(why_not(&of.entry.path, *why))
         })?;
-        let all: u64 = self
-            .give
-            .held
-            .iter()
-            .map(|(from, (to, ..))| to - from)
-            .sum();
-        Some(match all {
-            1 => first,
-            n => format!("{first} The same goes for {} more.", n - 1),
-        })
+        let changed = is(why);
+        let (same, other): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|(_, (_, why, _))| is(why) == changed);
+        let sum = |some: Vec<(&u64, &(u64, Why, Option<String>))>| -> u64 {
+            some.iter().map(|(from, (to, ..))| to - *from).sum()
+        };
+        let more = |n: u64, what: &str| match n {
+            0 => String::new(),
+            n => format!(" {what} {n} more."),
+        };
+        let (same, other) = (
+            more(sum(same) - 1, "The same goes for"),
+            more(sum(other), "Something else is wrong with"),
+        );
+        Some(format!("{first}{same}{other}"))
     }
 
     /// Its list, also if it's over: then it's `opened`.

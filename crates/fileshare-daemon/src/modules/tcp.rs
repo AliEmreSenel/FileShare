@@ -1,7 +1,4 @@
-use crate::{
-    config::DaemonConfig,
-    module::{Module, Setup},
-};
+use crate::module::{Module, Setup};
 use async_trait::async_trait;
 use fileshare_core::{transport::tcp::TcpTransport, Result};
 use fileshare_ipc::module::{Capability, Kind, Manifest};
@@ -20,8 +17,8 @@ impl Module for Tcp {
             &[Capability::Connect],
         )
     }
-    fn on(&self, cfg: &DaemonConfig) -> bool {
-        cfg.transports.tcp
+    fn setting(&self) -> Option<&'static str> {
+        Some("transports.tcp")
     }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         let bind = setup.config().transports.tcp_bind;

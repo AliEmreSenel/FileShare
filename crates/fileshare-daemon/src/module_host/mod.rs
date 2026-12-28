@@ -575,6 +575,7 @@ impl Modules {
                     manifest,
                     built_in: !matches!(runs, Runs::Added(_)),
                     on: true,
+                    setting: None,
                     choice: Some(choice),
                     view,
                 }
@@ -585,7 +586,8 @@ impl Modules {
         all.extend(quiet.map(|b| Listed {
             manifest: b.module.about(),
             built_in: true,
-            on: b.module.on(&cfg),
+            on: b.module.setting().is_none_or(|key| cfg.is_on(key)),
+            setting: b.module.setting(),
             choice: None,
             helper: None,
             view: View::default(),
@@ -1360,6 +1362,8 @@ struct Listed {
     /// As the configuration has it. Some take that up only when FileShare
     /// starts.
     on: bool,
+    /// Its switch there, if it has one.
+    setting: Option<&'static str>,
     /// What the user chose; none for a built-in one that isn't like the
     /// added ones.
     #[serde(flatten)]

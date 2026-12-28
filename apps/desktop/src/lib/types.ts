@@ -17,9 +17,9 @@ export interface Wait {
   /** It's about this device, and not the other one. */
   mine: boolean;
   /** Someone paused it, or: it's for a network that isn't metered, the folder
-   * can't be used, there's no room, only files that can't be had are missing,
-   * or a module is. All but a pause end by themselves once that's over. */
-  reason: 'paused' | 'metered' | 'place' | 'full' | 'files' | 'module';
+   * can't be used, there's no room, only files that can't be had are missing
+   * (or were changed since they were sent), or a module is. All but a pause end by themselves once that's over. */
+  reason: 'paused' | 'metered' | 'place' | 'full' | 'files' | 'changed' | 'module';
   text: string;
 }
 

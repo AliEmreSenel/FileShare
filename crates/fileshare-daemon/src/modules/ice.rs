@@ -1,6 +1,6 @@
 use super::rendezvous::Servers;
 use crate::{
-    config::{DaemonConfig, TurnServerEntry},
+    config::TurnServerEntry,
     module::{Module, Setup},
 };
 use async_trait::async_trait;
@@ -25,8 +25,8 @@ impl Module for Ice {
             &[Capability::Connect],
         )
     }
-    fn on(&self, cfg: &DaemonConfig) -> bool {
-        cfg.transports.ice
+    fn setting(&self) -> Option<&'static str> {
+        Some("transports.ice")
     }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         let cfg = setup.config();

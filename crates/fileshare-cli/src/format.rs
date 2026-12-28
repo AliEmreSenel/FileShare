@@ -108,6 +108,9 @@ fn wait_text(wait: &Wait) -> String {
     let can = match wait.reason {
         Reason::Metered if wait.mine => " (`fsh use-metered` to continue anyway)",
         Reason::Files => " (`fsh finish-without` to go on without)",
+        Reason::Changed => {
+            " (`fsh retry` to send it as it is now, or `fsh finish-without` to go on without)"
+        }
         _ => "",
     };
     format!("{}{can}", wait.text)

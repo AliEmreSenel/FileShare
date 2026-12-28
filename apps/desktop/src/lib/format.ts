@@ -115,6 +115,7 @@ export function waiting(w: Wait, t: TransferSummary): Pick<StatusInfo, 'label' |
     full: say('Not enough space', "doesn't have enough space"),
     module: say('Needs a module', 'needs a module'),
     files: w.mine === (t.role === 'Sender') ? say("Can't read some files", "can't read some files") : say('Some files are missing', 'is missing some files'),
+    changed: say('Changed since you sent it', "can't read some files"),
   }[w.reason];
   return { label, tone: 'danger', reason: plain(w.text) };
 }

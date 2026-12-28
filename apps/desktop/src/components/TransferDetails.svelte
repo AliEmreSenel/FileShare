@@ -88,7 +88,7 @@
   /** How often something couldn't be changed: the choice starts over then, as it
    * stays as it was made otherwise. */
   let refused = 0;
-  async function run(f: () => Promise<void>) {
+  async function run(f: () => Promise<unknown>) {
     problem = '';
     try {
       await f();
@@ -107,12 +107,15 @@
     <span><b>{why.label}.</b> {why.reason ?? ''}</span>
     {#if w.mine}
       <span class="do">
-        {#if w.reason === 'files'}
-          <button type="button" class="btn plain" onclick={() => run(() => api.finishWithout(t.id))}>Finish without them</button>
+        {#if w.reason === 'changed'}
+          <button type="button" class="btn plain" onclick={() => run(() => api.sendAgain(t.id))}>Send the new version</button>
+        {/if}
+        {#if w.reason === 'files' || w.reason === 'changed'}
+          <button type="button" class="btn plain" onclick={() => run(() => api.finishWithout(t.id))}>Finish without</button>
         {/if}
         {#if w.reason === 'metered'}
           <button type="button" class="btn plain" onclick={() => allowMetered(true)}>Use mobile data</button>
-        {:else}
+        {:else if w.reason !== 'changed'}
           <button type="button" class="btn plain" onclick={() => run(() => api.resumeTransfer(t.id))}>
             {w.reason === 'paused' ? 'Resume' : 'Try again'}
           </button>

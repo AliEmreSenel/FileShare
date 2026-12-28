@@ -31,9 +31,12 @@ impl Module for Rendezvous {
             "rendezvous",
             Kind::Discovery,
             "Rendezvous servers",
-            "Finds devices on the internet through servers, which also relay what can't connect directly.",
+            "Finds devices on the internet through servers.",
             &[Capability::Discover, Capability::Connect],
         )
+    }
+    fn setting(&self) -> Option<&'static str> {
+        Some("discovery.rendezvous")
     }
     fn on(&self, cfg: &DaemonConfig) -> bool {
         cfg.discovery.rendezvous

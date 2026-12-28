@@ -55,14 +55,15 @@ The built-in ones are in `crates/fileshare-daemon/src/modules/`, listed in
 | `quic` | QUIC | transport | connect | `transports.quic` | no |
 | `ice` | ICE, through home routers; needs QUIC | transport | connect | `transports.ice` | no |
 | `webrtc` | WebRTC, for browsers | transport | connect | `transports.webrtc` | yes |
-| `rendezvous` | Rendezvous servers, and relays | discovery | discover, connect | `discovery.rendezvous`, `transports.relay` | yes |
+| `rendezvous` | Rendezvous servers | discovery | discover, connect | `discovery.rendezvous` | yes |
 | `lan` | Local network | discovery | discover | `discovery.lan` | yes |
 | `mainline` | BitTorrent DHT | discovery | discover | `discovery.mainline` | no |
 | `kad` | IPFS DHT | discovery | discover | `discovery.kad` | no |
 | `nostr` | Nostr | discovery | discover | `discovery.nostr` | no |
 | `zstd` | Compression | change | pack | `node.compress` | yes |
-| `dedup` | Parts you have, copied instead of sent again | change | keep | `node.dedup` | yes |
-| `relay` | Peer relay | service | connect | `relay.serve`, `relay.find_relays` | no |
+| `dedup` | Parts you have, also of what the same device sent before, copied instead of sent again | change | keep | `node.dedup` | yes |
+| `relay` | Relays: through a server or another device, and for others if they're asked to (`relay.serve`) | service | connect | `transports.relay` | yes |
+| `groups` | Groups: send to several people at once | service | methods | `node.groups` | yes |
 
 These can be added:
 

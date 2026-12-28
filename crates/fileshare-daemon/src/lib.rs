@@ -18,6 +18,7 @@ pub mod people;
 
 use crate::{
     config::{DaemonConfig, DaemonConfigHandler},
+    groups::Groups,
     module::{Module, Setup},
 };
 use fileshare_core::engine::{NodeBuilder, SharedPolicy};
@@ -245,28 +246,21 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
         shut_rx.clone(),
     );
     setup.add(modules::connections()).await?;
-    setup.add(modules::services()).await?;
-    setup.add(extra).await?;
     let people = people::People::open(&state_dir, setup.backend.clone());
     let people = Arc::new(people);
     setup.methods("people.", people.clone());
     let who = people.clone();
     setup.run(move |node, shut| who.run(node, shut));
-    let groups = groups::Groups::open(
-        &state_dir,
-        identity.peer_id(),
-        setup.backend.clone(),
-        people.clone(),
-    );
-    let groups = Arc::new(groups);
-    setup.methods("groups.", groups.clone());
-    let their = groups.clone();
-    setup.run(move |node, shut| their.run(node, shut));
+    setup.share(people.clone());
+    setup.add(modules::services()).await?;
+    setup.add(extra).await?;
     module_host::host(&mut setup, opts.bundled_modules.clone(), people.clone());
     // There before anyone can offer something.
     let policy = SharedPolicy::new(node_cfg.limits, node_cfg.pause_on_metered);
     policy.set_trust(people.clone());
-    policy.set_groups(groups.together());
+    if let Some(groups) = setup.shared::<Arc<Groups>>() {
+        policy.set_groups(groups.together());
+    }
     let builder = NodeBuilder::new(identity, node_cfg);
     let (node, tasks) = setup.start(builder.policy(Arc::new(policy))).await?;
     tracing::info!(

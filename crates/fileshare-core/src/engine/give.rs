@@ -144,8 +144,25 @@ impl Transfer {
             return;
         }
         for (from, (to, ..)) in std::mem::take(&mut self.give.held) {
-            self.rec.left.insert(from..to);
+            self.leave(from..to);
         }
+    }
+
+    fn leave(&mut self, files: Range<u64>) {
+        self.give.held.remove(&files.start);
+        self.rec.left.insert(files);
+        self.stale = true;
+    }
+
+    /// The files that are something else by now, and where they are.
+    pub fn changed(&self) -> Vec<(u64, PathBuf)> {
+        let Some(list) = self.list.as_ref().filter(|_| self.rec.listed) else {
+            return Vec::new();
+        };
+        let all = self.give.held.iter();
+        let changed = all.filter(|(_, (_, why, _))| *why == Why::Changed);
+        let at = |f: &u64| Some((*f, self.source_of(&list.get(*f).ok()?.entry.path)?));
+        changed.filter_map(|(f, _)| at(f)).collect()
     }
 
     /// Where one of its files is.
@@ -215,28 +232,48 @@ impl Node {
         }
     }
 
-    /// Send what one that's over has sent once more, in its place.
+    /// Send what one that's over has sent once more, in its place. Of one that isn't, the files that
+    /// were changed since, as they are now: it goes on without those.
     pub async fn try_again(&self, id: TransferId) -> Result<TransferId> {
         let of = self.with(&id, |t| {
-            let can = t.sends() && !t.is_open() && !t.rec.removed && !t.resent;
+            let (open, changed) = (t.is_open(), t.changed());
+            let can = t.sends() && !t.rec.removed && !t.resent && (!open || !changed.is_empty());
             // Once, however often that's asked for.
             t.resent |= can;
             let rec = &t.rec;
             let how = SendOptions {
                 message: rec.note.clone(),
                 modules: rec.modules.clone(),
-                share: rec.share.clone(),
+                // Of a file that's another one, the others have nothing.
+                share: rec.share.clone().filter(|_| !open),
             };
-            can.then(|| (rec.peer, rec.paths.clone(), how))
+            let (files, paths): (Vec<_>, Vec<_>) = changed.into_iter().unzip();
+            let paths = if open { paths } else { rec.paths.clone() };
+            let without = (open && (files.len() as u64) < rec.files).then_some(files);
+            can.then_some((rec.peer, paths, how, without))
         });
-        let (peer, paths, how) = of.flatten().ok_or_else(|| {
-            Error::Other("Only what was sent from here and is over can be sent again.".into())
+        let (peer, paths, how, without) = of.flatten().ok_or_else(|| {
+            Error::Other(
+                "Only what was sent from here, and is over or was changed since, can be sent again."
+                    .into(),
+            )
         })?;
         let sent = self.start_send(peer, paths, how).await;
-        match sent.is_ok() {
-            // Its user may have been faster.
-            true => _ = self.remove(id),
-            false => _ = self.with(&id, |t| t.resent = false),
+        self.with(&id, |t| t.resent &= sent.is_ok() && without.is_none());
+        // Its user may have been faster.
+        match without.filter(|_| sent.is_ok()) {
+            Some(files) => {
+                _ = self.goes(id, |t| {
+                    files.iter().for_each(|f| t.leave(*f..*f + 1));
+                    t.rec.deal.again();
+                });
+                self.settle(&id);
+            }
+            None if sent.is_ok() => {
+                _ = self.cancel(id, false);
+                _ = self.remove(id);
+            }
+            None => {}
         }
         sent
     }
@@ -979,11 +1016,11 @@ impl Node {
             let from = t.give.looked;
             let all = t.give.held.range(from..).chain(t.give.held.range(..from));
             let some = all.filter(|(_, (_, why, _))| *why != Why::Gone).take(LOOKS);
-            let some = some.filter_map(|(f, (to, ..))| {
+            let some = some.filter_map(|(f, (to, why, _))| {
                 let of = list.get(*f).ok()?;
                 // All that was picked: is that there?
                 let whole = (to - f > 1).then(|| t.source_of(top(&of)));
-                Some((of, whole.flatten()))
+                Some((of, (whole.flatten(), *why)))
             });
             let (some, whole): (Vec<_>, Vec<_>) = some.unzip();
             t.give.looked = some.last().map_or(0, |of| of.index + 1);
@@ -994,20 +1031,35 @@ impl Node {
         let Some((some, drives)) = some.flatten() else {
             return;
         };
-        let there = fsio::as_it_waits(&some, |(s, whole)| match (whole, &s.at) {
-            (Some(root), _) => away(&drives, root).is_none(),
-            (None, at) => at.as_ref().is_none_or(|at| open_source(s, at).is_ok()),
+        // Or something else is wrong with it than before: nothing is there, or another one.
+        let there = fsio::as_it_waits(&some, |(s, (whole, was))| match (whole, &s.at) {
+            (Some(root), _) => (away(&drives, root).is_none(), None),
+            (None, at) => {
+                let bad = at.as_ref().and_then(|at| open_source(s, at).err());
+                let is = |e: &io::Error| e.kind() == ErrorKind::UnexpectedEof;
+                let is_new = |e: &io::Error| is(e) != (*was == Why::Changed);
+                (bad.is_none(), bad.filter(is_new))
+            }
         });
+        let mut other = Vec::new();
         self.deals(&id, |t| {
             t.looking = false;
-            for ((s, _), _) in some.iter().zip(there).filter(|(_, there)| *there) {
-                t.reads(s.of.index);
+            for ((s, _), (there, bad)) in some.into_iter().zip(there) {
+                match bad {
+                    _ if there => t.reads(s.of.index),
+                    Some(bad) => other.push((s, bad)),
+                    None => {}
+                }
+            }
+            if !other.is_empty() {
+                t.rec.deal.again();
             }
             match t.give.held.is_empty() {
                 true => t.looked = 0,
                 false => t.look_later(),
             }
         });
+        self.cannot(&id, other);
     }
 }
 

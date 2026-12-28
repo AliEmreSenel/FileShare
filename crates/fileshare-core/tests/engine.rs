@@ -636,7 +636,7 @@ async fn a_changed_file_holds_up_no_others() {
     assert_eq!(t.status, Status::Active);
     let text = why(&t, Reason::Files).unwrap();
     assert!(
-        text.contains("f6.bin") && text.contains("isn't what it was"),
+        text.contains("f6.bin") && text.contains("was changed"),
         "{text}"
     );
     // ...until someone goes on without it.
@@ -653,6 +653,54 @@ async fn a_changed_file_holds_up_no_others() {
     assert_eq!(t.bytes_done, t.bytes_total);
     let rest = files.iter().filter(|(p, _)| !p.ends_with("f6.bin"));
     check_received(&b, &rest.cloned().collect::<Vec<_>>());
+}
+
+/// Its sender is asked, and can send it as it is now: with others the rest is complete without it,
+/// and alone the new one takes its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_file_is_sent_as_it_is_now() {
+    let (_net, _d, a, b, src, _) = setup().await;
+    let file = src.join("f6.bin");
+    for alone in [false, true] {
+        let what = if alone { &file } else { &src };
+        let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+        let done = |t: &TransferSummary| t.status == Status::Completed;
+        let waits = |reason| move |t: &TransferSummary| t.waits_for(reason);
+        let id = a
+            .node
+            .send(b.node.peer_id(), vec![what.clone()], SendOptions::default());
+        let id = id.await.unwrap();
+        wait(&b.node, id, 10, "offer arrives", asked).await;
+        // It's looked for while it isn't there, and then another one is.
+        std::fs::remove_file(&file).unwrap();
+        b.node.accept(id, AcceptOptions::default()).unwrap();
+        wait(&a.node, id, 30, "it's missing", waits(Reason::Files)).await;
+        assert!(a.node.try_again(id).await.is_err());
+        let now = [0xAA + u8::from(alone); 1000];
+        std::fs::write(&file, now).unwrap();
+        let t = wait(&a.node, id, 30, "it's another", waits(Reason::Changed)).await;
+        let text = why(&t, Reason::Changed).unwrap();
+        assert!(
+            text.ends_with("f6.bin\" was changed after it was sent."),
+            "{text}"
+        );
+        let (one, two) = tokio::join!(a.node.try_again(id), a.node.try_again(id));
+        assert!(one.is_ok() != two.is_ok());
+        let new = one.or(two).unwrap();
+        wait(&b.node, new, 10, "the new one", asked).await;
+        b.node.accept(new, AcceptOptions::default()).unwrap();
+        let t = wait(&b.node, new, 30, "it arrives", done).await;
+        let at = t.files[0].destination.clone().unwrap();
+        assert_eq!(std::fs::read(at).unwrap(), now);
+        if alone {
+            let ended = |t: &TransferSummary| matches!(t.status, Status::Cancelled { .. });
+            wait(&b.node, id, 30, "the old one ends", ended).await;
+            assert!(a.node.transfer(&id).is_none());
+        } else {
+            let t = wait(&b.node, id, 30, "the rest", done).await;
+            assert_eq!((t.counts.done, t.counts.without), (6, 1));
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

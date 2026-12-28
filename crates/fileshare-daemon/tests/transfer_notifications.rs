@@ -341,7 +341,8 @@ async fn one_that_waits_says_why() {
     let sent = alice.send(bob.peer_id(), vec![file.clone()], SendOptions::default());
     let id = sent.await.unwrap();
     until("offer", || bob.transfer(&id).is_some()).await;
-    std::fs::remove_file(&file).unwrap();
+    let away = dir.path().join("away");
+    std::fs::rename(&file, &away).unwrap();
     bob.accept(id, Default::default()).unwrap();
     until("reason", || desktop.get(1).is_some()).await;
     let shown = desktop.get(1).unwrap();
@@ -354,7 +355,7 @@ async fn one_that_waits_says_why() {
         [&buttons[0], &buttons[1]]
     );
 
-    std::fs::write(&file, "notes").unwrap();
+    std::fs::rename(&away, &file).unwrap();
     until("result", || desktop.get(1).unwrap().title == "Sent to Bob").await;
     assert_eq!(desktop.count(), 1);
     shut_tx.send(true).unwrap();

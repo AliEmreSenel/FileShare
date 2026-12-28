@@ -964,6 +964,7 @@ fn status_badge(t: &TransferSummary) -> (String, Color) {
             Reason::Place => "Can't save",
             Reason::Full => "Disk full",
             Reason::Files => "Files missing",
+            Reason::Changed => "Files changed",
             Reason::Module => "Module missing",
         };
         let whose = if wait.mine { "" } else { " (other side)" };

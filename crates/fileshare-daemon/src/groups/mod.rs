@@ -4,7 +4,10 @@
 mod book;
 
 use self::book::{Book, Note};
-use crate::{module::BackendSlot, people::People};
+use crate::{
+    module::{BackendSlot, Module, Setup},
+    people::People,
+};
 use async_trait::async_trait;
 use fileshare_core::{
     engine::{Event, Node},
@@ -15,6 +18,7 @@ use fileshare_core::{
 use fileshare_ipc::{
     codes,
     embedded::Who,
+    module::{Capability, Kind, Manifest},
     protocol::{Group, GroupPerson, SendParams, Sent},
     IpcError, MethodHandler, Result,
 };
@@ -27,6 +31,34 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::watch, time::Instant};
+
+pub struct AsModule;
+
+#[async_trait]
+impl Module for AsModule {
+    fn about(&self) -> Manifest {
+        Manifest::built_in(
+            "groups",
+            Kind::Service,
+            "Groups",
+            "Send to several people at once, who can pass on to each other what they have.",
+            &[Capability::Methods],
+        )
+    }
+    fn setting(&self) -> Option<&'static str> {
+        Some("node.groups")
+    }
+    async fn register(&self, setup: &mut Setup) -> fileshare_core::Result<()> {
+        let people = setup.shared::<Arc<People>>().expect("they're there first");
+        let me = setup.identity.peer_id();
+        let groups = Groups::open(&setup.state_dir, me, setup.backend.clone(), people);
+        let groups = Arc::new(groups);
+        setup.methods("groups.", groups.clone());
+        setup.share(groups.clone());
+        setup.run(move |node, shut| groups.run(node, shut));
+        Ok(())
+    }
+}
 
 /// What changes at once is said at once.
 const SOON: Duration = Duration::from_millis(200);

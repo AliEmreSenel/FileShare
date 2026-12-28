@@ -144,6 +144,8 @@ pub struct NodeSection {
     pub advertise_addresses: Vec<String>,
     pub compress: bool,
     pub dedup: bool,
+    /// Send to several people at once, who can pass on to each other what they have.
+    pub groups: bool,
     /// App-wide speed limits in bytes per second (all devices, all
     /// transfers); unset means unlimited.
     pub upload_limit: Option<u64>,
@@ -174,6 +176,7 @@ impl Default for NodeSection {
             advertise_addresses: Vec::new(),
             compress: true,
             dedup: true,
+            groups: true,
             upload_limit: None,
             download_limit: None,
             pause_on_metered: true,
@@ -376,6 +379,12 @@ impl DaemonConfig {
         }
     }
 
+    /// Whether this one is on, as `node.compress`.
+    pub fn is_on(&self, key: &str) -> bool {
+        let all = serde_json::to_value(self).unwrap_or_default();
+        value_of(&all, key).is_some_and(|v| *v == true)
+    }
+
     /// Change the settings, and the file they're from. Only what's changed is
     /// written, and `key` in any case: the rest stays as it is there, edits
     /// made meanwhile and what other versions know included. What FileShare
@@ -476,6 +485,10 @@ impl DaemonConfigHandler {
     }
 }
 
+fn value_of<'a>(all: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    key.split('.').try_fold(all, |at, part| at.get(part))
+}
+
 /// The settings that only count from the start: all but those someone looks at
 /// again.
 fn from_the_start(cfg: &DaemonConfig) -> serde_json::Value {
@@ -565,13 +578,9 @@ impl ConfigHandler for DaemonConfigHandler {
         match key {
             None => Ok(val),
             Some(k) => {
-                let mut cur = &val;
-                for part in k.split('.') {
-                    cur = cur
-                        .get(part)
-                        .ok_or_else(|| IpcError::NotFound(format!("unknown config key {k:?}")))?;
-                }
-                Ok(serde_json::json!({ k: cur.clone() }))
+                let is = value_of(&val, k)
+                    .ok_or_else(|| IpcError::NotFound(format!("unknown config key {k:?}")))?;
+                Ok(serde_json::json!({ k: is }))
             }
         }
     }

@@ -1308,7 +1308,14 @@ async fn handle_groups(b: Arc<dyn Backend>, cmd: GroupsCmd, json: bool) -> Resul
         let done = b.call_ext(&format!("groups.{method}"), params).await;
         done.map_err(|e| e.to_string())
     };
-    let all = Group::all(&*b).await.map_err(|e| e.to_string())?;
+    let all = Group::all(&*b).await.map_err(|e| match e {
+        IpcError::Rpc { code, .. } if code == codes::METHOD_NOT_FOUND => {
+            "Groups are off. Turn them on with `fsh config set node.groups true`, and start FileShare \
+             again."
+                .into()
+        }
+        e => e.to_string(),
+    })?;
     let the = |called: &str| the_group(&all, called);
     let known = Known::all(&*b).await.map_err(|e| e.to_string())?;
     let everyone = |people: Vec<String>| -> Result<Vec<String>, String> {

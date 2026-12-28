@@ -89,7 +89,8 @@ pub trait Backend: Send + Sync + 'static {
     async fn reject(&self, id: TransferId) -> Result<()>;
     async fn pause(&self, id: TransferId) -> Result<()>;
     async fn resume(&self, id: TransferId) -> Result<()>;
-    /// Send the same once more, now that it's over: the new transfer.
+    /// Send the same once more, now that it's over: the new transfer. Or the files of one that isn't
+    /// that were changed since.
     async fn retry(&self, id: TransferId) -> Result<TransferId>;
     /// Go on without the files that can't be had.
     async fn finish_without(&self, id: TransferId) -> Result<()>;

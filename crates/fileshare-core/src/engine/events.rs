@@ -51,6 +51,8 @@ pub enum Reason {
     Full,
     /// All else is there, but some files can't be had. Or what's to be sent can't be read.
     Files,
+    /// The same, and some were changed since they were sent: they can be sent as they are now.
+    Changed,
     /// A module isn't there, or doesn't work.
     Module,
 }

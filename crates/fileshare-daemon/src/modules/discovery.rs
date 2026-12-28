@@ -48,8 +48,8 @@ mod built {
                 &[Capability::Discover],
             )
         }
-        fn on(&self, cfg: &DaemonConfig) -> bool {
-            cfg.discovery.lan
+        fn setting(&self) -> Option<&'static str> {
+            Some("discovery.lan")
         }
         async fn register(&self, setup: &mut Setup) -> Result<()> {
             let tuning = settings(&setup.config()).lan;
@@ -98,12 +98,12 @@ mod built {
             let can = [Capability::Discover];
             Manifest::built_in(self.0, Kind::Discovery, name, description, &can)
         }
-        fn on(&self, cfg: &DaemonConfig) -> bool {
-            match self.0 {
-                "mainline" => cfg.discovery.mainline,
-                "kad" => cfg.discovery.kad,
-                _ => cfg.discovery.nostr,
-            }
+        fn setting(&self) -> Option<&'static str> {
+            Some(match self.0 {
+                "mainline" => "discovery.mainline",
+                "kad" => "discovery.kad",
+                _ => "discovery.nostr",
+            })
         }
         async fn register(&self, setup: &mut Setup) -> Result<()> {
             let mut dc = settings(&setup.config());

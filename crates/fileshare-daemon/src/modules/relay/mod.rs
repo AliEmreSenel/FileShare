@@ -13,7 +13,7 @@ mod serve;
 
 use super::discovery::LanHandle;
 use crate::{
-    config::{DaemonConfig, RelayServe},
+    config::DaemonConfig,
     module::{Module, NodeSlot, Setup},
 };
 use async_trait::async_trait;
@@ -46,13 +46,13 @@ impl Module for Relay {
         Manifest::built_in(
             "relay",
             Kind::Service,
-            "Peer relay",
-            "Relays for others what can't connect directly, and finds others who do.",
+            "Relays",
+            "Go through a server or another device when nothing else works.",
             &[Capability::Connect],
         )
     }
-    fn on(&self, cfg: &DaemonConfig) -> bool {
-        cfg.relay.serve != RelayServe::Off || cfg.relay.find_relays
+    fn setting(&self) -> Option<&'static str> {
+        Some("transports.relay")
     }
     fn follows(&self) -> bool {
         true

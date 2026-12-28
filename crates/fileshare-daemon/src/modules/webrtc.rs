@@ -1,8 +1,5 @@
 use super::rendezvous::Servers;
-use crate::{
-    config::DaemonConfig,
-    module::{Module, Setup},
-};
+use crate::module::{Module, Setup};
 use async_trait::async_trait;
 use fileshare_core::Result;
 use fileshare_ipc::module::{Capability, Kind, Manifest};
@@ -22,8 +19,8 @@ impl Module for WebRtc {
             &[Capability::Connect],
         )
     }
-    fn on(&self, cfg: &DaemonConfig) -> bool {
-        cfg.transports.webrtc
+    fn setting(&self) -> Option<&'static str> {
+        Some("transports.webrtc")
     }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         let cfg = setup.config();

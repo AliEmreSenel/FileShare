@@ -921,7 +921,7 @@ impl Node {
     }
 
     /// Something that only makes sense until it's over.
-    fn goes(&self, id: TransferId, what: impl FnOnce(&mut Transfer)) -> Result<()> {
+    pub(super) fn goes(&self, id: TransferId, what: impl FnOnce(&mut Transfer)) -> Result<()> {
         let done = self.deals(&id, |t| {
             let open = t.is_open() && !t.is_offer();
             open.then(|| what(t))

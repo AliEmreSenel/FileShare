@@ -40,9 +40,13 @@ pub trait Module: Send + Sync {
     /// What it is, as added modules say in their `module.json`
     /// ([`Manifest::built_in`]).
     fn about(&self) -> Manifest;
-    /// Whether the configuration has it on.
-    fn on(&self, _: &DaemonConfig) -> bool {
-        true
+    /// Its switch in the configuration, if it has one.
+    fn setting(&self) -> Option<&'static str> {
+        None
+    }
+    /// Whether something in the configuration needs it.
+    fn on(&self, cfg: &DaemonConfig) -> bool {
+        self.setting().is_none_or(|key| cfg.is_on(key))
     }
     /// It notices being turned on and off, so it's registered either way.
     /// Others are only if they're on when the daemon starts.

@@ -50,6 +50,7 @@ pub fn services() -> Vec<Arc<dyn Module>> {
     vec![
         Arc::new(changes::Compression),
         Arc::new(changes::Dedup),
+        Arc::new(crate::groups::AsModule),
         #[cfg(feature = "rendezvous")]
         Arc::new(relay::Relay),
         #[cfg(feature = "bluetooth")]
@@ -118,5 +119,23 @@ pub(crate) mod testing {
         let app = Router::new().route("/v2/ws", axum_handler(hub));
         let app = app.into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(async move { serve(at, app).await.unwrap() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What an app shows of them as switches is in the configuration.
+    #[test]
+    fn switches_are_settings() {
+        let all = serde_json::to_value(DaemonConfig::default()).unwrap();
+        for module in connections().iter().chain(&services()) {
+            let Some(key) = module.setting() else {
+                continue;
+            };
+            let at = format!("/{}", key.replace('.', "/"));
+            assert!(all.pointer(&at).unwrap().is_boolean(), "{key}");
+        }
     }
 }
