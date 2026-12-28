@@ -36,12 +36,12 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `peers.remove` | `{peer}` | `true`; forgets the device, its name, trust and settings (it can reach us again as a new device) |
 | `peers.block` | `{peer, blocked?}` (default `true`) | `true`; a blocked device can't connect or send offers; blocking drops its trust and auto-accept and closes its sessions |
 | `peers.nearby` | – | `[PeerRecord]` |
+| `peers.discoverable` | `{secs}` | `true`; strangers nearby see this device for so long (at most 600 s) |
 | `code.create` | `{ttl_secs?}` | `{code, qr_uri}`; one device can pair with it |
-| `code.pair` | `{code}` | `{peer}`; a link, also one with a code in it, is as good as with `link.open` |
+| `code.pair` | `{code}` | `{peer}`; also takes a link, as `qr.import` |
 | `code.revoke` | `{code}` | `true`; withdraws an unused code |
 | `qr.mine` | – | `{uri}`: `fileshare://peer/<peer id>?a=<addr>&a=...&n=<name>` |
-| `qr.import` | `{uri}` | `{peer}`, verified: only for what the user's own camera saw |
-| `link.open` | `{uri}` | `{peer}`; as `qr.import`, for a link that was opened, typed or pasted: anyone may have put it there, so who isn't verified already isn't then either |
+| `qr.import` | `{uri}` | `{peer}`, verified: people send their link in a way they trust, or show it. The other device doesn't know who opened it, unless there's a code in it |
 | `config.get` / `config.set` | `{key?, value?}` | config object. `bluetooth.receive`, `discovery.bluetooth` and the `node` limits apply at once; most others at the next start |
 | `shutdown` | – | `true` |
 

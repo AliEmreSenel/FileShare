@@ -3,17 +3,10 @@
 //! ## Key derivation & trade-offs
 //!
 //! * **Peer records** are stored as BEP-44 mutable items under salt
-//!   `"fileshare/v2/peer"` (`PEER_SALT`). A separate DHT key derived from the
-//!   device *seed* via a KDF would produce a public key unlinkable to the
-//!   device's public [`PeerId`], preventing `lookup(peer)` from computing the
-//!   BEP-44 target `SHA1(pubkey || salt)`. Because both FileShare identities
-//!   and BEP-44 use Ed25519 (`PeerId` is the 32-byte Ed25519 public key), this
-//!   backend uses the device Ed25519 key directly as the BEP-44 signing key.
-//!   **Trade-off:** DHT observers see the peer's public `PeerId` in BEP-44
-//!   queries, and the device key signs both FileShare payloads (prefixed with
-//!   `"fileshare v2 ...\0"`) and BEP-44 bencoded headers (`"4:salt..."` /
-//!   `"3:seq..."`), which remain domain-disjoint. The inner
-//!   [`SignedPeerRecord`] is still verified via [`SignedPeerRecord::verify`].
+//!   `"fileshare/v5/peer"` (`PEER_SALT`), under the name the device goes by that
+//!   week, signed with the key to it, and encrypted
+//!   ([`fileshare_core::hidden`]). Others see that there's some device, but only
+//!   who knows its ID finds it or can read where it is.
 //! * **Nameplates** are stored under salt `"fileshare/v2/nameplate/<nameplate>"`
 //!   signed by a key derived deterministically from the nameplate and the
 //!   public domain constant [`NAMEPLATE_KEY_CONTEXT`]. Any finder holding the
@@ -27,6 +20,7 @@ use crate::{
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::{Discovery, SignedPeerRecord},
+    hidden::{weeks, Disguise, Hidden, SEALED_BYTES},
     store::{now_millis, now_secs},
     Error, Identity, PeerId, Result,
 };
@@ -45,7 +39,7 @@ use std::{
 /// BEP-44 maximum mutable item value size in bytes.
 pub const BEP44_MAX_VALUE_BYTES: usize = 1000;
 /// BEP-44 salt used for peer record items.
-pub const PEER_SALT: &[u8] = b"fileshare/v2/peer";
+pub const PEER_SALT: &[u8] = b"fileshare/v5/peer";
 /// Public domain-separation context for deriving nameplate BEP-44 keys.
 pub const NAMEPLATE_KEY_CONTEXT: &str = "fileshare v2 mainline nameplate key";
 /// Maximum number of mutable items collected per DHT lookup stream.
@@ -67,7 +61,7 @@ pub fn nameplate_salt(nameplate: &str) -> Vec<u8> {
     format!("fileshare/v2/nameplate/{nameplate}").into_bytes()
 }
 
-/// Encode `record` into `<= 1000` bytes for BEP-44: unchanged if it fits,
+/// Encode `record` into `<= 1000` bytes for BEP-44, once it's encrypted: unchanged if it fits,
 /// and if not, and `signer` is the one who made it, signed again with those
 /// addresses there is room for that are most use from elsewhere.
 pub fn compact_record_for_bep44(
@@ -77,7 +71,7 @@ pub fn compact_record_for_bep44(
     let parsed = verify_now(record, None)?;
     let encode = |record: &SignedPeerRecord| {
         let value = encode_signed_record(record)?;
-        if value.len() > BEP44_MAX_VALUE_BYTES {
+        if value.len() + SEALED_BYTES > BEP44_MAX_VALUE_BYTES {
             return Err(Error::malformed(format!(
                 "record is {} bytes, exceeding BEP-44 {BEP44_MAX_VALUE_BYTES} byte limit",
                 value.len()
@@ -247,28 +241,31 @@ impl Discovery for MainlineDiscovery {
         let parsed = verify_now(record, Some(&self.identity.peer_id()))?;
         let value = compact_record_for_bep44(record, Some(&self.identity))?;
         let seq = self.next_peer_seq(parsed.seq);
-        let signer = SigningKey::from_bytes(&self.identity.seed());
-
-        put_mutable_with_retry(
-            &self.dht,
-            signer,
-            &value,
-            seq,
-            PEER_SALT,
-            self.publish_timeout(),
-        )
-        .await
+        for week in weeks(now_secs()) {
+            let me = Disguise::new(&self.identity, week)?;
+            let value = me.hidden.seal(&value)?;
+            let name = me.hidden.name.0;
+            let item = |seq| {
+                let signature = me.sign(&bep44_signable(seq, &value, PEER_SALT))?;
+                let salt = Some(PEER_SALT);
+                Ok(MutableItem::new_signed_unchecked(
+                    name, signature, &value, seq, salt,
+                ))
+            };
+            put(&self.dht, item, seq, self.publish_timeout()).await?;
+        }
+        Ok(())
     }
 
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
-        get_mutable_records(
-            &self.dht,
-            peer.as_bytes(),
-            PEER_SALT,
-            Some(peer),
-            self.lookup_timeout(),
-        )
-        .await
+        let hidden = Hidden::at(peer, now_secs())?;
+        let read = |value: &[u8]| {
+            let value = hidden.open(value)?;
+            let found = decode_and_verify_record(&value, now_secs(), Some(peer));
+            found.ok().map(|(signed, _)| signed)
+        };
+        let (name, within) = (hidden.name.as_bytes(), self.lookup_timeout());
+        get(&self.dht, name, PEER_SALT, read, within).await
     }
 
     async fn publish_nameplate(&self, nameplate: &str, record: &SignedPeerRecord) -> Result<()> {
@@ -298,6 +295,13 @@ impl Discovery for MainlineDiscovery {
     }
 }
 
+/// What the signature of an item is made for.
+fn bep44_signable(seq: i64, value: &[u8], salt: &[u8]) -> Vec<u8> {
+    let salt = [format!("4:salt{}:", salt.len()).as_bytes(), salt].concat();
+    let value = [format!("3:seqi{seq}e1:v{}:", value.len()).as_bytes(), value].concat();
+    [salt, value].concat()
+}
+
 async fn put_mutable_with_retry(
     dht: &Arc<Node>,
     signer: SigningKey,
@@ -306,13 +310,24 @@ async fn put_mutable_with_retry(
     salt: &[u8],
     timeout: Duration,
 ) -> Result<()> {
+    let item = |seq| Ok(MutableItem::new(signer.clone(), value, seq, Some(salt)));
+    put(dht, item, seq, timeout).await
+}
+
+/// Store what `item` makes, with the number `seq` or one that's higher than
+/// what's there.
+async fn put(
+    dht: &Arc<Node>,
+    item: impl Fn(i64) -> Result<MutableItem>,
+    seq: i64,
+    timeout: Duration,
+) -> Result<()> {
     let dht = dht.joined().await?;
-    let pubkey = signer.verifying_key().to_bytes();
+    let first = item(seq)?;
     let mut res = None;
     // The routing table can still be thin just after bootstrap.
     for attempt in 0..3 {
-        let item = MutableItem::new(signer.clone(), value, seq, Some(salt));
-        let r = tokio::time::timeout(timeout, dht.put_mutable(item, None))
+        let r = tokio::time::timeout(timeout, dht.put_mutable(first.clone(), None))
             .await
             .map_err(|_| Error::Timeout)?;
         let no_nodes = matches!(r, Err(PutMutableError::Query(_)));
@@ -329,19 +344,20 @@ async fn put_mutable_with_retry(
         Err(PutMutableError::Concurrency(
             ConcurrencyError::NotMostRecent | ConcurrencyError::ConflictRisk,
         )) => {
-            let existing =
-                tokio::time::timeout(timeout, dht.get_mutable_most_recent(&pubkey, Some(salt)))
-                    .await
-                    .ok()
-                    .flatten();
+            let existing = tokio::time::timeout(
+                timeout,
+                dht.get_mutable_most_recent(first.key(), first.salt()),
+            )
+            .await
+            .ok()
+            .flatten();
             let bumped = existing
                 .as_ref()
                 .map(|m| m.seq().saturating_add(1))
                 .unwrap_or(seq.saturating_add(1))
                 .max(seq.saturating_add(1));
             let cas = existing.map(|m| m.seq());
-            let retry_item = MutableItem::new(signer, value, bumped, Some(salt));
-            tokio::time::timeout(timeout, dht.put_mutable(retry_item, cas))
+            tokio::time::timeout(timeout, dht.put_mutable(item(bumped)?, cas))
                 .await
                 .map_err(|_| Error::Timeout)?
                 .map(|_| ())
@@ -358,11 +374,26 @@ async fn get_mutable_records(
     expected_peer: Option<&PeerId>,
     timeout: Duration,
 ) -> Result<Vec<SignedPeerRecord>> {
+    let now = now_secs();
+    let read = |value: &[u8]| {
+        let found = decode_and_verify_record(value, now, expected_peer);
+        found.ok().map(|(signed, _)| signed)
+    };
+    get(dht, public_key, salt, read, timeout).await
+}
+
+/// What's stored there that `read` finds a record in.
+async fn get(
+    dht: &Arc<Node>,
+    public_key: &[u8; 32],
+    salt: &[u8],
+    read: impl Fn(&[u8]) -> Option<SignedPeerRecord>,
+    timeout: Duration,
+) -> Result<Vec<SignedPeerRecord>> {
     let dht = dht.joined().await?;
     let mut stream = dht.get_mutable(public_key, Some(salt), None);
     let mut out = Vec::new();
     let mut deadline = tokio::time::Instant::now() + timeout;
-    let now = now_secs();
 
     loop {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -374,8 +405,7 @@ async fn get_mutable_records(
                 if item.value().len() > BEP44_MAX_VALUE_BYTES {
                     continue;
                 }
-                if let Ok((signed, _)) = decode_and_verify_record(item.value(), now, expected_peer)
-                {
+                if let Some(signed) = read(item.value()) {
                     if out.is_empty() {
                         deadline = deadline.min(tokio::time::Instant::now() + GRACE);
                     }
@@ -409,6 +439,16 @@ mod tests {
         assert_eq!(nameplate_salt("482913"), b"fileshare/v2/nameplate/482913");
     }
 
+    /// What we sign counts for others.
+    #[test]
+    fn signed_as_others_do() {
+        let id = Identity::generate();
+        let signer = SigningKey::from_bytes(&id.seed());
+        let item = MutableItem::new(signer, b"value", 7, Some(PEER_SALT));
+        let signature = id.sign(&bep44_signable(7, b"value", PEER_SALT));
+        assert_eq!(item.signature(), &signature);
+    }
+
     #[test]
     fn bep44_compaction_preserves_small_and_truncates_oversized_validly() {
         let id = Identity::generate();
@@ -427,7 +467,6 @@ mod tests {
         .unwrap();
         let raw_small = compact_record_for_bep44(&small, Some(&id)).unwrap();
         assert_eq!(raw_small, encode_signed_record(&small).unwrap());
-        assert!(raw_small.len() <= BEP44_MAX_VALUE_BYTES);
 
         // Oversized record (60 long relay addresses > 1000 bytes) gets compacted and re-signed.
         let many_addrs: Vec<Address> = (0..60)
@@ -458,7 +497,7 @@ mod tests {
 
         // With matching signer, compacted bytes fit <= 1000 and verify cleanly.
         let compacted = compact_record_for_bep44(&large, Some(&id)).unwrap();
-        assert!(compacted.len() <= BEP44_MAX_VALUE_BYTES);
+        assert!(compacted.len() + SEALED_BYTES <= BEP44_MAX_VALUE_BYTES);
         let (signed, verified) =
             decode_and_verify_record(&compacted, now, Some(&id.peer_id())).unwrap();
         assert_eq!(verified.peer, id.peer_id());

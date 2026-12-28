@@ -46,6 +46,9 @@ webrtc = false
 relay = true
 [discovery]
 lan = false
+mainline = false
+kad = false
+nostr = false
 bluetooth = false
 rendezvous = true
 rendezvous_servers = ["ws://10.9.0.1/v2/ws"]

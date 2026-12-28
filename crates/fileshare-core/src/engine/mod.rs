@@ -79,6 +79,7 @@ use crate::{
     crypto::{self, HandshakeParams, PakeCode, SecureChannel, SecureSuite},
     discovery::{Discovery, DiscoverySet, PeerRecord, SignedPeerRecord},
     drives::Drives,
+    hidden::Circle,
     id::PeerId,
     interface::Interface,
     manifest::{self, Hash, Share, TransferId},
@@ -223,6 +224,7 @@ pub struct NodeBuilder {
     extra_addresses: Vec<Address>,
     policy: Option<Arc<SharedPolicy>>,
     changers: Arc<Changers>,
+    circle: Arc<Circle>,
 }
 
 impl NodeBuilder {
@@ -231,6 +233,7 @@ impl NodeBuilder {
         changers.add(Arc::new(Zstd));
         Self {
             changers: Arc::new(changers),
+            circle: Arc::default(),
             identity,
             cfg,
             transports: TransportSet::default(),
@@ -256,6 +259,11 @@ impl NodeBuilder {
     /// compression.
     pub fn changers(mut self, c: Arc<Changers>) -> Self {
         self.changers = c;
+        self
+    }
+    /// What finds devices nearby goes by this, and the node keeps it up to date.
+    pub fn circle(mut self, c: Arc<Circle>) -> Self {
+        self.circle = c;
         self
     }
     /// Follow these app-wide rules (speed limits, metered network) instead
@@ -309,7 +317,10 @@ impl NodeBuilder {
         let _ = std::fs::remove_dir_all(self.cfg.state_dir.join("sealed"));
         let (events, _) = broadcast::channel(4096);
         let (shutdown, _) = watch::channel(false);
-        let mut state = State::default();
+        let mut state = State {
+            circle: self.circle.clone(),
+            ..Default::default()
+        };
         for mut p in store.load_peers()? {
             p.dest_dir = p.dest_dir.map(fsio::relocated);
             if let Some(id) = p.peer {
@@ -327,7 +338,7 @@ impl NodeBuilder {
             t.meets(self.identity.peer_id());
             state.transfers.insert(id, t);
         }
-        state.names.sort(&state.peers);
+        state.sort_people();
         state.names.changed();
         state.transfers.sort();
         let inner = Arc::new_cyclic(|inner: &Weak<Inner>| Inner {
@@ -358,6 +369,7 @@ impl NodeBuilder {
             identity: self.identity,
             cfg: self.cfg,
             changers: self.changers,
+            circle: self.circle,
             known: Mutex::default(),
             earlier,
             transports: self.transports,
@@ -398,6 +410,7 @@ pub struct Node {
 struct Inner {
     signals: Arc<Signals>,
     identity: Identity,
+    circle: Arc<Circle>,
     cfg: NodeConfig,
     changers: Arc<Changers>,
     transports: TransportSet,
@@ -514,6 +527,7 @@ struct State {
     sessions: HashMap<PeerId, Vec<Sess>>,
     peers: HashMap<PeerId, PeerEntry>,
     names: Names,
+    circle: Arc<Circle>,
     /// Who just changed their name, when, and what they said since.
     renamed: HashMap<PeerId, (Instant, Option<String>)>,
     /// They changed, or couldn't be saved the last time.
@@ -880,7 +894,15 @@ impl State {
     /// Something that needn't be saved at once.
     fn peers_changed(&mut self) {
         self.unsaved_peers = true;
+        self.sort_people();
+    }
+
+    /// Whom it knows, or something about them, isn't what it was.
+    fn sort_people(&mut self) {
         self.names.sort(&self.peers);
+        let known = |(_, e): &(&PeerId, &PeerEntry)| !e.blocked && !e.is_stranger();
+        let known = self.peers.iter().filter(known);
+        self.circle.know(known.map(|(p, _)| *p));
     }
 
     /// What's known of a device, or a new entry for it, in place of the
@@ -1081,6 +1103,52 @@ impl Node {
         self.watch_for_devices(&d);
         self.inner.discovery.write().unwrap().add(d);
         self.keep_announcing();
+    }
+
+    /// Strangers nearby may see this device and what it's called, or not.
+    /// Contacts always do.
+    pub fn set_discoverable(&self, on: bool) {
+        if self.inner.circle.set_open(on) != on {
+            self.inner.circle.open_for(None);
+            self.announce_nearby();
+        }
+    }
+
+    /// They may for so long from now: someone is about to be added.
+    pub fn discoverable_for(&self, long: Duration) {
+        let was = self.is_discoverable();
+        self.inner.circle.open_for(Some(long));
+        let is = self.is_discoverable();
+        if was != is {
+            self.announce_nearby();
+        }
+        if was || !is {
+            return;
+        }
+        let (node, mut shut) = (self.clone(), self.inner.shutdown.subscribe());
+        tokio::spawn(async move {
+            while let Some(left) = node.inner.circle.left() {
+                tokio::select! {
+                    _ = tokio::time::sleep(left) => {}
+                    _ = shut.wait_for(|over| *over) => return,
+                }
+            }
+            node.announce_nearby();
+        });
+    }
+
+    pub fn is_discoverable(&self) -> bool {
+        self.inner.circle.is_open()
+    }
+
+    /// What those nearby hear isn't what they should any more.
+    fn announce_nearby(&self) {
+        let (me, set) = (self.clone(), self.inner.discovery.read().unwrap().clone());
+        tokio::spawn(async move {
+            set.nearby_only()
+                .publish(|_| me.signed_local_record())
+                .await
+        });
     }
 
     fn watch_for_devices(&self, d: &Arc<dyn Discovery>) {
@@ -1435,7 +1503,7 @@ impl Node {
 
     /// If that fails, it's tried again from time to time.
     fn save_peers(&self, st: &mut State) -> Result<()> {
-        st.names.sort(&st.peers);
+        st.sort_people();
         let all: Vec<_> = st.peers.values().cloned().collect();
         let mut fails = self.inner.saving_peers.lock().unwrap();
         let saved = self.inner.store.save_peers(&all);

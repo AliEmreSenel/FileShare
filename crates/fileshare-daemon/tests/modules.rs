@@ -35,7 +35,7 @@ const PROGRAM: &[u8] = include_bytes!("modules/echo-2.wasm");
 async fn daemon(home: &Path, extra: Vec<Arc<dyn Module>>) -> EmbeddedDaemon {
     std::fs::create_dir_all(home).unwrap();
     let cfg = home.join("daemon.toml");
-    let offline = "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n\
+    let offline = "[discovery]\nrendezvous = false\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\n\n\
                    [transports]\nrelay = false\n\n[node]\ndedup = false\n";
     std::fs::write(&cfg, offline).unwrap();
     let opts = fileshare_daemon::DaemonOptions {

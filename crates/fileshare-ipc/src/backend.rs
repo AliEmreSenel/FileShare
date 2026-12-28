@@ -5,9 +5,9 @@ use crate::{
     protocol::{
         methods, AcceptParams, AllowMeteredParams, CancelParams, CodeCreateParams,
         CodeCreateResult, CodePairParams, CodeRevokeParams, ConfigGetParams, ConfigSetParams,
-        FilesParams, PathParams, PeerParams, PeerResult, PeersAddParams, PeersBlockParams,
-        PeersUpdateParams, QrImportParams, QrMineResult, RpcRequest, SendParams, SendResult,
-        SetLimitParams, SetPriorityParams, StatusResult, TransferIdParams,
+        DiscoverableParams, FilesParams, PathParams, PeerParams, PeerResult, PeersAddParams,
+        PeersBlockParams, PeersUpdateParams, QrImportParams, QrMineResult, RpcRequest, SendParams,
+        SendResult, SetLimitParams, SetPriorityParams, StatusResult, TransferIdParams,
     },
 };
 use async_trait::async_trait;
@@ -125,6 +125,9 @@ pub trait Backend: Send + Sync + 'static {
         name: Option<String>,
     ) -> Result<()>;
     async fn peers_nearby(&self) -> Result<Vec<PeerRecord>>;
+    /// Strangers nearby may see this device for so many seconds: someone is
+    /// about to be added.
+    async fn peers_discoverable(&self, secs: u64) -> Result<()>;
     /// Forget a contact (see [`fileshare_core::engine::Node::remove_peer`]).
     async fn peers_remove(&self, peer: PeerId) -> Result<()>;
     /// Block or unblock a device.
@@ -291,6 +294,11 @@ pub(crate) async fn dispatch_inner(
         methods::PEERS_NEARBY => {
             let r = backend.peers_nearby().await?;
             Ok(serde_json::to_value(r)?)
+        }
+        methods::PEERS_DISCOVERABLE => {
+            let p: DiscoverableParams = parse_params(&req.params)?;
+            backend.peers_discoverable(p.secs).await?;
+            Ok(serde_json::Value::Bool(true))
         }
         methods::PEERS_REMOVE => {
             let p: PeerParams = parse_params(&req.params)?;

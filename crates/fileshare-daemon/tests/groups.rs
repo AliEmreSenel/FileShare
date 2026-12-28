@@ -41,6 +41,9 @@ impl Device {
         let settings = format!(
             "[discovery]
             lan = false
+            mainline = false
+            kad = false
+            nostr = false
             bluetooth = false
             rendezvous_servers = [{server:?}]
             [transports]

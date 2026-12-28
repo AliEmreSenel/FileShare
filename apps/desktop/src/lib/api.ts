@@ -77,6 +77,8 @@ export const api = {
   removeTransfer: (id: string) => call<void>('remove_transfer', { id }),
   listPeers: () => call<PeerEntry[]>('list_peers'),
   listNearbyPeers: () => call<PeerRecord[]>('list_nearby_peers'),
+  /** Strangers nearby may see this device for so many seconds. */
+  discoverable: (secs: number) => call<void>('discoverable', { secs }),
   updatePeer: (input: {
     peer: string;
     name?: string | null;
@@ -108,8 +110,6 @@ export const api = {
   addBy: async (from: string | Scanned) => {
     const it = typeof from === 'string' ? parseScanned(from) : from;
     if (!it) throw "That isn't a FileShare code or link.";
-    // A link came from somewhere: it's as good as one that was opened.
-    if (typeof from === 'string' && from.includes('://')) return (await api.openLink(it.uri ?? `fileshare://code/${(it as { code: string }).code}`)).peer;
     // A link with address hints pairs through them; a bare code through the
     // rendezvous server.
     return it.uri ? call<string>('import_qr', { uri: it.uri }) : call<string>('pair_code', { code: (it as { code: string }).code });
@@ -121,8 +121,6 @@ export const api = {
   previewOfferPaths: (destDir: string, relPaths: string[]) =>
     call<string[]>('preview_offer_paths', { destDir, relPaths }),
   callExt,
-  /** Add who a link is from that was opened: anyone may have put it there. */
-  openLink: (uri: string) => callExt<{ peer: string }>('link.open', { uri }),
   peopleList: () => callExt<Known[]>('people.list'),
   /** They're one person, reached the first way. */
   peopleJoin: (ways: string[]) => callExt<true>('people.join', { ways }),

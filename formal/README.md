@@ -39,6 +39,12 @@ taken to be unbreakable.
 * Nobody else gets the keys, not even with both devices' own keys later.
 * Nobody in between can talk them into the suite they like less.
 
+`tamarin/hidden.spthy`, devices that don't know each other's:
+
+* Nobody can tell which device is where who wasn't told its ID, by a link or
+  because it was discoverable. That holds for what it says nearby and in public
+  networks, and for whoever connects to it.
+
 `tamarin/files.spthy`, files after that:
 
 * A device accepts only what the sender signed, for this very device.
@@ -51,7 +57,8 @@ taken to be unbreakable.
   Whatever it signs for others is worth nothing here.
 
 `check.sh` also drops one rule at a time from the models and expects Tamarin to
-find the attack: modules' signatures without a start of their own, chunks that
+find the attack: a device that says who it is to whoever connects, modules'
+signatures without a start of their own, chunks that
 aren't checked, a server that believes what it's told that it's called, and a
 handshake that doesn't cover the offer of suites. The last two were so once.
 
@@ -70,6 +77,10 @@ a pairing code. The checks don't run them.
   trust does. The user trusts them with it.
 * What a module that can `receive` reads in the folder for received files. The
   user is told when they add it.
+* That a device's name for a week in a public network can't be told from any
+  other's without its ID. That's how Tor hides its onion services, too. What a
+  device's addresses give away by themselves, to whoever runs such a network,
+  isn't hidden.
 * That nobody can get in the way. If every way to a device leads through relays
   that let nothing through, nothing gets there. Relays see who sends to whom,
   when, and how much. A device that's connected can keep this one

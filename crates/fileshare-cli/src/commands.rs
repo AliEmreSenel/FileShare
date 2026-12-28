@@ -20,8 +20,7 @@ use fileshare_core::{
 use fileshare_ipc::{
     error::codes,
     lock::{self, endpoint_of},
-    parse_qr_uri, Backend, Endpoint, Group, IpcBackend, IpcError, Known, PeersUpdateParams,
-    SendParams, Sent,
+    Backend, Endpoint, Group, IpcBackend, IpcError, Known, PeersUpdateParams, SendParams, Sent,
 };
 use futures::future::join_all;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -1649,18 +1648,12 @@ async fn handle_code(b: Arc<dyn Backend>, cmd: CodeCmd, json: bool) -> Result<()
             Ok(())
         }
         CodeSub::Pair { code } => {
-            let is_link = parse_qr_uri(&code).is_ok();
             let peer = b.code_pair(code).await.map_err(|e| e.to_string())?;
             let print = peer.fingerprint();
             print_ok(
                 json,
                 &serde_json::json!({ "peer": peer.to_string() }),
-                &match is_link {
-                    true => format!(
-                        "Added peer {peer} ({print}). It isn't verified: anyone may have made that link."
-                    ),
-                    false => format!("Paired and verified peer {peer} ({print})."),
-                },
+                &format!("Paired and verified peer {peer} ({print})."),
             )
         }
     }
@@ -1680,19 +1673,11 @@ async fn handle_qr(b: Arc<dyn Backend>, cmd: QrCmd, json: bool) -> Result<(), Un
             Ok(())
         }
         QrSub::Import { uri } => {
-            // Whatever way it came here, someone may have put another in its place.
-            let link = serde_json::json!({ "uri": uri });
-            let added = b
-                .call_ext(fileshare_ipc::protocol::methods::LINK_OPEN, link)
-                .await;
-            let added = added.map_err(|e| e.to_string())?;
+            let peer = b.qr_import(uri).await.map_err(|e| e.to_string())?;
             print_ok(
                 json,
-                &added,
-                &format!(
-                    "Added {}. If that's the ID their device shows, tell FileShare so with `fsh trust <ID>`.",
-                    added["peer"].as_str().unwrap_or_default()
-                ),
+                &serde_json::json!({ "peer": peer }),
+                &format!("Added {peer}."),
             )
         }
     }

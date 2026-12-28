@@ -32,7 +32,8 @@ impl Module for Bluetooth {
     }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         let ble = fileshare_bluetooth::beacon();
-        let ble = ble.map(|b| BleDiscovery::new(setup.identity.clone(), b));
+        let new = |b| BleDiscovery::new(setup.identity.clone(), b, setup.circle.clone());
+        let ble = ble.map(new);
         if let Some(ble) = ble.clone() {
             setup.discovery(ble.clone());
             setup.transport(ble.transport());

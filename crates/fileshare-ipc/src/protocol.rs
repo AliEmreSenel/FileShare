@@ -161,6 +161,7 @@ pub mod methods {
     pub const PEERS_UPDATE: &str = "peers.update";
     pub const PEERS_ADD: &str = "peers.add";
     pub const PEERS_NEARBY: &str = "peers.nearby";
+    pub const PEERS_DISCOVERABLE: &str = "peers.discoverable";
     pub const PEERS_REMOVE: &str = "peers.remove";
     pub const PEERS_BLOCK: &str = "peers.block";
     pub const CODE_CREATE: &str = "code.create";
@@ -168,7 +169,6 @@ pub mod methods {
     pub const CODE_REVOKE: &str = "code.revoke";
     pub const QR_MINE: &str = "qr.mine";
     pub const QR_IMPORT: &str = "qr.import";
-    pub const LINK_OPEN: &str = "link.open";
     pub const CONFIG_GET: &str = "config.get";
     pub const CONFIG_SET: &str = "config.set";
     pub const SHUTDOWN: &str = "shutdown";
@@ -642,6 +642,11 @@ pub struct CodeRevokeParams {
 pub struct PeerParams {
     #[serde(deserialize_with = "de_peer_id")]
     pub peer: PeerId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverableParams {
+    pub secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

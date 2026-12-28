@@ -20,7 +20,7 @@ async fn daemon_binary_serves_ipc_persists_config_and_shuts_down_cleanly() {
     // Keep the test offline: no default public server, no LAN traffic.
     std::fs::write(
         &cfg,
-        "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
+        "[discovery]\nrendezvous = false\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
     )
     .unwrap();
 
@@ -121,7 +121,7 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
     let cfg = dir.path().join("daemon.toml");
     std::fs::write(
         &cfg,
-        "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
+        "[discovery]\nrendezvous = false\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
     )
     .unwrap();
     let sock = if cfg!(windows) {
@@ -257,7 +257,7 @@ async fn a_module_can_be_compiled_in() {
     let cfg = dir.path().join("daemon.toml");
     std::fs::write(
         &cfg,
-        "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
+        "[discovery]\nrendezvous = false\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
     )
     .unwrap();
     let opts = fileshare_daemon::DaemonOptions {
@@ -333,7 +333,7 @@ fn echo_package(dir: &std::path::Path) -> std::path::PathBuf {
 async fn a_second_one_leaves_the_first_alone() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("daemon.toml");
-    let alone = "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n\
+    let alone = "[discovery]\nrendezvous = false\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\n\n\
                  [transports]\nrelay = false\n";
     std::fs::write(&cfg, alone).unwrap();
     let start = || {
@@ -383,7 +383,7 @@ async fn modules_are_added_run_restarted_and_removed() {
     let cfg = dir.path().join("daemon.toml");
     std::fs::write(
         &cfg,
-        "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
+        "[discovery]\nrendezvous = false\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
     )
     .unwrap();
     let daemon = fileshare_daemon::start_embedded(fileshare_daemon::DaemonOptions {
@@ -668,7 +668,7 @@ async fn modules_connect_fileshare_devices_and_sign_for_this_one() {
         let home = dir.path().join(name);
         std::fs::create_dir(&home).unwrap();
         let cfg = home.join("daemon.toml");
-        let offline = "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n\
+        let offline = "[discovery]\nrendezvous = false\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\n\n\
                        [transports]\nrelay = false\ntcp = false\nquic = false\n";
         std::fs::write(&cfg, offline).unwrap();
         let slot = tube.here.clone();
@@ -740,7 +740,7 @@ async fn connections(settings: &str, at_least: usize) -> usize {
     let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = server.local_addr().unwrap();
     let found = format!(
-        "[discovery]\nlan = false\nbluetooth = false\nrendezvous_servers = [\"ws://{addr}/v2/ws\"]\n"
+        "[discovery]\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\nrendezvous_servers = [\"ws://{addr}/v2/ws\"]\n"
     );
     std::fs::write(&cfg, found + settings).unwrap();
     let _daemon = fileshare_daemon::start_embedded(fileshare_daemon::DaemonOptions {

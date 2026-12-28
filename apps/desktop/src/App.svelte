@@ -605,7 +605,7 @@
     if (offer) return openOffer(offer);
     notify('info', 'Adding who that code is from…');
     try {
-      const { peer } = await api.openLink(uri);
+      const peer = await api.addBy(uri);
       await loadPeers();
       const name = peers.find((p) => p.peer === peer)?.name;
       notify('success', name ? `${name} was added.` : 'Contact added.');

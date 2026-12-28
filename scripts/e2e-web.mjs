@@ -33,7 +33,7 @@ async function over(way) {
   const at = (...p) => join(dir, ...p);
   writeFileSync(at('server.toml'), serverSays(dir));
   writeFileSync(at('native/config.toml'), `[transports]\ntcp = false\nquic = false\n${{ webrtc: 'relay = false', 'relay-ws': 'webrtc = false', both: '' }[way]}
-[discovery]\nlan = false\nbluetooth = false\nrendezvous_servers = ["ws://${server}/v2/ws"]\n`);
+[discovery]\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\nrendezvous_servers = ["ws://${server}/v2/ws"]\n`);
   const big = randomBytes(SIZE);
   writeFileSync(at('src/big.bin'), big);
   writeFileSync(at('src/folder/sub/hi.txt'), 'hello');

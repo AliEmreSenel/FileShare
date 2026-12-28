@@ -42,8 +42,8 @@ devices from before the change can't be dialled by newer ones.
 
 | id | Noise pattern |
 | --- | --- |
-| `noise-xx-25519-chachapoly-blake2s` | `Noise_XX_25519_ChaChaPoly_BLAKE2s` (`XXpsk3` with PAKE) |
-| `noise-xx-25519-aesgcm-sha256` | `Noise_XX_25519_AESGCM_SHA256` (`XXpsk3` with PAKE). |
+| `noise5-xx-25519-chachapoly-blake2s` | `Noise_XX_25519_ChaChaPoly_BLAKE2s` (`XXpsk3` with PAKE) |
+| `noise5-xx-25519-aesgcm-sha256` | `Noise_XX_25519_AESGCM_SHA256` (`XXpsk3` with PAKE). |
 
 Handshake records are `u16be length | noise message`. The Noise static keys
 are fresh per connection and are bound to the device identity with an
@@ -467,3 +467,31 @@ counts as whole or not at all, and never replaces one with a higher `seq`.
 On the local network a device answers only for itself, and only if it wasn't
 asked the same just before. Of what others announce it remembers a limited
 number: those it heard of last.
+
+### Who can find a device
+
+Only those who know its ID: its contacts, and whoever has its link. Everyone
+else sees that there's some device, but not which one, and can't read its record
+(`fileshare_core::hidden`).
+
+* **In public networks** (BitTorrent, IPFS, Nostr) a device goes by another name
+  each week, `name = f · ID` with `f = BLAKE3(ID, week)` as a number, as Tor's
+  onion services do it. The name is an Ed25519 key, too, so the device can sign
+  what these networks keep under it. The record is encrypted with a key that
+  follows from the ID and the week. For 15 hours before and after a week changes
+  a device publishes under both names, as clocks can be wrong. On Nostr the key
+  that signs events is another one each week as well.
+* **Nearby** (mDNS, broadcasts, Bluetooth) it encrypts its record with a key that
+  follows from its ID, and those who know it try whether they can read it. A
+  question for someone (`QueryPeer`) is an empty message encrypted the same way.
+  Its name in mDNS is another one each day and in each network. While it's
+  *discoverable*, a switch that's off at first and on while someone is being
+  added, it says its record openly.
+* **By connecting to it**: who calls adds
+  `BLAKE3-keyed(BLAKE3(ID), preamble ‖ reply, first message)` to the first
+  message of the handshake. A device that isn't called by its ID hangs up, before
+  it says who it is. With a code that isn't needed.
+
+Servers and relays that a device uses do know its ID: they pass on what's for
+it. Someone who has recorded a question for a device can ask it again elsewhere,
+and see whether anyone answers.

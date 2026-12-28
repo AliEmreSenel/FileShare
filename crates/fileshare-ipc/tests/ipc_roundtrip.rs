@@ -4,6 +4,7 @@ use fileshare_core::{
     discovery::{Discovery, DiscoverySet, MemDiscovery, PeerRecord, SignedPeerRecord},
     engine::{Event, NodeBuilder, NodeConfig, Ranges, Status},
     id::PeerId,
+    store::PeerEntry,
     transport::{Address, MemNetwork},
     Identity,
 };
@@ -130,50 +131,37 @@ async fn serve_node(
     (client, shut_tx, srv_handle, endpoint)
 }
 
-/// Anyone can make a link that says it's someone. Only what the user's own
-/// camera saw verifies.
+/// Whoever opens a link, however they do, knows for sure who it's from. That one
+/// doesn't know who opened it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_link_verifies_nobody() {
+async fn a_link_says_who_it_is_from() {
     let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
     let dir = |_| tempfile::tempdir().unwrap();
-    let dirs = [0; 5].map(dir);
+    let dirs = [0; 4].map(dir);
     let (a, _s, _h, _e) = spawn_node_with_ipc(&net, &disc, "Ann", dirs[0].path()).await;
-    let mut others = Vec::new();
-    for (name, dir) in ["Bob", "Eve", "Zoe", "Mia"].iter().zip(&dirs[1..]) {
-        others.push(spawn_node_with_ipc(&net, &disc, name, dir.path()).await);
-    }
-    let mut cards = Vec::new();
-    for (b, ..) in &others {
-        cards.push((
-            b.status().await.unwrap().peer_id,
-            b.qr_mine().await.unwrap(),
-        ));
-    }
-    let entry = |peer| {
-        let a = &a;
-        async move {
-            let all = a.peers_list().await.unwrap();
-            let it = all.into_iter().find(|p| p.peer == Some(peer));
-            it.expect("a contact")
-        }
-    };
     let file = dirs[0].path().join("note");
     std::fs::write(&file, "note").unwrap();
-
-    let link = |uri: &str| serde_json::json!({ "uri": uri });
-    a.call_ext("link.open", link(&cards[0].1)).await.unwrap();
-    assert_eq!(a.code_pair(cards[1].1.clone()).await.unwrap(), cards[1].0);
-    let to = cards[2].1.clone();
-    a.send(to, vec![file], None).await.unwrap();
-    for (peer, _) in &cards[..3] {
-        let p = entry(*peer).await;
-        assert!(!p.verified && !p.is_stranger(), "{p:?}");
+    let ann = a.status().await.unwrap().peer_id;
+    for (how, dir) in dirs[1..].iter().enumerate() {
+        let (b, ..) = spawn_node_with_ipc(&net, &disc, "Bob", dir.path()).await;
+        let (link, bob) = (b.qr_mine().await.unwrap(), b.status().await.unwrap());
+        match how {
+            0 => _ = a.qr_import(link.clone()).await.unwrap(),
+            1 => _ = a.code_pair(link.clone()).await.unwrap(),
+            _ => {}
+        }
+        a.send(link, vec![file.clone()], None).await.unwrap();
+        let verified = |all: Vec<PeerEntry>, who| {
+            let it = all.into_iter().find(|p| p.peer == Some(who));
+            it.map(|p| p.verified)
+        };
+        let known = a.peers_list().await.unwrap();
+        assert_eq!(verified(known, bob.peer_id), Some(true), "{how}");
+        while b.transfers_list().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_ne!(verified(b.peers_list().await.unwrap(), ann), Some(true));
     }
-    a.qr_import(cards[3].1.clone()).await.unwrap();
-    assert!(entry(cards[3].0).await.verified);
-    // Nor does one take it back.
-    a.call_ext("link.open", link(&cards[3].1)).await.unwrap();
-    assert!(entry(cards[3].0).await.verified);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

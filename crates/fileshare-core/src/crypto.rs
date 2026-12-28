@@ -20,6 +20,7 @@
 //! Responder answers `u8 len | chosen suite id` (len 0 = no common suite).
 
 use crate::{
+    hidden,
     id::PeerId,
     transport::{AsyncLink, Link, LinkInfo},
     Error, Identity, Result,
@@ -309,6 +310,10 @@ pub mod noise {
     /// the processor can do it, and slow where it can't.
     pub struct NoiseXxAesGcm;
 
+    /// As version 0.2 did it, without a sign that they know whom they call. It's
+    /// only for calling such a device, to find out that it needs an update.
+    struct Older;
+
     /// What this device takes, the fastest first.
     pub fn suites() -> Vec<Arc<dyn SecureSuite>> {
         let mut all: Vec<Arc<dyn SecureSuite>> = vec![Arc::new(NoiseXx), Arc::new(NoiseXxAesGcm)];
@@ -322,11 +327,13 @@ pub mod noise {
         if does_aes {
             all.reverse();
         }
+        all.push(Arc::new(Older));
         all
     }
 
-    pub const SUITE_CHACHA: &str = "noise-xx-25519-chachapoly-blake2s";
-    pub const SUITE_AESGCM: &str = "noise-xx-25519-aesgcm-sha256";
+    pub const SUITE_CHACHA: &str = "noise5-xx-25519-chachapoly-blake2s";
+    pub const SUITE_AESGCM: &str = "noise5-xx-25519-aesgcm-sha256";
+    const SUITE_OLDER: &str = "noise-xx-25519-chachapoly-blake2s";
 
     #[async_trait]
     impl SecureSuite for NoiseXx {
@@ -378,17 +385,43 @@ pub mod noise {
         }
     }
 
-    #[derive(Clone, Copy)]
+    #[async_trait]
+    impl SecureSuite for Older {
+        fn id(&self) -> &'static str {
+            SUITE_OLDER
+        }
+        async fn initiate(
+            &self,
+            link: Link,
+            me: &Identity,
+            p: &HandshakeParams,
+            prologue: &[u8],
+        ) -> Result<SecureChannel> {
+            run(link, me, p, prologue, true, Flavor::Older).await
+        }
+        async fn respond(
+            &self,
+            _: Link,
+            _: &Identity,
+            _: &HandshakeParams,
+            _: &[u8],
+        ) -> Result<SecureChannel> {
+            Err(Error::Handshake("they have an older version".into()))
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
     enum Flavor {
         ChaCha,
         AesGcm,
+        Older,
     }
 
     impl Flavor {
         fn pattern(self, psk: bool) -> &'static str {
             match (self, psk) {
-                (Flavor::ChaCha, false) => "Noise_XX_25519_ChaChaPoly_BLAKE2s",
-                (Flavor::ChaCha, true) => "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s",
+                (Flavor::ChaCha | Flavor::Older, false) => "Noise_XX_25519_ChaChaPoly_BLAKE2s",
+                (Flavor::ChaCha | Flavor::Older, true) => "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s",
                 (Flavor::AesGcm, false) => "Noise_XX_25519_AESGCM_SHA256",
                 (Flavor::AesGcm, true) => "Noise_XXpsk3_25519_AESGCM_SHA256",
             }
@@ -397,6 +430,7 @@ pub mod noise {
             match self {
                 Flavor::ChaCha => SUITE_CHACHA,
                 Flavor::AesGcm => SUITE_AESGCM,
+                Flavor::Older => SUITE_OLDER,
             }
         }
     }
@@ -527,9 +561,14 @@ pub mod noise {
         let mut buf = vec![0u8; MAX_NOISE];
         let remote: PeerId;
         if initiator {
-            // -> e
+            // -> e, and that we know who we're calling
             let n = hs.write_message(&[], &mut buf).map_err(hs_err)?;
-            write_rec(&mut link.io, &buf[..n]).await?;
+            let mut first = buf[..n].to_vec();
+            let knocks = !with_code && flavor != Flavor::Older;
+            if let Some(peer) = p.expect.as_ref().filter(|_| knocks) {
+                first.extend(hidden::knock(peer, prologue, &first));
+            }
+            write_rec(&mut link.io, &first).await?;
             // <- e, ee, s, es + responder identity
             let msg = read_rec(&mut link.io).await?;
             let mut pl = vec![0u8; MAX_NOISE];
@@ -546,7 +585,14 @@ pub mod noise {
             let n = hs.write_message(&payload, &mut buf).map_err(hs_err)?;
             write_rec(&mut link.io, &buf[..n]).await?;
         } else {
-            let msg = read_rec(&mut link.io).await?;
+            let mut msg = read_rec(&mut link.io).await?;
+            // Only who knows this device, or has its code, hears who it is.
+            if !with_code {
+                let knock = msg.split_off(msg.len().saturating_sub(32));
+                if knock != hidden::knock(&me.peer_id(), prologue, &msg) {
+                    return Err(Error::Handshake("they don't know this device".into()));
+                }
+            }
             let mut pl = vec![0u8; MAX_NOISE];
             hs.read_message(&msg, &mut pl).map_err(hs_err)?;
             let transcript = hs.get_handshake_hash().to_vec();
@@ -806,7 +852,8 @@ mod tests {
         ] {
             assert_eq!(pick(&list(theirs), &list(own)), picked);
         }
-        assert_eq!(noise::suites().len(), 2);
+        // Both, and how older versions did it.
+        assert_eq!(noise::suites().len(), 3);
     }
 
     /// Notes how long each write is.
@@ -850,7 +897,7 @@ mod tests {
         let wrote = Arc::<std::sync::Mutex<Vec<usize>>>::default();
         a.io = Box::new(Notes(a.io, wrote.clone()));
         let (ia, ib) = (Identity::generate(), Identity::generate());
-        let params = HandshakeParams::default();
+        let params = to(&ib);
         let (all, theirs) = (suites(), suites());
         let (mut a, mut b) = tokio::try_join!(
             connect(&all, a, &ia, &params),
@@ -879,10 +926,18 @@ mod tests {
         assert_eq!(wrote.lock().unwrap().len(), 1);
     }
 
+    fn to(whom: &Identity) -> HandshakeParams {
+        HandshakeParams {
+            expect: Some(whom.peer_id()),
+            pake: None,
+        }
+    }
+
     #[tokio::test]
     async fn aesgcm_suite_negotiates_when_preferred() {
         let (a, b) = pair();
         let (ia, ib) = (Identity::generate(), Identity::generate());
+        let params = to(&ib);
         let s2 = suites();
         let t = tokio::spawn(async move {
             accept(&s2, b, &ib, |_| Ok(HandshakeParams::default()))
@@ -890,9 +945,7 @@ mod tests {
                 .unwrap()
         });
         let only_aes: Vec<Arc<dyn SecureSuite>> = vec![Arc::new(noise::NoiseXxAesGcm)];
-        let mut ca = connect(&only_aes, a, &ia, &HandshakeParams::default())
-            .await
-            .unwrap();
+        let mut ca = connect(&only_aes, a, &ia, &params).await.unwrap();
         let mut cb = t.await.unwrap();
         assert_eq!(ca.suite, noise::SUITE_AESGCM);
         ca.tx.send(b"x").await.unwrap();
@@ -942,23 +995,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wrong_expected_peer_is_rejected() {
-        let (a, b) = pair();
-        let (ia, ib) = (Identity::generate(), Identity::generate());
-        let s2 = suites();
-        tokio::spawn(async move { accept(&s2, b, &ib, |_| Ok(HandshakeParams::default())).await });
-        let other = Identity::generate().peer_id();
-        let r = connect(
-            &suites(),
-            a,
-            &ia,
-            &HandshakeParams {
-                expect: Some(other),
+    async fn only_who_knows_a_device_hears_who_it_is() {
+        for knows in [Some(Identity::generate().peer_id()), None] {
+            let (a, b) = pair();
+            let (ia, ib) = (Identity::generate(), Identity::generate());
+            let s2 = suites();
+            let params = |_: &Preamble| Ok(HandshakeParams::default());
+            let t = tokio::spawn(async move { accept(&s2, b, &ib, params).await });
+            let params = HandshakeParams {
+                expect: knows,
                 pake: None,
-            },
-        )
-        .await;
-        assert!(matches!(r, Err(Error::Auth(_))));
+            };
+            assert!(connect(&suites(), a, &ia, &params).await.is_err());
+            let e = t.await.unwrap().err().unwrap();
+            assert!(e.to_string().contains("don't know this device"), "{e}");
+        }
     }
 
     /// A man in the middle copying bytes between `a` (initiator side) and
@@ -1059,14 +1110,13 @@ mod tests {
     async fn untouched_preamble_passes_through_the_relay() {
         let (a, b) = mitm(|pre| pre);
         let (ia, ib) = (Identity::generate(), Identity::generate());
+        let params = to(&ib);
         let s2 = suites();
         let t =
             tokio::spawn(
                 async move { accept(&s2, b, &ib, |_| Ok(HandshakeParams::default())).await },
             );
-        let ca = connect(&suites(), a, &ia, &HandshakeParams::default())
-            .await
-            .unwrap();
+        let ca = connect(&suites(), a, &ia, &params).await.unwrap();
         assert_eq!(ca.suite, noise::SUITE_CHACHA);
         assert_eq!(t.await.unwrap().unwrap().handshake_hash, ca.handshake_hash);
     }
@@ -1075,6 +1125,7 @@ mod tests {
     async fn older_initiators_without_binding_still_connect() {
         let (mut a, b) = pair();
         let (ia, ib) = (Identity::generate(), Identity::generate());
+        let params = to(&ib);
         let s2 = suites();
         let t =
             tokio::spawn(
@@ -1084,10 +1135,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(get_str(&mut a.io).await.unwrap(), noise::SUITE_CHACHA);
-        let ca = noise::NoiseXx
-            .initiate(a, &ia, &HandshakeParams::default(), &[])
-            .await
-            .unwrap();
+        let ca = noise::NoiseXx.initiate(a, &ia, &params, &[]).await.unwrap();
         assert_eq!(t.await.unwrap().unwrap().handshake_hash, ca.handshake_hash);
     }
 

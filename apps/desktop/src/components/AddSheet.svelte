@@ -43,6 +43,17 @@
     nearbyTimer = null;
   }
 
+  // Someone is being added: they can see this device, until this is closed.
+  onMount(() => {
+    const show = () => void api.discoverable(60).catch(() => {});
+    show();
+    const timer = setInterval(show, 30_000);
+    return () => {
+      clearInterval(timer);
+      void api.discoverable(0).catch(() => {});
+    };
+  });
+
   // Entered or scanned: pair by the code, or add the contact card.
   async function add(from: string | Scanned) {
     busy = true;
@@ -168,7 +179,7 @@
           <span class="cell-sub">
             {others.length > 0
               ? `${others.length} on this network`
-              : 'Devices with FileShare on this network'}
+              : 'Open this page on both devices'}
           </span>
         </span>
         <Icon name="chevron" size={18} />
@@ -213,7 +224,7 @@
     {/if}
   {:else if view === 'nearby'}
     {#if others.length === 0}
-      <p class="hint">Looking for devices with FileShare open on this network…</p>
+      <p class="hint">Looking… Open this page on their device, too: others only see it while someone is being added there.</p>
     {:else}
       <div class="group">
         {#each others as r (r.peer)}

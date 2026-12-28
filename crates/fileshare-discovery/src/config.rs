@@ -1,6 +1,6 @@
 //! Serde-serializable configuration and builder for all decentralised discovery backends.
 
-use fileshare_core::{discovery::Discovery, Identity};
+use fileshare_core::{discovery::Discovery, hidden::Circle, Identity};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 
@@ -231,15 +231,19 @@ pub fn default_nostr_relays() -> Vec<String> {
 ///
 /// Backends whose cargo feature is disabled or whose initialization fails log a
 /// warning and are omitted so remaining backends continue operating.
-pub fn build(config: &DiscoveryConfig, identity: &Identity) -> Vec<Arc<dyn Discovery>> {
-    let _ = identity;
+pub fn build(
+    config: &DiscoveryConfig,
+    identity: &Identity,
+    circle: Arc<Circle>,
+) -> Vec<Arc<dyn Discovery>> {
+    let _ = (identity, &circle);
     #[allow(unused_mut)]
     let mut backends: Vec<Arc<dyn Discovery>> = Vec::new();
 
     if config.lan.enabled {
         #[cfg(feature = "lan")]
         {
-            match crate::lan::LanDiscovery::new(config.lan.clone(), identity) {
+            match crate::lan::LanDiscovery::new(config.lan.clone(), identity, circle) {
                 Ok(b) => backends.push(Arc::new(b)),
                 Err(e) => tracing::warn!("failed to start lan discovery: {e}"),
             }
@@ -316,7 +320,7 @@ mod tests {
         cfg.mainline.enabled = false;
         cfg.kad.enabled = false;
         cfg.nostr.enabled = false;
-        assert!(build(&cfg, &id).is_empty());
+        assert!(build(&cfg, &id, Arc::default()).is_empty());
 
         cfg.nostr.enabled = true;
         cfg.nostr.relays = Vec::new();
@@ -326,7 +330,7 @@ mod tests {
         cfg.kad.enabled = true;
         cfg.kad.bootstrap_peers = Vec::new();
 
-        let built = build(&cfg, &id);
+        let built = build(&cfg, &id, Arc::default());
         let names: Vec<&'static str> = built.iter().map(|b| b.name()).collect();
         #[cfg(feature = "mainline")]
         assert!(names.contains(&"mainline"));

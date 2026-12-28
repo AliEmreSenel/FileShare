@@ -248,6 +248,9 @@ impl Default for TransportsSection {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiscoverySection {
+    /// Strangers nearby see this device and what it's called, and can offer it
+    /// files. Contacts always see it.
+    pub discoverable: bool,
     pub lan: bool,
     pub rendezvous: bool,
     pub rendezvous_servers: Vec<String>,
@@ -255,8 +258,7 @@ pub struct DiscoverySection {
     pub kad: bool,
     pub nostr: bool,
     pub nostr_relays: Vec<String>,
-    /// Be visible to, and find, FileShare devices nearby over Bluetooth LE.
-    /// Anyone nearby can read the device's name and key, as on the LAN.
+    /// Find, and be found by, FileShare devices nearby over Bluetooth LE.
     pub bluetooth: bool,
     /// Per-backend tuning (`[discovery.backends.lan]`, `.mainline`, `.kad`,
     /// `.nostr`), passed through to the discovery crate. The booleans above
@@ -268,12 +270,13 @@ pub struct DiscoverySection {
 impl Default for DiscoverySection {
     fn default() -> Self {
         Self {
+            discoverable: false,
             lan: true,
             rendezvous: true,
             rendezvous_servers: vec![DEFAULT_RENDEZVOUS_SERVER.to_string()],
-            mainline: false,
-            kad: false,
-            nostr: false,
+            mainline: true,
+            kad: true,
+            nostr: true,
             nostr_relays: Vec::new(),
             bluetooth: true,
             backends: toml::Table::new(),
@@ -509,7 +512,7 @@ fn from_the_start(cfg: &DaemonConfig) -> serde_json::Value {
             ][..],
         ),
         ("bluetooth", &["receive"]),
-        ("discovery", &["bluetooth"]),
+        ("discovery", &["bluetooth", "discoverable"]),
         ("modules", &["update"]),
         ("relay", &["use_relays", "passes"]),
     ] {
@@ -536,6 +539,7 @@ pub fn apply_live(cfg: &DaemonConfig, node: &fileshare_core::engine::Node) {
     if node.display_name() != name {
         node.set_display_name(name);
     }
+    node.set_discoverable(cfg.discovery.discoverable);
     node.set_rate_limits(cfg.rate_limits());
     node.set_pause_on_metered(cfg.pause_on_metered());
     match cfg.node.metered {

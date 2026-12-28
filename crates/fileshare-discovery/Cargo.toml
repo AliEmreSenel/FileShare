@@ -22,6 +22,7 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 postcard.workspace = true
+serde_bytes.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 data-encoding.workspace = true

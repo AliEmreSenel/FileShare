@@ -22,13 +22,14 @@ prove() {
 
 tamarin() {
   local model out
-  for model in files login handshake; do
+  for model in hidden files login handshake; do
     echo "== $model"
     out=$(prove "$model" --prove)
     echo "$out"
     if grep -v ": verified" <<<"$out"; then exit 1; fi
   done
   echo "== with a rule missing, it has to find the attack"
+  breaks hidden NO_KNOCK a_stranger_learns_who_it_is verified
   breaks files BARE_SIGNATURES only_what_was_offered_is_accepted falsified
   breaks files UNCHECKED_CHUNKS what_is_stored_was_sent falsified
   breaks login ANY_NAME nobody_else_gets_in_by_name falsified

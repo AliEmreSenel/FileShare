@@ -53,7 +53,11 @@ mod built {
         }
         async fn register(&self, setup: &mut Setup) -> Result<()> {
             let tuning = settings(&setup.config()).lan;
-            match fileshare_discovery::LanDiscovery::new(tuning, &setup.identity) {
+            match fileshare_discovery::LanDiscovery::new(
+                tuning,
+                &setup.identity,
+                setup.circle.clone(),
+            ) {
                 Ok(lan) => {
                     let lan = std::sync::Arc::new(lan);
                     setup.discovery(lan.clone());
@@ -111,7 +115,7 @@ mod built {
             dc.mainline.enabled &= self.0 == "mainline";
             dc.kad.enabled &= self.0 == "kad";
             dc.nostr.enabled &= self.0 == "nostr";
-            for d in fileshare_discovery::build(&dc, &setup.identity) {
+            for d in fileshare_discovery::build(&dc, &setup.identity, setup.circle.clone()) {
                 setup.discovery(d);
             }
             Ok(())

@@ -7,10 +7,10 @@ use crate::{
     protocol::{
         decode_server_message, methods, AcceptParams, AllowMeteredParams, CancelParams,
         CodeCreateParams, CodeCreateResult, CodePairParams, CodeRevokeParams, ConfigGetParams,
-        ConfigSetParams, FilesParams, PathParams, PeerParams, PeerResult, PeersAddParams,
-        PeersBlockParams, PeersUpdateParams, QrImportParams, QrMineResult, RpcError, RpcId,
-        RpcRequest, SendParams, SendResult, ServerMessage, SetLimitParams, SetPriorityParams,
-        StatusResult, TransferIdParams,
+        ConfigSetParams, DiscoverableParams, FilesParams, PathParams, PeerParams, PeerResult,
+        PeersAddParams, PeersBlockParams, PeersUpdateParams, QrImportParams, QrMineResult,
+        RpcError, RpcId, RpcRequest, SendParams, SendResult, ServerMessage, SetLimitParams,
+        SetPriorityParams, StatusResult, TransferIdParams,
     },
     server::{read_line_limited, MAX_IPC_LINE_BYTES},
 };
@@ -648,6 +648,11 @@ impl Backend for IpcBackend {
     async fn peers_nearby(&self) -> Result<Vec<PeerRecord>> {
         self.call(methods::PEERS_NEARBY, serde_json::json!({}))
             .await
+    }
+
+    async fn peers_discoverable(&self, secs: u64) -> Result<()> {
+        let _: bool = (self.call(methods::PEERS_DISCOVERABLE, DiscoverableParams { secs })).await?;
+        Ok(())
     }
 
     async fn peers_remove(&self, peer: PeerId) -> Result<()> {

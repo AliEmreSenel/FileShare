@@ -250,7 +250,7 @@ impl Listener for BleListener {
 mod tests {
     use super::*;
     use crate::ble::{trimmed, Health};
-    use fileshare_core::{discovery::PeerRecord, store::now_secs, Identity};
+    use fileshare_core::{discovery::PeerRecord, hidden::Circle, store::now_secs, Identity};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Opens links straight to the device whose `Shared` it holds.
@@ -290,7 +290,10 @@ mod tests {
         let transport = BleTransport::new(alice.clone());
         assert!(transport.dial(&to).await.is_err(), "not nearby");
 
-        alice.found("AA", &trimmed(&record, &id, Some(0x80)).unwrap());
+        let everyone = Circle::default();
+        everyone.set_open(true);
+        let said = trimmed(&record, &id, Some(0x80), &everyone).unwrap();
+        alice.found("AA", &said);
         assert!(transport.dial(&to).await.is_err(), "Bluetooth is off");
 
         let air: Arc<dyn Running> = Arc::new(Air(bob.clone()));

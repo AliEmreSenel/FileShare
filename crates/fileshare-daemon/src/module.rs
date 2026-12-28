@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use fileshare_core::{
     discovery::{Discovery, DiscoverySet},
     engine::{change::Changers, Node, NodeBuilder},
+    hidden::Circle,
     transport::{Address, Transport},
     Identity, Result,
 };
@@ -103,6 +104,8 @@ pub struct Setup {
     /// What changes files that are sent and received. More can be added, and
     /// removed, at any time.
     pub changers: Arc<Changers>,
+    /// Whom this device recognises nearby, and whether strangers may see it.
+    pub circle: Arc<Circle>,
     transports: Vec<Arc<dyn Transport>>,
     discoveries: Vec<Arc<dyn Discovery>>,
     addresses: Vec<Address>,
@@ -121,6 +124,8 @@ impl Setup {
         state_dir: PathBuf,
         shut: watch::Receiver<bool>,
     ) -> Self {
+        let circle = Circle::default();
+        circle.set_open(config.read().unwrap().discovery.discoverable);
         Self {
             config,
             config_path,
@@ -130,6 +135,7 @@ impl Setup {
             backend: BackendSlot::default(),
             shut,
             changers: Arc::default(),
+            circle: Arc::new(circle),
             transports: Vec::new(),
             discoveries: Vec::new(),
             addresses: Vec::new(),
@@ -233,7 +239,11 @@ impl Setup {
         for a in self.addresses.drain(..) {
             builder = builder.advertise(a);
         }
-        let node = builder.changers(self.changers.clone()).start().await?;
+        let node = builder
+            .changers(self.changers.clone())
+            .circle(self.circle.clone())
+            .start()
+            .await?;
         let _ = self.node.set(node.clone());
         let tasks = self.runners.drain(..);
         let tasks = tasks

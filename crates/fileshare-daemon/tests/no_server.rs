@@ -22,7 +22,8 @@ async fn device(dir: &Path, name: &str, dht: &[String], settings: &str) -> Embed
         rendezvous_servers = []
         lan = false
         bluetooth = false
-        mainline = true
+        kad = false
+        nostr = false
         [discovery.backends.mainline]
         bootstrap = {dht:?}
         bind_address = \"127.0.0.1\"

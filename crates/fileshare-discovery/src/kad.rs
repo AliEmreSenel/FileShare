@@ -2,14 +2,15 @@
 //!
 //! Runs a `rust-libp2p` swarm on a dedicated background Tokio task with bounded
 //! connections, bounded record store memory, and periodic record refresh.
-//! Records are published as IPNS records under the peer's own key (see
-//! [`crate::ipns`]), which public IPFS nodes store, and verified via
+//! Records are published as IPNS records under the peer's name for the week
+//! (see [`crate::ipns`]), which public IPFS nodes store, and verified via
 //! [`SignedPeerRecord::verify`] on lookup.
 
 use crate::{common::verify_now, config::KadConfig, ipns};
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::{Discovery, SignedPeerRecord},
+    hidden::{weeks, Disguise, Hidden},
     store::now_secs,
     Error, Identity, PeerId, Result,
 };
@@ -39,10 +40,10 @@ const CMD_CHANNEL_CAP: usize = 64;
 const MAX_PENDING_QUERIES: usize = 32;
 const ASKED_AT_ONCE: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 
-/// The Kademlia [`RecordKey`] of a peer's record: its IPNS name,
-/// `/ipns/<libp2p peer id of the FileShare key>`.
-pub fn peer_record_key(peer: &PeerId) -> RecordKey {
-    RecordKey::from(ipns::record_key(peer))
+/// The Kademlia [`RecordKey`] of a peer's record: the IPNS name of what it
+/// goes by, `/ipns/<libp2p peer id of that key>`.
+pub fn peer_record_key(hidden: &Hidden) -> RecordKey {
+    RecordKey::from(ipns::record_key(&hidden.name))
 }
 
 mod behaviour {
@@ -65,7 +66,7 @@ enum KadCommand {
         reply: oneshot::Sender<Result<()>>,
     },
     Lookup {
-        key: RecordKey,
+        hidden: Hidden,
         expected_peer: PeerId,
         reply: oneshot::Sender<Result<Vec<SignedPeerRecord>>>,
     },
@@ -92,6 +93,7 @@ const NEWER: Duration = Duration::from_secs(2);
 
 struct PendingGet {
     until: Instant,
+    hidden: Hidden,
     expected_peer: PeerId,
     records: Vec<SignedPeerRecord>,
     reply: oneshot::Sender<Result<Vec<SignedPeerRecord>>>,
@@ -254,29 +256,29 @@ impl Discovery for KadDiscovery {
 
     async fn publish(&self, record: &SignedPeerRecord) -> Result<()> {
         let parsed = verify_now(record, Some(&self.identity.peer_id()))?;
-        let key = peer_record_key(&parsed.peer);
-        let value = ipns::encode(&self.identity, record, &parsed)?;
+        for week in weeks(now_secs()) {
+            let me = Disguise::new(&self.identity, week)?;
+            let (tx, rx) = oneshot::channel();
+            self.cmd_tx
+                .send(KadCommand::Publish {
+                    key: peer_record_key(&me.hidden),
+                    value: ipns::encode(&self.identity, &me, record, &parsed)?,
+                    reply: tx,
+                })
+                .await
+                .map_err(|_| Error::Closed)?;
 
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(KadCommand::Publish {
-                key,
-                value,
-                reply: tx,
-            })
-            .await
-            .map_err(|_| Error::Closed)?;
-
-        // Each of its two steps ends by itself.
-        rx.await.map_err(|_| Error::Closed)?
+            // Each of its two steps ends by itself.
+            rx.await.map_err(|_| Error::Closed)??;
+        }
+        Ok(())
     }
 
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
-        let key = peer_record_key(peer);
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(KadCommand::Lookup {
-                key,
+                hidden: Hidden::at(peer, now_secs())?,
                 expected_peer: *peer,
                 reply: tx,
             })
@@ -321,14 +323,15 @@ async fn run_swarm_task(
                         let qid = swarm.behaviour_mut().kad.get_closest_peers(key.to_vec());
                         pending_walks.insert(qid, (Record::new(key, value), reply));
                     }
-                    KadCommand::Lookup { key, expected_peer, reply } => {
+                    KadCommand::Lookup { hidden, expected_peer, reply } => {
                         if pending_gets.len() >= MAX_PENDING_QUERIES {
                             let _ = reply.send(Err(Error::Other("kad query queue full".into())));
                             continue;
                         }
-                        let qid = swarm.behaviour_mut().kad.get_record(key);
+                        let qid = swarm.behaviour_mut().kad.get_record(peer_record_key(&hidden));
                         pending_gets.insert(qid, PendingGet {
                             until: Instant::now() + LOOK_FOR,
+                            hidden,
                             expected_peer,
                             records: Vec::new(),
                             reply,
@@ -411,6 +414,7 @@ async fn run_swarm_task(
                                         &peer_rec.record.value,
                                         now_secs(),
                                         &pending.expected_peer,
+                                        &pending.hidden,
                                     ) {
                                         if !pending.records.contains(&signed) {
                                             pending.records.push(signed);
@@ -480,11 +484,10 @@ mod tests {
 
     #[test]
     fn kad_record_key_is_the_ipns_name() {
-        let id = Identity::generate();
-        let key = peer_record_key(&id.peer_id());
-        let kp = libp2p::identity::Keypair::ed25519_from_bytes(id.seed()).unwrap();
-        let mut want = b"/ipns/".to_vec();
-        want.extend_from_slice(&kp.public().to_peer_id().to_bytes());
-        assert_eq!(key.as_ref(), &want[..]);
+        let hidden = Hidden::at(&Identity::generate().peer_id(), now_secs()).unwrap();
+        let name = libp2p::identity::ed25519::PublicKey::try_from_bytes(&hidden.name.0).unwrap();
+        let name = libp2p::identity::PublicKey::from(name).to_peer_id();
+        let want = [b"/ipns/", &name.to_bytes()[..]].concat();
+        assert_eq!(peer_record_key(&hidden).as_ref(), &want[..]);
     }
 }

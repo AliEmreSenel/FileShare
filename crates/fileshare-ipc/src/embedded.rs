@@ -3,9 +3,7 @@
 use crate::{
     backend::Backend,
     error::{IpcError, Result},
-    protocol::{
-        CodeCreateResult, PeersUpdateParams, QrImportParams, SendParams, Servers, StatusResult,
-    },
+    protocol::{CodeCreateResult, PeersUpdateParams, SendParams, Servers, StatusResult},
     qr::{format_code_qr, format_peer_qr, parse_qr_uri, ParsedQr},
 };
 use async_trait::async_trait;
@@ -24,9 +22,8 @@ use fileshare_core::{
     Error as CoreError,
 };
 use std::{
-    collections::HashSet,
     path::PathBuf,
-    sync::{Arc, Mutex, Once, OnceLock},
+    sync::{Arc, Once, OnceLock},
     time::Duration,
 };
 use tokio::sync::{broadcast, watch};
@@ -178,8 +175,6 @@ pub struct EmbeddedBackend {
     version: String,
     folder: Option<PathBuf>,
     names: Names,
-    /// Those checked before a link was opened that is being used right now.
-    linking: Mutex<Option<HashSet<PeerId>>>,
 }
 
 impl Drop for EmbeddedBackend {
@@ -249,7 +244,6 @@ impl EmbeddedBackend {
             version: env!("CARGO_PKG_VERSION").to_string(),
             folder: None,
             names: Names::default(),
-            linking: Mutex::default(),
         }
     }
 
@@ -365,7 +359,7 @@ impl EmbeddedBackend {
 
         // 2. QR / fileshare URI.
         if trimmed.starts_with("fileshare://") {
-            return self.open_link(trimmed).await;
+            return self.import(trimmed).await;
         }
 
         // 3. Someone the user knows.
@@ -411,28 +405,9 @@ impl EmbeddedBackend {
         all
     }
 
-    /// Whose link that is which the user opened. On a page or in a chat anyone
-    /// can have put it there: only the safety words tell whether it's theirs.
-    async fn open_link(&self, uri: &str) -> Result<PeerId> {
-        if let ParsedQr::Peer { .. } = parse_qr_uri(uri)? {
-            return self.import(uri, false).await;
-        }
-        let checked = self.node.peers().into_iter().filter(|p| p.verified);
-        let checked: HashSet<_> = checked.filter_map(|p| p.peer).collect();
-        *self.linking.lock().unwrap() = Some(checked.clone());
-        let who = self.import(uri, true).await.and_then(|who| {
-            if !checked.contains(&who) {
-                self.node.set_peer(who, |e| e.verified = false)?;
-            }
-            Ok(who)
-        });
-        *self.linking.lock().unwrap() = None;
-        who
-    }
-
-    /// Whose card or code this is. A card only says who someone is if it was
-    /// `scanned` from their screen.
-    async fn import(&self, uri: &str, scanned: bool) -> Result<PeerId> {
+    /// Whose link or code this is. People send theirs in a way they trust, or
+    /// show it: it says who it is.
+    async fn import(&self, uri: &str) -> Result<PeerId> {
         match parse_qr_uri(uri)? {
             ParsedQr::Peer {
                 peer,
@@ -448,7 +423,7 @@ impl EmbeddedBackend {
                     handle: None,
                     addresses,
                 });
-                self.node.set_peer(peer, |e| e.verified |= scanned)?;
+                self.node.set_peer(peer, |e| e.verified = true)?;
                 Ok(peer)
             }
             ParsedQr::Code { code, addresses } => self.pair(&code, &addresses).await,
@@ -729,13 +704,7 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn peers_list(&self) -> Result<Vec<PeerEntry>> {
-        let mut all = self.shown();
-        if let Some(checked) = &*self.linking.lock().unwrap() {
-            for p in &mut all {
-                p.verified &= p.peer.is_some_and(|p| checked.contains(&p));
-            }
-        }
-        Ok(all)
+        Ok(self.shown())
     }
 
     async fn peers_remove(&self, peer: PeerId) -> Result<()> {
@@ -865,6 +834,13 @@ impl Backend for EmbeddedBackend {
         Ok(self.node.nearby().await)
     }
 
+    async fn peers_discoverable(&self, secs: u64) -> Result<()> {
+        // Nobody adds someone for longer, and it ends by itself.
+        let long = Duration::from_secs(secs.min(600));
+        self.node.discoverable_for(long);
+        Ok(())
+    }
+
     async fn code_create(&self, ttl_secs: Option<u64>) -> Result<CodeCreateResult> {
         let ttl = Duration::from_secs(ttl_secs.unwrap_or(600).clamp(10, 86_400));
         let code = self.node.create_code(ttl).await?;
@@ -879,7 +855,7 @@ impl Backend for EmbeddedBackend {
     async fn code_pair(&self, code: String) -> Result<PeerId> {
         let trimmed = code.trim();
         if trimmed.starts_with("fileshare://") {
-            return self.open_link(trimmed).await;
+            return self.import(trimmed).await;
         }
         let parsed = PakeCode::parse(trimmed)?;
         self.pair(&parsed, &[]).await
@@ -893,7 +869,7 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn qr_import(&self, uri: String) -> Result<PeerId> {
-        self.import(&uri, true).await
+        self.import(&uri).await
     }
 
     async fn config_get(&self, key: Option<String>) -> Result<serde_json::Value> {
@@ -905,11 +881,6 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn call_ext(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-        if method == crate::protocol::methods::LINK_OPEN {
-            let QrImportParams { uri } = serde_json::from_value(params)?;
-            let peer = self.open_link(&uri).await?;
-            return Ok(serde_json::json!({ "peer": peer }));
-        }
         match self
             .method_handlers
             .iter()

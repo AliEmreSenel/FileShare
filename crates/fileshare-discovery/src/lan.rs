@@ -1,10 +1,13 @@
 //! Zero-config LAN discovery via mDNS/DNS-SD (`_fileshare._udp.local.`)
 //! with a rate-limited UDP multicast/broadcast beacon fallback (default port 53317).
+//!
+//! A device says who it is so that only its contacts can tell, unless it's
+//! discoverable ([`fileshare_core::hidden`]).
 
 use crate::{
     common::{
-        decode_and_verify_record, encode_signed_record, validate_nameplate, verify_now,
-        RelayAnnouncement, SignedRelayAnnouncement, RELAY_ANNOUNCE_TTL_SECS,
+        validate_nameplate, verify_now, RelayAnnouncement, SignedRelayAnnouncement,
+        RELAY_ANNOUNCE_TTL_SECS,
     },
     config::LanConfig,
 };
@@ -12,6 +15,7 @@ use async_trait::async_trait;
 use data_encoding::BASE64URL_NOPAD;
 use fileshare_core::{
     discovery::{Discovery, PeerRecord, SignedPeerRecord},
+    hidden::{self, Circle, Said},
     store::now_secs,
     Error, Identity, PeerId, Result,
 };
@@ -36,7 +40,7 @@ use tokio::{
 /// DNS-SD service type advertised on the local network.
 pub const MDNS_SERVICE_TYPE: &str = "_fileshare._udp.local.";
 /// Wire magic prefix for UDP beacon packets.
-const BEACON_MAGIC: &[u8; 4] = b"FSL2";
+const BEACON_MAGIC: &[u8; 4] = b"FSL5";
 /// Maximum UDP beacon datagram size accepted from the network.
 pub const MAX_BEACON_BYTES: usize = 10 * 1024;
 /// Maximum length of a single TXT value chunk (key `r99=` is 4 bytes -> <= 255 total).
@@ -46,16 +50,14 @@ const MAX_TXT_CHUNKS: usize = 36;
 /// What a device said is good for this long while mDNS has it. It says so
 /// again well before.
 const LISTED_SECS: u64 = 3600;
+const DAY_SECS: u64 = 24 * 3600;
 
 /// UDP multicast/broadcast beacon messages.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LanBeaconMsg {
-    Announce {
-        record: SignedPeerRecord,
-    },
-    QueryPeer {
-        peer: PeerId,
-    },
+    Announce(Said),
+    /// See [`hidden::ask_for`].
+    QueryPeer(#[serde(with = "serde_bytes")] Vec<u8>),
     AnnounceNameplate {
         nameplate: String,
         record: SignedPeerRecord,
@@ -76,9 +78,8 @@ pub enum DecodedBeacon {
         signed: SignedPeerRecord,
         record: PeerRecord,
     },
-    QueryPeer {
-        peer: PeerId,
-    },
+    /// For this device.
+    QueryPeer,
     AnnounceNameplate {
         nameplate: String,
         signed: SignedPeerRecord,
@@ -94,18 +95,14 @@ pub enum DecodedBeacon {
     QueryRelays,
 }
 
-/// Encode a [`SignedPeerRecord`] (and optional nameplate) into RFC 6763 TXT key/value pairs.
+/// Encode what a device says (and optional nameplate) into RFC 6763 TXT key/value pairs.
 ///
 /// Each pair obeys the 255-byte TXT string limit (`len(key) + 1 + len(value) <= 255`).
-pub fn encode_txt_pairs(
-    record: &SignedPeerRecord,
-    nameplate: Option<&str>,
-) -> Result<Vec<(String, String)>> {
+pub fn encode_txt_pairs(said: &Said, nameplate: Option<&str>) -> Result<Vec<(String, String)>> {
     if let Some(np) = nameplate {
         validate_nameplate(np)?;
     }
-    let raw = encode_signed_record(record)?;
-    let b64 = BASE64URL_NOPAD.encode(&raw);
+    let b64 = BASE64URL_NOPAD.encode(&postcard::to_stdvec(said)?);
     let chunks: Vec<&str> = b64
         .as_bytes()
         .chunks(TXT_CHUNK_LEN)
@@ -116,7 +113,7 @@ pub fn encode_txt_pairs(
     }
 
     let mut props = Vec::with_capacity(chunks.len() + 3);
-    props.push(("v".to_string(), "2".to_string()));
+    props.push(("v".to_string(), "5".to_string()));
     props.push(("n".to_string(), chunks.len().to_string()));
     if let Some(np) = nameplate {
         props.push(("np".to_string(), np.to_string()));
@@ -127,10 +124,10 @@ pub fn encode_txt_pairs(
     Ok(props)
 }
 
-/// Decode and verify a [`SignedPeerRecord`] (and optional nameplate) from TXT pairs.
+/// What a device says (and optional nameplate), from TXT pairs.
 pub fn decode_txt_pairs<'a>(
     pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> Result<(SignedPeerRecord, PeerRecord, Option<String>)> {
+) -> Result<(Said, Option<String>)> {
     let mut map: HashMap<&'a str, &'a str> = HashMap::new();
     for (k, v) in pairs {
         if map.len() > MAX_TXT_CHUNKS + 8 {
@@ -139,7 +136,7 @@ pub fn decode_txt_pairs<'a>(
         map.insert(k, v);
     }
 
-    if map.get("v").copied() != Some("2") {
+    if map.get("v").copied() != Some("5") {
         return Err(Error::malformed("unsupported TXT version"));
     }
 
@@ -178,8 +175,7 @@ pub fn decode_txt_pairs<'a>(
     let raw = BASE64URL_NOPAD
         .decode(b64.as_bytes())
         .map_err(|_| Error::malformed("invalid base64 in TXT record"))?;
-    let (signed, verified) = decode_and_verify_record(&raw, 0, None)?;
-    Ok((signed, verified, nameplate))
+    Ok((postcard::from_bytes(&raw)?, nameplate))
 }
 
 /// Serialize a [`LanBeaconMsg`] into bounded UDP datagram bytes.
@@ -199,9 +195,11 @@ pub fn encode_beacon(msg: &LanBeaconMsg) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Parse and cryptographically verify a UDP beacon packet. It was said just now,
-/// whatever time it was there.
-pub fn decode_beacon(data: &[u8]) -> Result<DecodedBeacon> {
+/// Parse and cryptographically verify a UDP beacon packet, as `me` who
+/// recognises those in `circle`. It was said just now, whatever time it was
+/// there.
+pub fn decode_beacon(data: &[u8], circle: &Circle, me: &PeerId) -> Result<DecodedBeacon> {
+    let unknown = || Error::Auth("from or for someone else".into());
     if data.len() < BEACON_MAGIC.len() || data.len() > MAX_BEACON_BYTES {
         return Err(Error::malformed("LAN beacon size out of bounds"));
     }
@@ -210,14 +208,14 @@ pub fn decode_beacon(data: &[u8]) -> Result<DecodedBeacon> {
     }
     let msg: LanBeaconMsg = postcard::from_bytes(&data[BEACON_MAGIC.len()..])?;
     match msg {
-        LanBeaconMsg::Announce { record } => {
-            let verified = record.verify(0)?;
-            Ok(DecodedBeacon::Announce {
-                signed: record,
-                record: verified,
-            })
+        LanBeaconMsg::Announce(said) => {
+            let (signed, record) = circle.hear(said).ok_or_else(unknown)?;
+            Ok(DecodedBeacon::Announce { signed, record })
         }
-        LanBeaconMsg::QueryPeer { peer } => Ok(DecodedBeacon::QueryPeer { peer }),
+        LanBeaconMsg::QueryPeer(question) => match hidden::asks_for(&question, me) {
+            true => Ok(DecodedBeacon::QueryPeer),
+            false => Err(unknown()),
+        },
         LanBeaconMsg::AnnounceNameplate { nameplate, record } => {
             validate_nameplate(&nameplate)?;
             let verified = record.verify(0)?;
@@ -299,8 +297,11 @@ impl Limiter {
 struct LanState {
     /// Devices that weren't there a moment ago, or have a new record.
     appearing: broadcast::Sender<PeerId>,
-    /// Those that mDNS has, which says when one is gone. It tells of each once.
-    listed: Heard<PeerId, ()>,
+    /// Those that mDNS has, by what they're called there: it says when one is
+    /// gone. It tells of each once.
+    listed: Heard<String, PeerId>,
+    /// Those that can't be told: who they are may be known later.
+    unknown: Heard<String, Said>,
     local_record: Option<SignedPeerRecord>,
     local_nameplates: HashMap<String, (SignedPeerRecord, u64)>,
     local_relay: Option<(SignedRelayAnnouncement, u64)>,
@@ -315,6 +316,7 @@ impl LanState {
         Self {
             appearing: broadcast::channel(64).0,
             listed: Heard(HashMap::new()),
+            unknown: Heard(HashMap::new()),
             local_record: None,
             local_nameplates: HashMap::new(),
             local_relay: None,
@@ -328,28 +330,57 @@ impl LanState {
         }
     }
 
+    /// How this device says who it is now.
+    fn said(&self, circle: &Circle, me: &PeerId) -> Option<Said> {
+        circle.say(self.local_record.as_ref()?, me).ok()
+    }
+
     fn prune(&mut self, now: u64) {
         self.peers.0.retain(|_, e| e.until >= now);
         self.nameplates.0.retain(|_, e| e.until >= now);
         self.relays.0.retain(|_, e| e.until >= now);
+        self.unknown.0.retain(|_, e| e.until >= now);
         self.local_nameplates.retain(|_, (_, until)| *until >= now);
         self.local_relay.take_if(|(_, until)| *until <= now);
     }
 
     /// mDNS has a device, until it says otherwise.
-    fn list(&mut self, peer: PeerId, now: u64, max: usize) {
-        self.listed.add(peer, (), now, u64::MAX, max);
+    fn list(&mut self, name: String, peer: PeerId, now: u64, max: usize) {
+        self.listed.add(name, peer, now, u64::MAX, max);
         if let Some(known) = self.peers.0.get_mut(&peer) {
             known.until = now.saturating_add(LISTED_SECS);
         }
     }
 
     /// mDNS doesn't have it any more: it's there as long as it's heard.
-    fn unlist(&mut self, peer: &PeerId, ttl: u64) {
-        self.listed.0.remove(peer);
-        if let Some(known) = self.peers.0.get_mut(peer) {
+    fn unlist(&mut self, name: &str, ttl: u64) {
+        self.unknown.0.remove(name);
+        let Some(Entry { it: peer, .. }) = self.listed.0.remove(name) else {
+            return;
+        };
+        if self.is_listed(&peer) {
+            return;
+        }
+        if let Some(known) = self.peers.0.get_mut(&peer) {
             known.until = known.until.min(known.at.saturating_add(ttl));
         }
+    }
+
+    /// We've come to know of someone who may be here already.
+    fn recognise(&mut self, me: PeerId, circle: &Circle, cfg: &LanConfig, now: u64) {
+        let all = self.unknown.0.iter();
+        let known = all.filter_map(|(name, e)| Some((name.clone(), circle.hear(e.it.clone())?)));
+        for (name, (signed, record)) in known.collect::<Vec<_>>() {
+            self.unknown.0.remove(&name);
+            let peer = record.peer;
+            let heard = DecodedBeacon::Announce { signed, record };
+            self.hear(heard, me, circle, cfg, now, Instant::now());
+            self.list(name, peer, now, cfg.max_cached_peers);
+        }
+    }
+
+    fn is_listed(&self, peer: &PeerId) -> bool {
+        self.listed.0.values().any(|e| e.it == *peer)
     }
 
     /// Something verified was heard on the network, at `now`: whether it is
@@ -358,6 +389,7 @@ impl LanState {
         &mut self,
         heard: DecodedBeacon,
         me: PeerId,
+        circle: &Circle,
         cfg: &LanConfig,
         now: u64,
         at: Instant,
@@ -373,7 +405,7 @@ impl LanState {
                 if known.is_none_or(|e| e.it.1.seq < record.seq) {
                     let _ = self.appearing.send(record.peer);
                 }
-                let until = match self.listed.0.contains_key(&record.peer) {
+                let until = match self.is_listed(&record.peer) {
                     true => now.saturating_add(LISTED_SECS),
                     false => now.saturating_add(cfg.peer_ttl_secs),
                 };
@@ -403,13 +435,10 @@ impl LanState {
                     .add(announcement.peer, announcement, now, until, max);
                 return (true, None);
             }
-            // What others are asked for is theirs to answer, and doesn't
-            // count towards what we may.
-            DecodedBeacon::QueryPeer { peer } if peer == me => {
-                let record = self.local_record.clone();
-                record.map(|record| (Asked::Peer(me), LanBeaconMsg::Announce { record }))
+            DecodedBeacon::QueryPeer => {
+                let said = self.said(circle, &me);
+                said.map(|said| (Asked::Peer(me), LanBeaconMsg::Announce(said)))
             }
-            DecodedBeacon::QueryPeer { .. } => None,
             DecodedBeacon::QueryNameplate { nameplate } => {
                 let ours = self.local_nameplates.get(&nameplate);
                 ours.map(|(record, _)| record.clone()).map(|record| {
@@ -453,6 +482,11 @@ fn dnssd_regtype() -> &'static str {
 pub struct LanDiscovery {
     config: LanConfig,
     peer_id: PeerId,
+    /// What follows from this only this device can know.
+    secret: [u8; 32],
+    circle: Arc<Circle>,
+    /// What it's called in mDNS now.
+    called: Mutex<String>,
     mdns: Option<ServiceDaemon>,
     #[cfg(any(target_os = "ios", feature = "dnssd"))]
     bonjour: Option<Bonjour>,
@@ -464,8 +498,9 @@ pub struct LanDiscovery {
 }
 
 impl LanDiscovery {
-    /// Start LAN discovery with `config` for `identity`.
-    pub fn new(config: LanConfig, identity: &Identity) -> Result<Self> {
+    /// Start LAN discovery with `config` for `identity`, which recognises
+    /// those in `circle`.
+    pub fn new(config: LanConfig, identity: &Identity, circle: Arc<Circle>) -> Result<Self> {
         let peer_id = identity.peer_id();
         let multicast_addr = if config.multicast_addr.trim().is_empty() {
             None
@@ -518,7 +553,7 @@ impl LanDiscovery {
 
         #[cfg(any(target_os = "ios", feature = "dnssd"))]
         let bonjour = if config.enable_mdns {
-            let (st, nt) = (state.clone(), notify.clone());
+            let (st, nt, known) = (state.clone(), notify.clone(), circle.clone());
             // They're told of only as often.
             let cfg = LanConfig {
                 peer_ttl_secs: (config.peer_ttl_secs)
@@ -530,6 +565,7 @@ impl LanDiscovery {
                     None,
                     pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
                     peer_id,
+                    &known,
                     &cfg,
                     &st,
                     &nt,
@@ -572,6 +608,7 @@ impl LanDiscovery {
                     let mut sd = shutdown_rx.clone();
                     let cfg = config.clone();
                     let self_id = peer_id;
+                    let circle = circle.clone();
                     tokio::spawn(async move {
                         loop {
                             tokio::select! {
@@ -582,16 +619,15 @@ impl LanDiscovery {
                                             handle_mdns_resolved(
                                                 &info,
                                                 self_id,
+                                                &circle,
                                                 &cfg,
                                                 &st,
                                                 &nt,
                                             );
                                         }
                                         Ok(ServiceEvent::ServiceRemoved(_, name)) => {
-                                            if let Some(peer) = instance(&name) {
-                                                let mut state = st.lock().unwrap();
-                                                state.unlist(&peer, cfg.peer_ttl_secs);
-                                            }
+                                            let mut state = st.lock().unwrap();
+                                            state.unlist(&name, cfg.peer_ttl_secs);
                                         }
                                         Ok(_) => {}
                                         Err(_) => break,
@@ -613,6 +649,7 @@ impl LanDiscovery {
             let cfg = config.clone();
             let self_id = peer_id;
             let mcast = multicast_addr;
+            let known = circle.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; MAX_BEACON_BYTES + 1];
                 loop {
@@ -625,6 +662,7 @@ impl LanDiscovery {
                                         handle_beacon_datagram(
                                             &buf[..len],
                                             self_id,
+                                            &known,
                                             &cfg,
                                             &st,
                                             &nt,
@@ -649,6 +687,7 @@ impl LanDiscovery {
                 let mut sd = shutdown_rx;
                 let cfg = config.clone();
                 let mcast = multicast_addr;
+                let circle = circle.clone();
                 tokio::spawn(async move {
                     let mut tick = tokio::time::interval(Duration::from_secs(
                         cfg.announce_interval_secs.max(1),
@@ -661,7 +700,7 @@ impl LanDiscovery {
                                 let (rec, nps, local_relay) = {
                                     let mut g = st.lock().unwrap();
                                     g.prune(now_secs());
-                                    let r = g.local_record.clone();
+                                    let r = g.said(&circle, &peer_id);
                                     let nps: Vec<(String, SignedPeerRecord)> = g
                                         .local_nameplates
                                         .iter()
@@ -675,8 +714,8 @@ impl LanDiscovery {
                                         send_beacon(&sock_tx, &pkt, cfg.beacon_port, mcast, cfg.broadcast).await;
                                     }
                                 }
-                                if let Some(record) = rec {
-                                    if let Ok(pkt) = encode_beacon(&LanBeaconMsg::Announce { record }) {
+                                if let Some(said) = rec {
+                                    if let Ok(pkt) = encode_beacon(&LanBeaconMsg::Announce(said)) {
                                         send_beacon(&sock_tx, &pkt, cfg.beacon_port, mcast, cfg.broadcast).await;
                                     }
                                 }
@@ -695,6 +734,9 @@ impl LanDiscovery {
         Ok(Self {
             config,
             peer_id,
+            secret: blake3::derive_key("fileshare v5 mdns name", &identity.seed()),
+            circle,
+            called: Mutex::default(),
             mdns,
             #[cfg(any(target_os = "ios", feature = "dnssd"))]
             bonjour,
@@ -745,20 +787,39 @@ impl LanDiscovery {
         g.relays.0.values().map(|e| e.it.clone()).collect()
     }
 
-    fn register_mdns_record(
-        &self,
-        record: &SignedPeerRecord,
-        parsed: &PeerRecord,
-        nameplate: Option<&str>,
-    ) {
-        let Ok(props) = encode_txt_pairs(record, nameplate) else {
+    /// What this device is called in mDNS: not its ID, and something else
+    /// the next day and in other networks.
+    fn instance_now(&self) -> String {
+        let mut hash = blake3::Hasher::new_keyed(&self.secret);
+        hash.update(&(now_secs() / DAY_SECS).to_le_bytes());
+        for (ip, _) in fileshare_core::interface::broadcasts() {
+            hash.update(&ip.octets());
+        }
+        hash.finalize().to_hex()[..32].into()
+    }
+
+    fn unregister(&self, instance: &str) {
+        #[cfg(any(target_os = "ios", feature = "dnssd"))]
+        if let Some(ref bonjour) = self.bonjour {
+            bonjour.registered.lock().unwrap().remove(instance);
+        }
+        if let Some(daemon) = &self.mdns {
+            let _ = daemon.unregister(&format!("{instance}.{MDNS_SERVICE_TYPE}"));
+        }
+    }
+
+    fn register_mdns_record(&self, said: &Said, parsed: &PeerRecord, nameplate: Option<&str>) {
+        let Ok(props) = encode_txt_pairs(said, nameplate) else {
             tracing::warn!("record too large for mDNS TXT, skipping mDNS register");
             return;
         };
-        let instance_name = match nameplate {
-            None => self.peer_id.to_string(),
-            Some(np) => nameplate_instance(np),
-        };
+        let called = self.instance_now();
+        let before = std::mem::replace(&mut *self.called.lock().unwrap(), called.clone());
+        if !before.is_empty() && before != called {
+            self.unregister(&before);
+        }
+        let host_name = format!("{called}.local.");
+        let instance_name = nameplate.map_or(called, nameplate_instance);
         let port = extract_port(parsed).unwrap_or(self.config.beacon_port);
 
         #[cfg(any(target_os = "ios", feature = "dnssd"))]
@@ -785,8 +846,6 @@ impl LanDiscovery {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let host_name = format!("{}.local.", self.peer_id);
-
         match ServiceInfo::new(
             MDNS_SERVICE_TYPE,
             &instance_name,
@@ -842,18 +901,18 @@ impl Discovery for LanDiscovery {
             let mut g = self.state.lock().unwrap();
             g.local_record = Some(record.clone());
         }
-        self.register_mdns_record(record, &parsed, None);
-        self.send_msg(&LanBeaconMsg::Announce {
-            record: record.clone(),
-        })
-        .await;
+        let said = self.circle.say(record, &self.peer_id)?;
+        self.register_mdns_record(&said, &parsed, None);
+        self.send_msg(&LanBeaconMsg::Announce(said)).await;
         Ok(())
     }
 
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
+        self.circle.seek(*peer);
         let now = now_secs();
         let cached = {
             let mut g = self.state.lock().unwrap();
+            g.recognise(self.peer_id, &self.circle, &self.config, now);
             g.prune(now);
             g.peers.0.get(peer).map(|e| e.it.0.clone())
         };
@@ -863,7 +922,7 @@ impl Discovery for LanDiscovery {
             g.limiter.allow(Asked::Peer(*peer), Instant::now())
         };
         if should_query {
-            self.send_msg(&LanBeaconMsg::QueryPeer { peer: *peer })
+            self.send_msg(&LanBeaconMsg::QueryPeer(hidden::ask_for(peer)?))
                 .await;
         }
 
@@ -911,7 +970,7 @@ impl Discovery for LanDiscovery {
             g.local_nameplates
                 .insert(nameplate.to_string(), (record.clone(), expires_at));
         }
-        self.register_mdns_record(record, &parsed, Some(nameplate));
+        self.register_mdns_record(&Said::Open(record.clone()), &parsed, Some(nameplate));
         self.send_msg(&LanBeaconMsg::AnnounceNameplate {
             nameplate: nameplate.to_string(),
             record: record.clone(),
@@ -928,19 +987,8 @@ impl Discovery for LanDiscovery {
             .local_nameplates
             .remove(nameplate)
             .is_some();
-        #[cfg(any(target_os = "ios", feature = "dnssd"))]
-        if let Some(ref bonjour) = self.bonjour {
-            bonjour
-                .registered
-                .lock()
-                .unwrap()
-                .remove(&nameplate_instance(nameplate));
-        }
-        if let (true, Some(daemon)) = (had, self.mdns.as_ref()) {
-            let _ = daemon.unregister(&format!(
-                "{}.{MDNS_SERVICE_TYPE}",
-                nameplate_instance(nameplate)
-            ));
+        if had {
+            self.unregister(&nameplate_instance(nameplate));
         }
     }
 
@@ -1021,53 +1069,60 @@ impl Discovery for LanDiscovery {
 fn handle_mdns_resolved(
     info: &mdns_sd::ResolvedService,
     self_id: PeerId,
+    circle: &Circle,
     cfg: &LanConfig,
     state: &Arc<Mutex<LanState>>,
     notify: &Arc<Notify>,
 ) {
     let pairs = info.get_properties().iter().map(|p| (p.key(), p.val_str()));
-    let listed = instance(info.get_fullname());
-    handle_txt(listed, pairs, self_id, cfg, state, notify);
-}
-
-/// Which device says it's `fullname`, if it isn't a nameplate.
-fn instance(fullname: &str) -> Option<PeerId> {
-    fullname.split('.').next()?.parse().ok()
+    let listed = Some(info.get_fullname());
+    handle_txt(listed, pairs, self_id, circle, cfg, state, notify);
 }
 
 /// A peer's TXT record, found by mDNS, which has it as `listed`, or Bonjour.
 fn handle_txt<'a>(
-    listed: Option<PeerId>,
+    listed: Option<&str>,
     pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
     self_id: PeerId,
+    circle: &Circle,
     cfg: &LanConfig,
     state: &Arc<Mutex<LanState>>,
     notify: &Arc<Notify>,
 ) {
     let now = now_secs();
-    let Ok((signed, record, nameplate)) = decode_txt_pairs(pairs) else {
+    let Ok((said, nameplate)) = decode_txt_pairs(pairs) else {
         return;
     };
+    let Some((signed, record)) = circle.hear(said.clone()) else {
+        if let Some(name) = listed {
+            let (mut g, until) = (state.lock().unwrap(), now.saturating_add(LISTED_SECS));
+            g.unknown
+                .add(name.into(), said, now, until, cfg.max_cached_peers);
+        }
+        return;
+    };
+    let listed = listed.filter(|_| nameplate.is_none() && record.peer != self_id);
+    let peer = record.peer;
     let mut g = state.lock().unwrap();
     let named = nameplate.map(|nameplate| DecodedBeacon::AnnounceNameplate {
         nameplate,
         signed: signed.clone(),
         record: record.clone(),
     });
-    let listed = listed.filter(|peer| *peer == record.peer && *peer != self_id);
     for heard in (named.into_iter()).chain([DecodedBeacon::Announce { signed, record }]) {
-        if g.hear(heard, self_id, cfg, now, Instant::now()).0 {
+        if g.hear(heard, self_id, circle, cfg, now, Instant::now()).0 {
             notify.notify_waiters();
         }
     }
-    if let Some(peer) = listed {
-        g.list(peer, now, cfg.max_cached_peers);
+    if let Some(name) = listed {
+        g.list(name.into(), peer, now, cfg.max_cached_peers);
     }
 }
 
 async fn handle_beacon_datagram(
     data: &[u8],
     self_id: PeerId,
+    circle: &Circle,
     cfg: &LanConfig,
     state: &Arc<Mutex<LanState>>,
     notify: &Arc<Notify>,
@@ -1075,13 +1130,13 @@ async fn handle_beacon_datagram(
     mcast: Option<Ipv4Addr>,
 ) {
     let now = now_secs();
-    let Ok(decoded) = decode_beacon(data) else {
+    let Ok(decoded) = decode_beacon(data, circle, &self_id) else {
         return;
     };
 
     let (news, reply) = {
         let mut g = state.lock().unwrap();
-        g.hear(decoded, self_id, cfg, now, Instant::now())
+        g.hear(decoded, self_id, circle, cfg, now, Instant::now())
     };
     if news {
         notify.notify_waiters();
@@ -1195,7 +1250,9 @@ mod tests {
         let now = now_secs();
         // Enough addresses to span multiple 235-char TXT chunks.
         let signed = make_record(&id, 20, now + 3600);
-        let pairs = encode_txt_pairs(&signed, Some("482913")).unwrap();
+        let circle = Circle::default();
+        let open = |signed: &SignedPeerRecord| Said::Open(signed.clone());
+        let pairs = encode_txt_pairs(&open(&signed), Some("482913")).unwrap();
 
         // Every key=val must obey RFC 6763 <= 255 bytes.
         for (k, v) in &pairs {
@@ -1204,7 +1261,8 @@ mod tests {
         assert!(pairs.iter().any(|(k, _)| k == "r1"));
 
         let refs = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-        let (dec_signed, dec_rec, dec_np) = decode_txt_pairs(refs).unwrap();
+        let (said, dec_np) = decode_txt_pairs(refs).unwrap();
+        let (dec_signed, dec_rec) = circle.hear(said).unwrap();
         assert_eq!(dec_signed, signed);
         assert_eq!(dec_rec.peer, id.peer_id());
         assert_eq!(dec_np.as_deref(), Some("482913"));
@@ -1212,12 +1270,16 @@ mod tests {
         // Reject forged signature.
         let mut forged = signed.clone();
         forged.sig[0] ^= 0xff;
-        let forged_pairs = encode_txt_pairs(&forged, None).unwrap();
-        let refs = forged_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-        assert!(decode_txt_pairs(refs).is_err());
+        assert!(circle.hear(open(&forged)).is_none());
+
+        // The longest there can be fits when it's hidden, too.
+        let long = make_record(&id, 64, now + 3600);
+        let said = circle.say(&long, &id.peer_id()).unwrap();
+        encode_txt_pairs(&said, None).unwrap();
+        encode_beacon(&LanBeaconMsg::Announce(said)).unwrap();
 
         // Reject oversized chunk count.
-        let bad_n = vec![("v", "2"), ("n", "99"), ("r0", "AAAA")];
+        let bad_n = vec![("v", "5"), ("n", "99"), ("r0", "AAAA")];
         assert!(decode_txt_pairs(bad_n).is_err());
     }
 
@@ -1227,11 +1289,10 @@ mod tests {
         let now = now_secs();
         let signed = make_record(&id, 3, now + 600);
 
-        let pkt = encode_beacon(&LanBeaconMsg::Announce {
-            record: signed.clone(),
-        })
-        .unwrap();
-        match decode_beacon(&pkt).unwrap() {
+        let (circle, me) = (Circle::default(), Identity::generate().peer_id());
+        let decode_beacon = |data: &[u8]| decode_beacon(data, &circle, &me);
+        let open = |record| encode_beacon(&LanBeaconMsg::Announce(Said::Open(record))).unwrap();
+        match decode_beacon(&open(signed.clone())).unwrap() {
             DecodedBeacon::Announce { signed: s, record } => {
                 assert_eq!(s, signed);
                 assert_eq!(record.peer, id.peer_id());
@@ -1253,8 +1314,15 @@ mod tests {
         // Tampered record rejected.
         let mut bad_rec = signed.clone();
         bad_rec.bytes[0] ^= 1;
-        let bad_pkt = encode_beacon(&LanBeaconMsg::Announce { record: bad_rec }).unwrap();
-        assert!(decode_beacon(&bad_pkt).is_err());
+        assert!(decode_beacon(&open(bad_rec)).is_err());
+
+        // Only who it's for gets a question, and nobody can tell for whom it is.
+        let ask = |peer| encode_beacon(&LanBeaconMsg::QueryPeer(hidden::ask_for(peer).unwrap()));
+        assert_eq!(
+            decode_beacon(&ask(&me).unwrap()).unwrap(),
+            DecodedBeacon::QueryPeer
+        );
+        assert!(decode_beacon(&ask(&id.peer_id()).unwrap()).is_err());
 
         // Oversized packet rejected.
         let giant = vec![0u8; MAX_BEACON_BYTES + 1];

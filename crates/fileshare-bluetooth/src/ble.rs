@@ -1,9 +1,10 @@
 //! Finding FileShare devices nearby over Bluetooth LE.
 //!
 //! Each device advertises FileShare's service and serves its signed peer
-//! record from one readable characteristic. A device that sees the service
-//! connects, reads the record, checks its signature and lists the peer as
-//! nearby; files then go over the LAN or a relay as usual, and over
+//! record from one readable characteristic, encrypted for its contacts unless
+//! it's discoverable ([`fileshare_core::hidden`]). A device that sees the
+//! service connects, reads the record, checks its signature and lists the peer
+//! as nearby; files then go over the LAN or a relay as usual, and over
 //! Bluetooth itself ([`crate::link`]). Records are signed by the device key,
 //! so Bluetooth can hide devices but never forge them. The record is trimmed
 //! to fit one attribute (512 bytes), keeping the addresses most likely to
@@ -13,6 +14,7 @@ use crate::link;
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::{Discovery, PeerRecord, SignedPeerRecord},
+    hidden::{Circle, Said},
     Identity, PeerId, Result,
 };
 use std::{
@@ -24,7 +26,7 @@ use tokio::sync::watch;
 
 /// FileShare's GATT service, advertised by every device that can be found.
 pub const SERVICE_UUID: &str = "625bd8b3-5bcd-4551-8eae-e6c071fe214b";
-/// Its one characteristic: the device's signed peer record (postcard).
+/// Its one characteristic: the device's signed peer record ([`Said`], postcard).
 pub const RECORD_UUID: &str = "625bd8b4-5bcd-4551-8eae-e6c071fe214b";
 /// An attribute value can't be longer.
 pub const MAX_VALUE: usize = 512;
@@ -43,6 +45,7 @@ pub struct Shared {
     seen: Mutex<HashMap<PeerId, Seen>>,
     /// When each Bluetooth address is next due a read.
     due: Mutex<HashMap<String, Instant>>,
+    circle: Arc<Circle>,
     pub(crate) links: link::Links,
 }
 
@@ -90,12 +93,14 @@ impl Shared {
     /// A value read from the device at `address`. Returns the peer when it
     /// was a valid record.
     pub fn found(&self, address: &str, value: &[u8]) -> Option<PeerId> {
-        let signed: SignedPeerRecord = postcard::from_bytes(value).ok()?;
-        let record = signed.verify(0).ok()?;
-        self.due
-            .lock()
-            .unwrap()
-            .insert(address.to_string(), Instant::now() + REREAD_AFTER);
+        let said: Said = postcard::from_bytes(value).ok()?;
+        let heard = self.circle.hear(said.clone());
+        // Someone who can't be told may be by the next time.
+        if heard.is_some() || matches!(said, Said::Sealed(_)) {
+            let next = Instant::now() + REREAD_AFTER;
+            self.due.lock().unwrap().insert(address.to_string(), next);
+        }
+        let (signed, record) = heard?;
         let mut seen = self.seen.lock().unwrap();
         seen.retain(|_, s| s.is_nearby());
         if seen.len() >= MAX_SEEN && !seen.contains_key(&record.peer) {
@@ -176,10 +181,13 @@ pub struct BleDiscovery {
 }
 
 impl BleDiscovery {
-    pub fn new(identity: Identity, beacon: Arc<dyn Beacon>) -> Arc<Self> {
+    pub fn new(identity: Identity, beacon: Arc<dyn Beacon>, circle: Arc<Circle>) -> Arc<Self> {
         Arc::new(Self {
             identity,
-            shared: Arc::default(),
+            shared: Arc::new(Shared {
+                circle,
+                ..Default::default()
+            }),
             beacon,
             state: Mutex::new((false, None)),
             published: Mutex::default(),
@@ -196,7 +204,7 @@ impl BleDiscovery {
         let mut published = self.published.lock().unwrap();
         published.1 = self.shared.links.psm();
         if let (Some(record), psm) = &*published {
-            let value = trimmed(record, &self.identity, *psm)?;
+            let value = trimmed(record, &self.identity, *psm, &self.shared.circle)?;
             *self.shared.served.write().unwrap() = Some(value);
         }
         Ok(())
@@ -276,8 +284,13 @@ impl BleDiscovery {
 }
 
 /// `record`, signed again with as much of it as fits one attribute, and with
-/// where links are taken over Bluetooth itself (`psm`).
-pub fn trimmed(record: &PeerRecord, identity: &Identity, psm: Option<u16>) -> Result<Vec<u8>> {
+/// where links are taken over Bluetooth itself (`psm`), as it's said now.
+pub fn trimmed(
+    record: &PeerRecord,
+    identity: &Identity,
+    psm: Option<u16>,
+    circle: &Circle,
+) -> Result<Vec<u8>> {
     let mut addresses = record.addresses.clone();
     // Means the reader itself, over there.
     addresses.retain(|a| !a.rest().starts_with("127.") && !a.rest().starts_with("[::1]"));
@@ -293,7 +306,7 @@ pub fn trimmed(record: &PeerRecord, identity: &Identity, psm: Option<u16>) -> Re
         ..record.clone()
     };
     trimmed.sign_fitting(identity, |signed| {
-        let value = postcard::to_stdvec(signed)?;
+        let value = postcard::to_stdvec(&circle.say(signed, &record.peer)?)?;
         let fits = Some(value).filter(|v| v.len() <= MAX_VALUE);
         fits.ok_or_else(|| fileshare_core::Error::malformed("too long for an attribute"))
     })
@@ -316,6 +329,7 @@ impl Discovery for BleDiscovery {
     }
 
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
+        self.shared.circle.seek(*peer);
         Ok(self
             .shared
             .seen
@@ -357,10 +371,14 @@ mod tests {
     #[test]
     fn a_trimmed_record_fits_and_keeps_relays_first() {
         let id = Identity::generate();
-        let value = trimmed(&record(&id, 40), &id, None).unwrap();
-        assert!(value.len() <= MAX_VALUE, "{}", value.len());
-        let back: SignedPeerRecord = postcard::from_bytes(&value).unwrap();
-        let r = back.verify(now_secs()).unwrap();
+        let circle = Circle::default();
+        circle.seek(id.peer_id());
+        let read = |psm| {
+            let value = trimmed(&record(&id, 40), &id, psm, &circle).unwrap();
+            assert!(value.len() <= MAX_VALUE, "{}", value.len());
+            circle.hear(postcard::from_bytes(&value).unwrap())
+        };
+        let (_, r) = read(None).unwrap();
         assert_eq!(r.peer, id.peer_id());
         assert!(r.addresses[0].as_str().starts_with("relay+wss://"));
         assert!(r.addresses[1].as_str().starts_with("tcp://"));
@@ -368,10 +386,7 @@ mod tests {
         assert!(r.handle.is_none());
         assert_eq!(r.name.as_ref().unwrap().chars().count(), 40);
         // Where links are taken comes before all of them.
-        let value = trimmed(&record(&id, 40), &id, Some(0x80)).unwrap();
-        assert!(value.len() <= MAX_VALUE, "{}", value.len());
-        let back: SignedPeerRecord = postcard::from_bytes(&value).unwrap();
-        let r = back.verify(now_secs()).unwrap();
+        let (_, r) = read(Some(0x80)).unwrap();
         assert_eq!(r.addresses[0], link::address(&r.peer, 0x80).unwrap());
         assert!(r.addresses[1].as_str().starts_with("relay+wss://"));
     }
@@ -380,7 +395,9 @@ mod tests {
     fn found_records_are_verified_and_listed() {
         let shared = Shared::default();
         let id = Identity::generate();
-        let value = trimmed(&record(&id, 2), &id, None).unwrap();
+        let value = trimmed(&record(&id, 2), &id, None, &Circle::default()).unwrap();
+        assert_eq!(shared.found("AA", &value), None, "a stranger who hides");
+        shared.circle.seek(id.peer_id());
         assert_eq!(shared.found("AA", &value), Some(id.peer_id()));
         assert_eq!(shared.peer_at("AA"), Some(id.peer_id()));
         assert_eq!(shared.peer_at("BB"), None);
@@ -407,7 +424,8 @@ mod tests {
         assert!(shared.should_read("BB"));
         // Sooner when it didn't work.
         let id = Identity::generate();
-        shared.found("AA", &trimmed(&record(&id, 2), &id, None).unwrap());
+        let value = trimmed(&record(&id, 2), &id, None, &Circle::default());
+        shared.found("AA", &value.unwrap());
         {
             let due = shared.due.lock().unwrap();
             assert!(due["AA"] > due["BB"] + Duration::from_secs(30));
@@ -446,7 +464,7 @@ mod tests {
             }
         }
         let fake = Arc::new(Fake::default());
-        let ble = BleDiscovery::new(Identity::generate(), fake.clone());
+        let ble = BleDiscovery::new(Identity::generate(), fake.clone(), Arc::default());
         let on = Arc::new(AtomicBool::new(true));
         let (shut, shut_rx) = watch::channel(false);
         let enabled = on.clone();

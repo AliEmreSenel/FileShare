@@ -24,6 +24,9 @@ T
 common() { cat <<T
 [discovery]
 lan = false
+mainline = false
+kad = false
+nostr = false
 bluetooth = false
 rendezvous = true
 rendezvous_servers = ["$WS"]

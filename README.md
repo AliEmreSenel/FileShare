@@ -115,7 +115,7 @@ get`/`set` edit it through the daemon):
 
 ```toml
 [node]
-accept_from_contacts = false   # take files from verified contacts without asking
+groups = true         # sending to several people at once
 
 [transports]
 tcp = true            # direct connections
@@ -128,9 +128,10 @@ webrtc = true         # direct connections with browsers
 rendezvous = true
 rendezvous_servers = ["wss://fs.myc.li/v2/ws"]   # the default
 lan = true
-mainline = false      # opt-in: publishes your addresses to a public DHT
-kad = false
-nostr = false
+discoverable = false  # strangers nearby see this device
+mainline = true       # public networks: only who knows your ID finds you there
+kad = true
+nostr = true
 bluetooth = true      # find, and be found by, FileShare devices nearby over Bluetooth LE
 
 [bluetooth]

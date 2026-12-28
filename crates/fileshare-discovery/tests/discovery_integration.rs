@@ -1,10 +1,11 @@
 use fileshare_core::{
     discovery::{Discovery, PeerRecord, SignedPeerRecord},
+    hidden::{weeks, Circle, Disguise},
     store::now_secs,
     transport::Address,
     Identity,
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 fn signed_record(id: &Identity, addr: &str, expires_in: u64) -> SignedPeerRecord {
     let now = now_secs();
@@ -62,11 +63,25 @@ async fn lan_two_instances_loopback_multicast_and_nameplate() {
     let id_a = Identity::generate();
     let id_b = Identity::generate();
 
-    let lan_a = LanDiscovery::new(cfg.clone(), &id_a).unwrap();
-    let lan_b = LanDiscovery::new(cfg, &id_b).unwrap();
+    let circle_a = Arc::<Circle>::default();
+    let lan_a = LanDiscovery::new(cfg.clone(), &id_a, circle_a.clone()).unwrap();
+    let lan_b = LanDiscovery::new(cfg, &id_b, Arc::default()).unwrap();
 
     let rec_a = signed_record(&id_a, "tcp://127.0.0.1:7101", 600);
+    let sees = || async { lan_b.nearby().await.unwrap().contains(&rec_a) };
+    // Strangers see it only if it's discoverable.
     lan_a.publish(&rec_a).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!sees().await);
+    circle_a.set_open(true);
+    for _ in 0..100 {
+        if sees().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(sees().await);
+    circle_a.set_open(false);
     lan_a.publish_nameplate("482913", &rec_a).await.unwrap();
 
     let mut found = Vec::new();
@@ -330,7 +345,9 @@ async fn nostr_local_mock_relay_publish_and_lookup() {
 
     // Inject a forged Nostr event (wrong Schnorr signature) and an expired event under id_a's d tag.
     {
-        let mut forged = build_peer_event(&id_a, &rec_a, 34250, now_secs()).unwrap();
+        let week = weeks(now_secs()).next().unwrap();
+        let as_a = Disguise::new(&id_a, week).unwrap();
+        let mut forged = build_peer_event(&as_a, &rec_a, 34250, now_secs()).unwrap();
         forged.sig = "00".repeat(64);
         let expired_rec = PeerRecord {
             peer: id_a.peer_id(),
@@ -342,13 +359,13 @@ async fn nostr_local_mock_relay_publish_and_lookup() {
         }
         .sign(&id_a)
         .unwrap();
-        let expired_ev = build_peer_event(&id_a, &expired_rec, 34250, now_secs()).unwrap();
+        let expired_ev = build_peer_event(&as_a, &expired_rec, 34250, now_secs()).unwrap();
         let mut g = stored.lock().unwrap();
-        let list = g.entry(id_a.peer_id().to_string()).or_default();
+        let list = g.entry(as_a.hidden.name.to_string()).or_default();
         // Newer ones come first, and anyone can publish some about it.
         let mut false_ones = vec![forged, expired_ev];
         for _ in 0..100 {
-            let of_someone = Identity::generate();
+            let of_someone = Disguise::new(&Identity::generate(), week).unwrap();
             let mut event = build_peer_event(&of_someone, &rec_a, 34250, now_secs()).unwrap();
             event.content = "nothing".into();
             false_ones.push(event);

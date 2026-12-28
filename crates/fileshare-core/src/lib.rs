@@ -28,6 +28,7 @@ pub mod discovery;
 pub mod drives;
 pub mod engine;
 pub mod error;
+pub mod hidden;
 pub mod id;
 pub mod interface;
 pub mod manifest;

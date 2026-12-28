@@ -951,7 +951,7 @@ mod tests {
             Identity,
         };
         let id = Identity::generate();
-        let ble = BleDiscovery::new(id.clone(), Arc::new(BluezBeacon));
+        let ble = BleDiscovery::new(id.clone(), Arc::new(BluezBeacon), Arc::default());
         let record = PeerRecord {
             peer: id.peer_id(),
             seq: 1,

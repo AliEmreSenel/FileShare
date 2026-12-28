@@ -50,16 +50,16 @@ The built-in ones are in `crates/fileshare-daemon/src/modules/`, listed in
 
 | Id | Name | Type | Can | Switch in the configuration | On |
 | --- | --- | --- | --- | --- | --- |
-| `bluetooth` | Bluetooth | transfer | send, receive, retry, connect, discover | `bluetooth.receive`, `discovery.bluetooth` | yes, but receiving |
+| `bluetooth` | Bluetooth | transfer | send, receive, connect, discover | `bluetooth.receive`, `discovery.bluetooth` | yes, but receiving |
 | `tcp` | TCP | transport | connect | `transports.tcp` | yes |
 | `quic` | QUIC | transport | connect | `transports.quic` | no |
 | `ice` | ICE, through home routers; needs QUIC | transport | connect | `transports.ice` | no |
 | `webrtc` | WebRTC, for browsers | transport | connect | `transports.webrtc` | yes |
 | `rendezvous` | Rendezvous servers | discovery | discover, connect | `discovery.rendezvous` | yes |
 | `lan` | Local network | discovery | discover | `discovery.lan` | yes |
-| `mainline` | BitTorrent DHT | discovery | discover | `discovery.mainline` | no |
-| `kad` | IPFS DHT | discovery | discover | `discovery.kad` | no |
-| `nostr` | Nostr | discovery | discover | `discovery.nostr` | no |
+| `mainline` | BitTorrent DHT | discovery | discover | `discovery.mainline` | yes |
+| `kad` | IPFS DHT | discovery | discover | `discovery.kad` | yes |
+| `nostr` | Nostr | discovery | discover | `discovery.nostr` | yes |
 | `zstd` | Compression | change | pack | `node.compress` | yes |
 | `dedup` | Parts you have, also of what the same device sent before, copied instead of sent again | change | keep | `node.dedup` | yes |
 | `relay` | Relays: through a server or another device, and for others if they're asked to (`relay.serve`) | service | connect | `transports.relay` | yes |
@@ -69,7 +69,7 @@ These can be added:
 
 | Id | Name | Type | Can | From |
 | --- | --- | --- | --- | --- |
-| `airdrop` | AirDrop | transfer | send, receive, retry | `AliEmreSenel/FileShare-airdrop` |
+| `airdrop` | AirDrop | transfer | send, receive | `AliEmreSenel/FileShare-airdrop` |
 
 ## Using modules
 

@@ -260,6 +260,14 @@ impl DiscoverySet {
         &self.backends
     }
 
+    /// Those of them that stay on the local network.
+    pub(crate) fn nearby_only(mut self) -> Self {
+        let mut near = self.backends.iter().map(|b| b.local_only());
+        self.turns.retain(|_| near.next().unwrap());
+        self.backends.retain(|b| b.local_only());
+        self
+    }
+
     /// Publish our `record` everywhere: the one for the local network
     /// (`record(true)`), with our display name, on local-only backends. Each
     /// asks for it as it gets to it, so that it's the latest.

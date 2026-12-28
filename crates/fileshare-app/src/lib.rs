@@ -153,6 +153,7 @@ calls! {
     get_activity(seconds: usize);
     list_peers();
     list_nearby_peers();
+    discoverable(secs: u64);
     update_peer(input: UpdatePeerInput);
     add_peer(peer: String, addresses: Vec<String>, name: Option<String>);
     remove_peer(peer: String);
@@ -455,6 +456,12 @@ impl App {
 
     pub async fn list_nearby_peers(&self) -> Result<Vec<PeerRecord>, String> {
         self.backend.peers_nearby().await.map_err(|e| e.to_string())
+    }
+
+    /// Strangers nearby may see this device for so long.
+    pub async fn discoverable(&self, secs: u64) -> Result<(), String> {
+        let done = self.backend.peers_discoverable(secs).await;
+        done.map_err(|e| e.to_string())
     }
 
     pub async fn update_peer(&self, input: UpdatePeerInput) -> Result<(), String> {
