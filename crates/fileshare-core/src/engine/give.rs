@@ -20,6 +20,7 @@ use crate::{
 use std::{
     io::{self, ErrorKind},
     ops::Range,
+    sync::OnceLock,
     time::SystemTime,
 };
 
@@ -48,6 +49,35 @@ pub(super) struct Give {
     /// Long files, from the first that's read of them on.
     seen: HashMap<u64, Seen>,
     pub listing: Arc<Listing>,
+}
+
+/// What files are made of that several are sent at once: they all ask about the same, and at about
+/// the same time. Nothing if some of them couldn't be read.
+#[derive(Default)]
+pub(super) struct Known(
+    HashMap<Same, Arc<OnceLock<Option<cdc::Cuts>>>>,
+    VecDeque<Same>,
+);
+
+type Same = (TransferId, Region);
+/// So many of those are known.
+const KNOWN: usize = 256;
+
+impl Known {
+    fn of(&mut self, it: Same) -> Arc<OnceLock<Option<cdc::Cuts>>> {
+        if !self.0.contains_key(&it) {
+            self.1.push_back(it.clone());
+            if self.1.len() > KNOWN {
+                self.1.pop_front().map(|old| self.0.remove(&old));
+            }
+        }
+        self.0.entry(it).or_default().clone()
+    }
+
+    pub fn forget(&mut self, id: &TransferId) {
+        self.0.retain(|(of, _), _| of != id);
+        self.1.retain(|(of, _)| of != id);
+    }
 }
 
 /// How many files were found so far.
@@ -90,6 +120,8 @@ struct Found {
     drives: Vec<PathBuf>,
     packs: Vec<String>,
     made: Option<PathBuf>,
+    /// What it's called among those who are sent it too.
+    common: Option<TransferId>,
 }
 
 fn stopped() -> Error {
@@ -326,6 +358,7 @@ impl Node {
         let peer = rec.peer;
         let found = self.find_all(rec, &listing).await;
         let mut said = None;
+        let me = self.peer_id();
         let done = self.deals(&id, |t| {
             if !Arc::ptr_eq(&t.give.listing, &listing) || !t.is_open() {
                 return Err(stopped());
@@ -334,6 +367,7 @@ impl Node {
             let (waits, e) = match found {
                 Ok(found) => match t.lists(found) {
                     Ok(()) => {
+                        t.meets(me);
                         said = t.rec.passed.clone();
                         t.rec.deal.wait(Waits::FILES, false);
                         t.rec.deal.wait(Waits::MODULE, false);
@@ -388,6 +422,12 @@ impl Node {
             found.made = Some(self.made(&rec.id)).filter(|d| d.exists());
         }
         found.packs = packs;
+        if let Some(share) = rec.share {
+            let at = found.list.path().to_path_buf();
+            let name = move || shares::name(&share, &at).map_err(Error::from);
+            let name = joined(tokio::task::spawn_blocking(name).await);
+            found.common = Some(name.map_err(files)?);
+        }
         Ok(found)
     }
 
@@ -444,6 +484,7 @@ impl Node {
             drives: drives.waited(),
             packs: Vec::new(),
             made: None,
+            common: None,
         };
         Ok((found, given))
     }
@@ -477,8 +518,11 @@ impl Transfer {
         (rec.passed, rec.listed) = (found.passed, true);
         // What a module makes of it only this one can read.
         let same = found.packs.iter().all(|m| m == ZSTD);
-        let peer = rec.peer;
-        rec.share = rec.share.take().filter(|s| same && s.with.contains(&peer));
+        let with = rec
+            .share
+            .as_ref()
+            .is_some_and(|s| s.with.contains(&rec.peer));
+        rec.common = found.common.filter(|_| same && with);
         rec.packs = found.packs;
         rec.deal.want(Wanted {
             files: rec.files,
@@ -540,6 +584,10 @@ impl Node {
     }
 
     pub(super) fn on_get(&self, ctx: &SessCtx, id: TransferId, what: Vec<At>) -> Result<()> {
+        if self.may_ask(&ctx.peer, &id) {
+            let all = what.into_iter().map(|at| (id, What::Piece(at)));
+            return ctx.asked.add(all);
+        }
         match self.gives(ctx, &id) {
             Some(true) => {}
             Some(false) => {
@@ -582,7 +630,7 @@ impl Node {
             };
             t.give.got = (got.0.min(t.rec.files), got.1.min(t.rec.bytes));
             for r in new {
-                t.give.acked.insert(r.start..r.end.min(t.rec.bytes));
+                t.give.acked.note(r.start..r.end.min(t.rec.bytes));
             }
             t.more()
         };
@@ -600,6 +648,7 @@ impl Node {
                 let said = vec![Msg::Cuts { id, of, cuts, not }];
                 Served { said, pieces: None }
             }
+            What::Piece(at) if self.may_ask(&peer, &id) => self.passes_on(peer, id, at, asked),
             What::Piece(at) => self.pieces(peer, id, at, asked).await,
         }
     }
@@ -612,13 +661,15 @@ impl Node {
                 .as_ref()
                 .filter(|_| t.is_moving() && t.sends_to(&peer))?;
             let files = list.some(of.files.clone(), usize::MAX).ok()?;
-            Some((t.rec.deal.mine.n, t.sources(files)))
+            // If something couldn't be read, it's looked at.
+            let common = t.rec.common.filter(|_| t.give.held.is_empty());
+            Some((t.rec.deal.mine.n, t.sources(files), common))
         });
-        let Some((said, sources)) = sources.flatten() else {
+        let Some((said, sources, common)) = sources.flatten() else {
             return Default::default();
         };
         let (how, seen) = (self.inner.cfg.cut, Mutex::new(Vec::new()));
-        let read = waiting(|| {
+        let read = || {
             fsio::as_it_waits(&sources, |s| {
                 let bytes = s.of.bytes();
                 let bytes = bytes.start.max(of.bytes.start)..bytes.end.min(of.bytes.end);
@@ -634,7 +685,24 @@ impl Node {
                     how.cut(s.of.entry.size).bytes(&data)
                 }))
             })
-        });
+        };
+        let mut mine = None;
+        if let Some(common) = common {
+            let same = (common, of.clone());
+            let same = self.inner.known.lock().unwrap().of(same);
+            let all = waiting(|| {
+                same.get_or_init(|| {
+                    let read = mine.insert(read()).iter();
+                    let all = read.map(|r| r.as_ref()?.as_ref().ok());
+                    let all: Option<Vec<_>> = all.collect();
+                    all.map(|all| all.into_iter().flatten().copied().collect())
+                })
+            });
+            if let Some(all) = all.as_ref().filter(|_| mine.is_none()) {
+                return (all.clone(), Vec::new());
+            }
+        }
+        let read = mine.unwrap_or_else(|| waiting(read));
         let (mut cuts, mut not, mut bad) = (Vec::new(), Vec::new(), Vec::new());
         let mut good = Vec::new();
         for (s, read) in sources.into_iter().zip(read) {
@@ -862,7 +930,13 @@ impl Node {
     /// Small pieces that wait too and may go with this one. They're compressed better together, and
     /// thousands of tiny files take fewer messages. Only a quarter of all, or nothing is on the way
     /// while the next are asked for, and what may be sent in a second.
-    fn together(&self, peer: &PeerId, id: &TransferId, first: At, asked: &Asked) -> Vec<At> {
+    pub(super) fn together(
+        &self,
+        peer: &PeerId,
+        id: &TransferId,
+        first: At,
+        asked: &Asked,
+    ) -> Vec<At> {
         let (next, waiting) = asked.waiting(id, MAX_RANGES - 1);
         let (theirs, its) = {
             let st = self.inner.st.lock().unwrap();

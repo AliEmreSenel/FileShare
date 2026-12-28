@@ -23,6 +23,7 @@ use std::io::{self, ErrorKind};
 /// many pieces, or questions.
 const AHEAD: u64 = 128 << 20;
 const PIECES: usize = 1 << 16;
+const PIECES_OF_ALL: usize = 1 << 18;
 const REGIONS: usize = 8;
 /// So many pages of the list of files are asked for at once.
 const PAGES: u64 = 8;
@@ -280,9 +281,14 @@ impl Transfer {
             .by_ref()
             .map(|r| r.bytes.end - r.bytes.start)
             .sum::<u64>();
+        // Of what the others have too as much as possible: they can go on while the sender is away.
+        let (ahead, pieces) = match self.swarm {
+            None => (AHEAD, PIECES),
+            Some(_) => (u64::MAX, PIECES_OF_ALL),
+        };
         while self.regions.len() < REGIONS
-            && self.get.waiting + coming + self.inflight.bytes() + self.line.here() < AHEAD
-            && self.get.pieces.len() + self.get.ready.len() < PIECES
+            && self.get.waiting + coming + self.inflight.bytes() + self.line.here() < ahead
+            && self.get.pieces.len() + self.get.ready.len() < pieces
         {
             let Some(of) = self.get.next_region(list)? else {
                 break;
@@ -323,12 +329,25 @@ impl Transfer {
         if !self.takes() || !self.is_moving() || self.folder != Folder::There || lanes.is_empty() {
             return Ok(out);
         }
-        self.learns(lanes, &mut out)?;
+        if whose == self.rec.peer {
+            self.learns(lanes, &mut out)?;
+        }
         let now = Instant::now();
         // If many have to share what there's room for, that's all of its share.
         let most = self.ahead(cfg).min(self.load() + room);
-        let ahead = most.saturating_sub(self.load()).min(room);
-        let count = self.inflight.len() + self.line.count();
+        let (mut has, mut count) = (self.load(), self.inflight.len() + self.line.count());
+        if self.swarm.is_some() {
+            // What one of them could have more of has nothing to do with what's on its way from others.
+            let all = self.inflight.values();
+            let its = all.filter(|c| lanes.iter().any(|l| l.sess == c.sess));
+            (has, count) = (self.line.here(), self.line.count());
+            its.for_each(|c| (has, count) = (has + c.len, count + 1));
+            lanes.iter_mut().for_each(|l| l.careful = true);
+            if !self.inflight.is_empty() && paths::pick(lanes, 0, u64::MAX, false).is_none() {
+                return Ok(out);
+            }
+        }
+        let ahead = most.saturating_sub(has).min(room);
         let more = MAX_INFLIGHT.max(cfg.max_inflight).saturating_sub(count);
         let mut asks: Vec<Vec<At>> = vec![Vec::new(); lanes.len()];
         // Not for every one that arrives: the next few make room too.
@@ -338,7 +357,7 @@ impl Transfer {
             if lanes.iter().any(|l| l.chunks == 0) && budget != Some(0) {
                 self.rescue(now, (whose, lanes), &mut asks);
             }
-            self.said(&asks, &mut out);
+            self.said(&whose, &asks, &mut out);
             return Ok(out);
         }
         let most = budget.map_or(ahead, |b| b.min(ahead));
@@ -348,34 +367,61 @@ impl Transfer {
             1 => u64::MAX,
             _ => wanted.saturating_sub(self.get.bytes()),
         };
-        let mut n = 0;
-        while n < more && out.bytes < most {
-            let Some(&(_, at)) = self.get.todo.first() else {
-                break;
-            };
-            let len = self.get.pieces.get(&at).map_or(0, |(p, _)| p.len);
+        let (wanted, none) = self.next_pieces(&whose, (more, most), now);
+        for (at, len) in wanted {
             let first = self.inflight.is_empty();
             let Some(on) = paths::pick(lanes, len.into(), left, first) else {
+                let from = self.get.key(at);
+                if let Some((s, from)) = self.swarm.as_mut().zip(from) {
+                    s.not_from(&whose, from);
+                }
                 break;
             };
             self.get.put(at, Where::Asked);
             self.ask(now, (whose, &mut lanes[on]), at, len.into());
             asks[on].push((at, len));
             out.bytes += u64::from(len);
-            n += 1;
         }
         // Nothing is left to ask for.
-        if n == 0 && self.get.todo.is_empty() {
+        if none {
             self.rescue(now, (whose, lanes), &mut asks);
+            for (at, len) in self.late(lanes, &whose, now) {
+                let Some(on) = paths::pick(lanes, len.into(), u64::MAX, false) else {
+                    break;
+                };
+                self.too_slow(at, now);
+                self.ask(now, (whose, &mut lanes[on]), at, len.into());
+                asks[on].push((at, len));
+                out.bytes += u64::from(len);
+            }
         }
-        self.said(&asks, &mut out);
+        self.said(&whose, &asks, &mut out);
         Ok(out)
     }
 
-    fn said(&self, asks: &[Vec<At>], out: &mut Asks) {
+    /// What to ask someone for, up to so many pieces and bytes. And whether there's nothing.
+    fn next_pieces(&mut self, whose: &PeerId, most: (usize, u64), now: Instant) -> (Vec<At>, bool) {
+        if let Some(s) = &mut self.swarm {
+            let more = !self.regions.is_empty();
+            return s.wants(whose, &mut self.get, most, more, now);
+        }
+        let mut sum = 0;
+        let len = |at: &u64| self.get.pieces.get(at).map_or(0, |(p, _)| p.len);
+        let all = self.get.todo.iter().map(|(_, at)| (*at, len(at)));
+        let some = all.take(most.0).take_while(|(_, len)| {
+            let is = sum < most.1;
+            sum += u64::from(*len);
+            is
+        });
+        (some.collect(), self.get.todo.is_empty())
+    }
+
+    fn said(&self, whose: &PeerId, asks: &[Vec<At>], out: &mut Asks) {
+        let common = self.swarm.as_ref().map(|s| s.id);
+        let common = common.filter(|_| *whose != self.rec.peer);
         for (on, all) in asks.iter().enumerate() {
             let some = all.chunks(MAX_RANGES).map(|some| Msg::Get {
-                id: self.rec.id,
+                id: common.unwrap_or(self.rec.id),
                 what: some.to_vec(),
             });
             out.said.extend(some.map(|m| (on, m)));
@@ -436,7 +482,7 @@ impl Transfer {
     }
 
     /// It didn't come from who was asked last.
-    fn comes_not(&mut self, sess: u64, at: u64) {
+    pub fn comes_not(&mut self, sess: u64, at: u64) {
         if self.inflight.get(&at).is_some_and(|c| c.sess == sess) {
             self.inflight.remove(&at);
             if self.get.place(at) == Some(Where::Asked) {
@@ -513,7 +559,7 @@ impl Node {
                 (limited || t.rec.peer == *peer)
                     && t.takes()
                     && t.is_moving()
-                    && !st.sessions(&t.rec.peer).is_empty()
+                    && (!st.sessions(&t.rec.peer).is_empty() || t.swarm.is_some())
             });
             // They share the connections, and the speed they may have: the one with the least on the
             // way asks first, and of those the one that has waited longest, or one could take all
@@ -538,7 +584,24 @@ impl Node {
                     let lanes = st.lanes(&mut load, &sessions, now);
                     (sessions, lanes)
                 });
-                self.pump_from(st, &id, (sessions, lanes), &mut full);
+                // First of all the others: the sender has the most to do.
+                let others = st.transfers.get(&id).map(|t| t.asks_others(now));
+                for who in others.unwrap_or_default() {
+                    let theirs = st.sessions(&who).to_vec();
+                    let mut lanes = st.lanes(&mut load, &theirs, now);
+                    if !lanes.is_empty() && lanes.iter().all(|l| l.silent) {
+                        if let Some(t) = st.transfers.get_mut(&id) {
+                            t.brings_nothing(&who, &theirs);
+                        }
+                        continue;
+                    }
+                    self.pump_from(st, &id, who, (&theirs, &mut lanes), &mut full);
+                    // They may be asked for some of another transfer, too.
+                    load.extend(lanes.iter().map(|l| (l.sess, (l.chunks, l.queued))));
+                }
+                if !sessions.is_empty() {
+                    self.pump_from(st, &id, peer, (sessions, lanes), &mut full);
+                }
                 let done = |t: &Transfer| !t.get.ready.is_empty() && !t.keeping;
                 ready.extend(st.transfers.get(&id).filter(|t| done(t)).map(|_| id));
             }
@@ -546,11 +609,12 @@ impl Node {
         ready.iter().for_each(|id| self.settle(id));
     }
 
-    /// Ask the sender of one for more.
+    /// Ask the sender of one for more, or one of the others who are sent the same.
     fn pump_from(
         &self,
         st: &mut State,
         id: &TransferId,
+        peer: PeerId,
         (sessions, lanes): (&[Sess], &mut [Lane]),
         full: &mut Full,
     ) {
@@ -559,8 +623,7 @@ impl Node {
         let Some(t) = st.transfers.get_mut(id) else {
             return;
         };
-        let peer = t.rec.peer;
-        // The sender only sends what was requested.
+        // They only send what was requested.
         let peer_limit = st.peers.get(&peer).and_then(|p| p.limits.download);
         let peer_bucket = st.peer_down.entry(peer).or_default();
         let allowance = tightest([
@@ -581,6 +644,12 @@ impl Node {
             t.lost_track(e);
             t.stale = true;
             Asks::default()
+        });
+        t.tells_asked(&asks.said, |who, m| {
+            let mut all = st.sessions.get(who).into_iter().flatten();
+            if let Some(s) = all.find(|s| s.feats.said_hello()) {
+                s.ctl.send(m);
+            }
         });
         for (on, m) in asks.said {
             sessions[on].ctl.send(m);
@@ -651,6 +720,11 @@ impl Node {
 
     /// These don't come.
     pub(super) fn on_without(&self, ctx: &SessCtx, id: TransferId, what: Vec<At>, not: Vec<Not>) {
+        let meant = self.meant(&self.inner.st.lock().unwrap(), &ctx.peer, &id);
+        if let Some((own, true)) = meant {
+            self.others_lost(&own, ctx, &what);
+            return self.pump_of(&own);
+        }
         self.deals(&id, |t| {
             if t.rec.peer != ctx.peer || !t.takes() {
                 return;
@@ -705,24 +779,28 @@ impl Node {
         wire: usize,
         unpacked: Option<&watch::Receiver<()>>,
     ) {
-        let came = {
+        let (id, came) = {
             let mut st = self.inner.st.lock().unwrap();
             if unpacked.is_none() {
                 st.arrived(ctx, data.len() as u64);
             }
             let all = st.full();
+            let Some((id, other)) = self.meant(&st, &ctx.peer, &id) else {
+                return;
+            };
             let t = st.transfers.get_mut(&id);
-            let Some(t) = t.filter(|t| t.rec.peer == ctx.peer && t.takes()) else {
+            let Some(t) = t.filter(|t| t.takes()) else {
                 return;
             };
             t.wire_bytes += wire as u64;
             t.raw_bytes += data.len() as u64;
-            t.expects(what, data, &all, unpacked)
-                .and_then(|came| t.line.add(came, &all))
+            let from = other.then_some(ctx.peer);
+            let came = t.expects(from, what, data, &all, unpacked);
+            (id, came.and_then(|came| t.line.add(came, &all)))
         };
         match came {
             Some(came) => self.write_out(id, came),
-            None => self.pump_peer(&ctx.peer),
+            None => self.pump_of(&id),
         }
     }
 
@@ -745,10 +823,13 @@ impl Node {
     }
 
     /// Pieces that came together have been written, or couldn't be.
-    pub(super) fn wrote(&self, id: TransferId, _from: Option<PeerId>, all: Vec<Wrote>) {
+    pub(super) fn wrote(&self, id: TransferId, from: Option<PeerId>, all: Vec<Wrote>) {
         let every = self.inner.cfg.flush_every;
+        if let Some(who) = from {
+            self.others_gave(&id, &who, &all);
+        }
         let done = self.deals(&id, |t| {
-            t.wrote(all, every).unwrap_or_else(|e| {
+            t.wrote(all, every, from.is_some()).unwrap_or_else(|e| {
                 t.lost_track(e);
                 Outcome::default()
             })
@@ -788,6 +869,7 @@ impl Transfer {
     /// Where to write what came. Nothing if nobody wants it.
     fn expects(
         &mut self,
+        from: Option<PeerId>,
         mut what: Vec<At>,
         mut data: Vec<u8>,
         all: &Full,
@@ -839,15 +921,20 @@ impl Transfer {
             (at, len, to)
         };
         let expected: Vec<_> = what.into_iter().map(expects).collect();
-        let wanted = expected.iter().any(|(.., to)| !to.is_empty());
-        wanted.then_some(Came {
-            from: None,
+        let wanted = expected.iter().filter(|(.., to)| !to.is_empty());
+        let wanted = wanted.map(|(_, len, _)| u64::from(*len)).sum::<u64>();
+        if let Some(s) = self.swarm.as_mut().filter(|_| from.is_some()) {
+            s.got += wanted;
+        }
+        (wanted > 0).then_some(Came {
+            from,
             expected,
             data,
         })
     }
 
-    fn wrote(&mut self, all: Vec<Wrote>, every: u64) -> Result<Outcome> {
+    /// `others`: the sender has nothing to do with it.
+    fn wrote(&mut self, all: Vec<Wrote>, every: u64, others: bool) -> Result<Outcome> {
         let mut out = Outcome::default();
         let Some(list) = self.list.as_ref().filter(|_| self.is_open()) else {
             return Ok(out);
@@ -875,7 +962,7 @@ impl Transfer {
                     self.get.open.entry(file).or_default().close();
                     wrong.get_or_insert((file, e));
                 }
-                None if w.copied => self.get.not_written(at),
+                None if w.copied || others => self.get.not_written(at),
                 None => {
                     let name = list.get(file)?.entry.path;
                     out.said = Some(format!("A part of \"{name}\" arrived damaged."));

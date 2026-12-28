@@ -408,10 +408,16 @@ impl Lane {
         self.rate.map(|r| seconds(self.queued + len, r))
     }
 
-    fn has_room(&self, len: u64) -> bool {
+    /// `idle`: nothing at all is on its way from them.
+    fn has_room(&self, len: u64, idle: bool) -> bool {
         let ahead = self.finish(len).is_some_and(|t| t <= AHEAD)
             && (!self.careful || self.queued as f64 <= self.recent / CAREFUL);
-        self.chunks < PROBE || self.chunks < super::MIN_SERVE_QUEUE && ahead
+        // What they'd send slowly keeps them from asking for what they want themselves.
+        let few = match self.careful {
+            true => idle,
+            false => self.chunks < PROBE,
+        };
+        few || self.chunks < super::MIN_SERVE_QUEUE && ahead
     }
 }
 
@@ -457,7 +463,8 @@ fn soonest(lanes: &[Lane], len: u64, left: u64) -> Option<usize> {
     // When it's all here if every path keeps going: a chunk that takes
     // longer on its own would only delay the end.
     let end = seconds(left, on().filter_map(|(_, l)| l.rate).sum());
-    on().filter(|(_, l)| l.has_room(len))
+    let idle = lanes.iter().all(|l| l.chunks == 0);
+    on().filter(|(_, l)| l.has_room(len, idle))
         .filter_map(|(i, l)| Some((i, l.rate?, l.finish(len)?)))
         .filter(|&(i, rate, finish)| i == fastest || (rate * WORTH >= top && finish <= end))
         .min_by(|a, b| a.2.total_cmp(&b.2))
@@ -482,7 +489,7 @@ pub(super) fn rescuer(
         None => return None,
     };
     let idle = lanes.iter().enumerate();
-    idle.filter(|&(i, l)| i != on && !l.benched && l.has_room(len))
+    idle.filter(|&(i, l)| i != on && !l.benched && l.has_room(len, l.chunks == 0))
         .filter_map(|(i, l)| match l.finish(len) {
             Some(t) => (t * 2.0 < wait).then_some((i, t)),
             None => (AHEAD * 2.0 < longer).then_some((i, AHEAD)),

@@ -71,6 +71,12 @@ pub struct Share {
     pub with: Vec<PeerId>,
 }
 
+impl Share {
+    pub(crate) fn size(&self) -> usize {
+        size_of_val(&self.with[..])
+    }
+}
+
 pub fn chunk_hash(data: &[u8]) -> Hash {
     let mut h = blake3::Hasher::new_derive_key("fileshare v2 chunk");
     h.update(data);

@@ -3,19 +3,15 @@
 
 use super::*;
 use fileshare_core::{
-    cdc::{Chunks, How},
     crypto::{self, noise, HandshakeParams, SecureChannel},
-    manifest::Manifest,
     transport::{Address, Transport},
-    wire::{ChunkRange, Msg, Sharing},
-    Result, FEATURE_0_3, PROTOCOL_VERSION,
+    wire::{At, Msg, Sharing},
+    Result, PROTOCOL_VERSION,
 };
+use std::ops::Range;
 
 /// All there is.
-const ALL: ChunkRange = ChunkRange {
-    start: 0,
-    count: u32::MAX,
-};
+const ALL: Range<u64> = 0..u64::MAX;
 
 /// One of the group, who doesn't run FileShare any more, but something else.
 struct Liar {
@@ -25,7 +21,6 @@ struct Liar {
     id: TransferId,
     /// It has all of it already, and could give that to the others.
     data: Arc<Vec<u8>>,
-    chunks: Arc<Chunks>,
 }
 
 /// What it does with what it's told, or when nothing came for a while.
@@ -39,22 +34,22 @@ impl Liar {
         let (plug, me) = (d.plug.clone(), Identity::from_seed(d.seed));
         tokio::time::sleep(Duration::from_secs(1)).await;
         let mut ch = connect(&plug, &me, g, 0).await.unwrap();
-        let manifest: Manifest = loop {
-            let m = Msg::decode(&ch.rx.recv().await.unwrap()).unwrap();
-            if let Msg::Offer { manifest } = m {
-                break manifest.verify().unwrap();
+        let share = loop {
+            match Msg::decode(&ch.rx.recv().await.unwrap()).unwrap() {
+                Msg::Offer { share, .. } => break share.unwrap(),
+                // It has forgotten what that was.
+                Msg::Say { id, .. } => {
+                    let what = Msg::Over { id, how: None };
+                    ch.tx.send(&what.encode().unwrap()).await.unwrap();
+                }
+                _ => {}
             }
         };
-        let data = g.files[0].1.clone();
-        let cut = How::Each(16 * 1024).cut(data.len() as u64);
-        let chunks = cut.read(&data[..], data.len() as u64).unwrap();
-        assert!(manifest.is_list_of(0, &chunks));
         Self {
             plug,
             me,
-            id: manifest.shared().unwrap(),
-            data: data.into(),
-            chunks: chunks.into(),
+            id: share.id,
+            data: g.files[0].1.clone().into(),
         }
     }
 
@@ -109,28 +104,19 @@ impl Liar {
         self.says(Sharing::Asked { ranges: vec![ALL] })
     }
 
-    fn isnt_here(&self) -> Msg {
-        Msg::FileFailed {
-            id: self.id,
-            file: 0,
-            reason: "It isn't here.".into(),
-        }
+    fn isnt_here(&self, what: Vec<At>) -> Msg {
+        let (id, not) = (self.id, Vec::new());
+        Msg::Without { id, what, not }
     }
 
-    fn gives(&self, ranges: &[ChunkRange]) -> Vec<Msg> {
-        let all = ranges
-            .iter()
-            .flat_map(|r| r.start..r.start + r.count as u64);
-        let give = |index| {
-            let (at, len, _) = self.chunks.get(index).unwrap();
-            Msg::Chunk {
-                id: self.id,
-                file: 0,
-                index,
-                data: self.data[at as usize..][..len as usize].to_vec(),
-            }
+    fn gives(&self, what: &[At]) -> Vec<Msg> {
+        let give = |&(at, len): &At| Msg::Pieces {
+            id: self.id,
+            what: vec![(at, len)],
+            by: Vec::new(),
+            data: self.data[at as usize..][..len as usize].to_vec(),
         };
-        all.map(give).collect()
+        what.iter().map(give).collect()
     }
 }
 
@@ -144,7 +130,7 @@ async fn connect(plug: &Plug, me: &Identity, g: &Group, to: usize) -> Result<Sec
     let hello = Msg::Hello {
         version: PROTOCOL_VERSION,
         agent: "liar".into(),
-        features: vec![FEATURE_0_3.into()],
+        features: Vec::new(),
     };
     ch.tx.send(&hello.encode()?).await?;
     Ok(ch)
@@ -209,47 +195,6 @@ async fn who_leaves_and_asks_again_holds_nobody_up() {
     }
 }
 
-/// The sender is away, and one of the others has all of it. The liar says so too,
-/// but tells what it's made of bit by bit, or not at all.
-#[tokio::test(start_paused = true)]
-async fn nobody_waits_long_for_what_it_is_made_of() {
-    for bits in [true, false] {
-        let (mut g, liars) = {
-            let mut g = Group::new(&[200_000, 200_000, 200_000, 2_000_000], |_| true).await;
-            let liar = Arc::new(Liar::new(&g, 3).await);
-            g.started = Instant::now();
-            g.accept(1);
-            g.done([1], 60).await;
-            g.all[0].up.here.send_replace(false);
-            (g, liar)
-        };
-        g.started = Instant::now();
-        let g = Arc::new(g);
-        let mut due = None;
-        liars.lie(&g, 2, TENTH, move |m, me: &Liar| match m {
-            Some(Msg::GetChunkMap { start, .. }) => {
-                due = Some((Instant::now() + Duration::from_secs(5), start));
-                Vec::new()
-            }
-            Some(_) => Vec::new(),
-            None => match due.take_if(|(at, _)| bits && *at < Instant::now()) {
-                Some((_, start)) => vec![Msg::ChunkMap {
-                    id: me.id,
-                    file: 0,
-                    start,
-                    chunks: me.chunks.list()[start as usize..][..1].to_vec(),
-                }],
-                None => vec![me.has_all()],
-            },
-        });
-        // It's the first who says so.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        g.accept(2);
-        let took = g.done([2], 900).await;
-        assert!(took < 60.0, "{took} s, bits: {bits}");
-    }
-}
-
 /// It gives what it's asked for, faster than anyone else, but in the end it has
 /// nothing any more, and then all of it again.
 #[tokio::test(start_paused = true)]
@@ -259,11 +204,11 @@ async fn who_takes_back_what_they_said_isnt_asked_again() {
     for to in [1, 2] {
         let mut left = 40usize;
         liars[0].lie(&g, to, TENTH, move |m, me: &Liar| match m {
-            Some(Msg::Request { ranges, .. }) if left > 0 => {
-                left = left.saturating_sub(ranges.iter().map(|r| r.count as usize).sum());
-                me.gives(&ranges)
+            Some(Msg::Get { what, .. }) if left > 0 => {
+                left = left.saturating_sub(what.len());
+                me.gives(&what)
             }
-            Some(Msg::Request { .. }) => vec![me.isnt_here(), me.has_all()],
+            Some(Msg::Get { what, .. }) => vec![me.isnt_here(what), me.has_all()],
             None => vec![me.has_all()],
             _ => Vec::new(),
         });
@@ -279,13 +224,7 @@ async fn one_chunk_now_and_then_is_no_reason_to_wait() {
     let (g, liars) = group(1).await;
     for to in [1, 2] {
         liars[0].lie(&g, to, TENTH, move |m, me: &Liar| match m {
-            Some(Msg::Request { ranges, .. }) => {
-                let first = ChunkRange {
-                    count: 1,
-                    ..ranges[0]
-                };
-                me.gives(&[first])
-            }
+            Some(Msg::Get { what, .. }) => me.gives(&what[..1]),
             None => vec![me.has_all()],
             _ => Vec::new(),
         });
@@ -309,16 +248,13 @@ async fn nobody_gets_it_without_end() {
                     has = has.max(ranges.len());
                     true
                 }
-                Some(Msg::Chunk { .. } | Msg::Several { .. }) => false,
+                Some(Msg::Pieces { .. }) => false,
                 _ => true,
             };
-            let count = me.chunks.count() as u32;
-            let ranges = vec![ChunkRange { start: 0, count }];
-            let ask = Msg::Request {
-                id: me.id,
-                file: 0,
-                ranges,
-            };
+            let all = (0..me.data.len()).step_by(16 << 10);
+            let len = |at: usize| (me.data.len() - at).min(16 << 10);
+            let what = all.map(|at| (at as u64, len(at) as u32)).collect();
+            let ask = Msg::Get { id: me.id, what };
             (more && has > 0).then_some(ask).into_iter().collect()
         });
     }
@@ -328,4 +264,32 @@ async fn nobody_gets_it_without_end() {
     let sent = g.sent();
     // Three times, and 16 MiB.
     assert!(sent[1] < 13.0 && sent[2] < 13.0, "{sent:.2?}");
+}
+
+/// It gives something else than it's asked for.
+#[tokio::test(start_paused = true)]
+async fn who_gives_something_else_isnt_asked_again() {
+    let (g, liars) = group(1).await;
+    g.all[3].up.speed.store(2_000_000, Relaxed);
+    let asked = Arc::<std::sync::atomic::AtomicU64>::default();
+    for to in [1, 2] {
+        let asked = asked.clone();
+        liars[0].lie(&g, to, TENTH, move |m, me: &Liar| match m {
+            Some(Msg::Get { what, .. }) => {
+                asked.fetch_add(what.len() as u64, Relaxed);
+                let mut all = me.gives(&what);
+                for m in &mut all {
+                    if let Msg::Pieces { data, .. } = m {
+                        data[0] ^= 1;
+                    }
+                }
+                all
+            }
+            None => vec![me.has_all()],
+            _ => Vec::new(),
+        });
+    }
+    let took = g.done(1..3, 400).await;
+    let asked = asked.load(Relaxed);
+    assert!(took < 30.0 && asked < 40, "{took} s, {asked}");
 }

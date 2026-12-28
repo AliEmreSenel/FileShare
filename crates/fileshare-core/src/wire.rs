@@ -13,7 +13,7 @@ use crate::{
         change::MAX_PACKED,
         rules::{End, Said},
     },
-    manifest::{shown_text, Hash, TransferId, MAX_CHUNK_SIZE},
+    manifest::{shown_text, Hash, Share, TransferId, MAX_CHUNK_SIZE},
     Error, PeerId, Result,
 };
 use serde::{Deserialize, Serialize};
@@ -112,8 +112,8 @@ pub enum Msg {
         id: TransferId,
         said: Said,
         note: Option<String>,
-        /// Others are sent the same: what it's called among them.
-        share: Option<TransferId>,
+        /// Others are sent the same: who, and what it's called among them.
+        share: Option<Share>,
         pages: u64,
         #[serde(with = "serde_bytes")]
         page: Vec<u8>,
@@ -178,7 +178,7 @@ pub enum Msg {
         new: Vec<Range<u64>>,
     },
     /// About passing on what several are sent. Between those `id` is the one they have in common,
-    /// also in `GetCuts`, `Get` and what's answered.
+    /// also in `Get` and what's answered. What files are made of only the sender says.
     Shares {
         id: TransferId,
         what: Sharing,
@@ -262,9 +262,9 @@ impl Msg {
         64 + match self {
             Msg::Cuts { cuts, not, .. } => size_of_val(&cuts[..]) + size_of_val(&not[..]),
             Msg::Pieces { data, .. } | Msg::List { data, .. } | Msg::Signal { data } => data.len(),
-            Msg::Offer { page, .. } => page.len(),
+            Msg::Offer { page, share, .. } => page.len() + share.as_ref().map_or(0, Share::size),
             Msg::Shares {
-                what: Sharing::Has { ranges },
+                what: Sharing::Has { ranges } | Sharing::Asked { ranges },
                 ..
             } => size_of_val(&ranges[..]),
             _ => 0,
@@ -290,7 +290,9 @@ impl Msg {
                     && cuts.iter().all(each)
                     && not.len() as u64 <= MAX_FILES
             }
-            Msg::Get { what, .. } | Msg::Without { what, .. } => what.len() <= MAX_RANGES,
+            Msg::Get { what, .. } | Msg::Without { what, .. } => {
+                what.len() <= MAX_RANGES && what.iter().all(|(_, len)| *len <= MAX_CHUNK_SIZE)
+            }
             Msg::Pieces { what, by, data, .. } => {
                 // Together they're as long as one can be.
                 what.len() <= MAX_RANGES

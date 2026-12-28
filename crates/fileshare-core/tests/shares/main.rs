@@ -6,9 +6,8 @@ mod net;
 
 use fileshare_core::{
     discovery::MemDiscovery,
-    engine::{AcceptOptions, Event, NodeConfig, SendOptions, TransferSummary},
+    engine::{AcceptOptions, Event, NodeConfig, SendOptions, Status, TransferSummary},
     manifest::{Share, TransferId},
-    store::Status,
     Identity, PeerId,
 };
 use net::{noise, start, Device, Net, Plug};
@@ -294,10 +293,9 @@ async fn it_goes_on_after_a_restart() {
     assert!(sent[1..].iter().all(|n| *n > 0.3), "{sent:.2?}");
 }
 
-/// A folder with many small files, some large ones and some without content, that
-/// takes several parts.
+/// A folder with many small files, some large ones and some without content.
 #[tokio::test(start_paused = true)]
-async fn many_files_in_parts() {
+async fn many_files() {
     let size = |n: usize| match n % 50 {
         0 => 100_000,
         1 => 0,
@@ -305,27 +303,11 @@ async fn many_files_in_parts() {
     };
     let file = |n| (format!("all/{}/{n}.bin", n % 7), noise(size(n), n as u64));
     let files = (0..300).map(file).collect();
-    let g = Group::with(&[200_000; 4], |_| true, files, |c| c.part_list = 12_000).await;
-    assert!(g.of(1).parts.is_some());
+    let g = Group::with(&[200_000; 4], |_| true, files, |_| ()).await;
     (1..4).for_each(|n| g.accept(n));
     let took = g.done(1..4, 120).await;
     let sent = g.sent();
     assert!(sent[0] < 2.0, "{took} s, {sent:.2?}");
-}
-
-/// What a file is made of can be had of the others too, and is checked.
-#[tokio::test(start_paused = true)]
-async fn lists_of_chunks_come_from_the_others_too() {
-    let files = (0..4)
-        .map(|n| (format!("{n}.bin"), noise(500_000, n)))
-        .collect();
-    let g = Group::with(&[200_000; 3], |_| true, files, |_| ()).await;
-    g.accept(1);
-    g.done([1], 60).await;
-    // It hasn't even begun with it.
-    g.all[0].up.here.send_replace(false);
-    g.accept(2);
-    g.done([2], 90).await;
 }
 
 /// What someone changed or deleted since it came isn't passed on.
@@ -368,12 +350,14 @@ async fn what_is_kept_waits_for_a_free_connection() {
     let g = Group::new(&[400_000; 3], |_| true).await;
     g.accept(1);
     g.done([1], 60).await;
-    g.all[0].up.here.send_replace(false);
     g.all[1].node.set_pause_on_metered(true);
     g.all[1].node.set_metered(true);
     tokio::time::sleep(Duration::from_secs(3)).await;
     let sent = g.sent()[1];
+    // The sender says what it's made of, but is gone soon.
     g.accept(2);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    g.all[0].up.here.send_replace(false);
     tokio::time::sleep(Duration::from_secs(30)).await;
     let more = g.sent()[1] - sent;
     assert!(more < 0.01, "{more:.3} of it over a metered connection");
@@ -385,7 +369,7 @@ async fn what_is_kept_waits_for_a_free_connection() {
 #[tokio::test(start_paused = true)]
 async fn sent_again_they_still_share() {
     let mut g = Group::new(&[200_000; 3], |_| true).await;
-    g.all[2].node.reject(g.ids[1], "no").unwrap();
+    g.all[2].node.reject(g.ids[1]).unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
     g.ids[1] = g.again(2).await;
     g.restart(2).await;

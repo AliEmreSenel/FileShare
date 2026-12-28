@@ -237,7 +237,9 @@ impl Transfer {
         self.give.acked = was.acked;
         self.regions = HashMap::new();
         self.inflight = OnTheWay::default();
-        self.swarm = None;
+        if let Some(s) = &mut self.swarm {
+            s.over();
+        }
     }
 
     pub fn is_moving(&self) -> bool {
@@ -289,7 +291,15 @@ impl Transfer {
             id: *id,
             said: deal.mine,
             note: self.rec.note.clone(),
-            share: self.rec.share.as_ref().map(|s| s.id),
+            share: self
+                .rec
+                .share
+                .as_ref()
+                .zip(self.rec.common)
+                .map(|(s, id)| Share {
+                    id,
+                    with: s.with.clone(),
+                }),
             pages: list.pages(),
             page: list.raw(0).ok().flatten().unwrap_or_default(),
         })
@@ -591,6 +601,7 @@ impl Node {
         }
         let left = st.transfers.get_mut(id).map(|t| self.left(t));
         st.transfers.remove(id);
+        st.keep_no_more(id);
         match left.filter(|left| !left.dirs.is_empty()) {
             // Noted until what's left of it is gone.
             Some(left) => self.delete(vec![Left {
@@ -641,6 +652,9 @@ impl Node {
 
     pub(super) fn on_over(&self, ctx: &SessCtx, id: TransferId, how: Option<End>) {
         let mut st = self.inner.st.lock().unwrap();
+        if let Some((own, true)) = self.meant(&st, &ctx.peer, &id) {
+            return self.gone(&mut st, &own, &ctx.peer, false);
+        }
         let Some(t) = st.transfers.get_mut(&id).filter(|t| t.rec.peer == ctx.peer) else {
             return;
         };
@@ -674,7 +688,8 @@ impl Node {
     fn make_room(&self, st: &mut State, peer: &PeerId, bytes: usize) -> bool {
         let size = |t: &Transfer| {
             let first = t.rec.first.iter().map(|e| e.path.len() + 64);
-            first.sum::<usize>() + KEPT_OF_OFFER
+            let with = t.rec.share.as_ref().map_or(0, Share::size);
+            first.sum::<usize>() + with + KEPT_OF_OFFER
         };
         let theirs = st.transfers.values().filter(|t| t.rec.peer == *peer);
         let waiting = theirs.clone().filter(|t| t.is_offer());
@@ -754,7 +769,8 @@ impl Node {
         let Some(deal) = Deal::take(offer.said) else {
             return Err(Error::protocol("that's no offer"));
         };
-        if deal.end().is_some() || !self.make_room(&mut st, &ctx.peer, offer.page.len()) {
+        let size = offer.page.len() + offer.share.as_ref().map_or(0, Share::size);
+        if deal.end().is_some() || !self.make_room(&mut st, &ctx.peer, size) {
             no(Some(End::Declined));
             return Ok(());
         }
@@ -770,14 +786,13 @@ impl Node {
         let Wanted { files, bytes, .. } = offer.said.wanted;
         (rec.files, rec.bytes) = (files.max(list.files()), bytes.max(list.bytes()));
         rec.first = first_of(&list)?;
-        rec.share = offer.share.map(|id| Share {
-            id,
-            with: Vec::new(),
-        });
+        rec.common = offer.share.as_ref().map(|s| s.id);
+        rec.share = offer.share;
         rec.pages = offer.pages.max(1);
         let mut t = Transfer::new(rec, &self.inner.drives);
         t.pages = t.rec.pages;
         t.list = Some(list);
+        t.meets(self.peer_id());
         if st.familiar().contains(&ctx.peer) {
             t.next_pages(ctx.sid, &ctx.ctl);
         }
@@ -944,15 +959,8 @@ impl Node {
         if let Some(dest) = dest.filter(|_| !there.is_empty()) {
             self.apart(("delete", dest, there), |_, (_, dest, there)| {
                 for (of, at) in &there {
-                    let is = std::fs::symlink_metadata(at).map(|m| walk::entry(String::new(), &m));
-                    // Some disks only know every other second.
-                    let near = |a: Option<i64>, b: Option<i64>| match (a, b) {
-                        (Some(a), Some(b)) => a.abs_diff(b) <= 2,
-                        _ => true,
-                    };
-                    let same =
-                        |is: Entry| is.size == of.entry.size && near(is.mtime, of.entry.mtime);
-                    if is.is_ok_and(same) {
+                    let is = std::fs::symlink_metadata(at);
+                    if is.is_ok_and(|is| walk::is_same(&is, &of.entry)) {
                         let _ = std::fs::remove_file(at);
                     }
                 }
@@ -978,6 +986,7 @@ impl Node {
         }
         t.rec.removed = true;
         let _ = t.save(&self.inner.store);
+        st.keep_no_more(&id);
         self.settles(&mut st, &id);
         self.emit(Event::removed(id));
         Ok(())
@@ -1091,7 +1100,7 @@ impl Node {
 pub(super) struct Offer {
     pub said: Said,
     pub note: Option<String>,
-    pub share: Option<TransferId>,
+    pub share: Option<Share>,
     pub pages: u64,
     pub page: Vec<u8>,
 }

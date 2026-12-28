@@ -895,7 +895,7 @@ mod tests {
         bob_svc
             .accept_transfer(
                 tx_id.clone(),
-                Some(Ranges::from_iter([0..1])),
+                Some(Ranges::from(0..1)),
                 Some(custom_dest.display().to_string()),
             )
             .await

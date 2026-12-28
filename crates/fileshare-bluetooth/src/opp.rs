@@ -874,7 +874,7 @@ mod tests {
         .unwrap();
         let backend = fileshare_ipc::EmbeddedBackend::new(node).with_transfer_bridge(bob.clone());
         use fileshare_ipc::Backend;
-        let one = |file| Some(fileshare_core::engine::Ranges::from_iter([file..file + 1]));
+        let one = |file| Some(fileshare_core::engine::Ranges::from(file..file + 1));
         assert!(backend.accept(offer.id, one(7), None).await.is_err());
         backend.accept(offer.id, one(0), None).await.unwrap();
 

@@ -1,5 +1,6 @@
 //! What a device asked for over one connection, until it's sent.
 
+use super::ranges::Ranges;
 use crate::{
     manifest::TransferId,
     wire::{At, Region},
@@ -95,6 +96,14 @@ impl Asked {
     /// They would rather have these over another connection.
     pub fn withdraw(&self, these: impl Fn(&ServeReq) -> bool) {
         self.0.lock().unwrap().retain(|req| !these(req));
+    }
+
+    /// They have these pieces by now.
+    pub fn not_these(&self, id: &TransferId, has: &Ranges) {
+        self.withdraw(|req| match req.what {
+            What::Piece((at, len)) => req.id == *id && has.has_all(at..at + u64::from(len)),
+            What::Cuts(_) => false,
+        });
     }
 
     /// What to send next. Transfers take turns, and one that has to `wait` holds up no other. If

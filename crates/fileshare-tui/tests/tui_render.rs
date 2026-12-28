@@ -213,7 +213,7 @@ fn renders_offer_modal_with_checkboxes_sas_and_destination_picker() {
         act2,
         Action::Accept {
             id: TransferId([0x42; 16]),
-            files: Some(Ranges::from_iter([1..2])),
+            files: Some(Ranges::from(1..2)),
             dest_dir: Some(PathBuf::from("/tmp/custom-dest")),
         }
     );

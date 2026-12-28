@@ -152,6 +152,9 @@ pub struct Record {
     /// Others are sent the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<Share>,
+    /// What it's called among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub common: Option<TransferId>,
     /// The user took it off the list. It's kept until the other side knows how it ended.
     #[serde(default, skip_serializing_if = "is_default")]
     pub removed: bool,
@@ -237,6 +240,7 @@ impl Record {
             bytes: 0,
             first: Vec::new(),
             share: None,
+            common: None,
             removed: false,
             rate_limit: None,
             allow_metered: false,

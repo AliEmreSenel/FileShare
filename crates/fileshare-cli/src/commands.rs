@@ -1581,7 +1581,7 @@ async fn some_files(
 }
 
 fn all_files() -> Ranges {
-    Ranges::from_iter([0..u64::MAX])
+    Ranges::from(0..u64::MAX)
 }
 
 /// Files by their numbers in `fsh show`, or path endings; none means all.
@@ -2519,7 +2519,7 @@ mod tests {
             rate_limit: None,
         };
 
-        let only = Ranges::from_iter([1..2]);
+        let only = Ranges::from(1..2);
         let rendered = format_full_offer(&t, Some(&only), Some(Path::new("/tmp/custom")));
         assert!(rendered.contains("Alice"));
         assert!(rendered.contains(&sender.fingerprint()));

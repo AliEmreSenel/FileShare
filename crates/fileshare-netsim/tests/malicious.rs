@@ -19,7 +19,7 @@ use fileshare_core::{
         rules::{End, Said, Says, Waits, Wanted},
         AcceptOptions, Event, SendOptions, Status, TransferSummary,
     },
-    manifest::{chunk_hash, TransferId},
+    manifest::{chunk_hash, Share, TransferId},
     transport::Transport,
     wire::{Msg, Not, Region, Sharing, Why},
     Identity,
@@ -363,12 +363,12 @@ fn page_of(path: &str, size: u64) -> Vec<u8> {
     list.raw(0).unwrap().unwrap()
 }
 
-fn offer(id: TransferId, size: u64, page: Vec<u8>) -> Vec<u8> {
+fn offer(id: TransferId, size: u64, page: Vec<u8>, share: Option<Share>) -> Vec<u8> {
     let offer = Msg::Offer {
         id,
         said: gives(1, size),
         note: None,
-        share: None,
+        share,
         pages: 1,
         page,
     };
@@ -389,7 +389,7 @@ async fn nobody_writes_outside_the_folder() {
     let at = page.windows(3).position(|w| w == b"aa/").unwrap();
     page[at..at + 3].copy_from_slice(b"../");
     let mut ch = open().await;
-    ch.tx.send(&offer(id, 5, page)).await.unwrap();
+    ch.tx.send(&offer(id, 5, page, None)).await.unwrap();
     while hear(&mut ch).await.is_some() {}
     assert!(bob.node.transfer(&id).is_none());
     bob.assert_outside_untouched();
@@ -414,7 +414,7 @@ async fn what_is_not_what_was_said_never_counts() {
         let id = TransferId::random();
         let mut ch = open().await;
         let page = page_of("payload.bin", size);
-        ch.tx.send(&offer(id, size, page)).await.unwrap();
+        ch.tx.send(&offer(id, size, page, None)).await.unwrap();
         let asks = |t: &TransferSummary| t.status == Status::AwaitingDecision;
         wait_status(&bob.node, id, Duration::from_secs(10), "an offer", asks).await;
         bob.node.accept(id, AcceptOptions::default()).unwrap();
@@ -470,7 +470,7 @@ fn range(rng: &SimRng) -> Range<u64> {
     }
 }
 
-fn any(rng: &SimRng, ids: &[TransferId]) -> Msg {
+fn any(rng: &SimRng, ids: &[TransferId], share: &Share) -> Msg {
     fn some<T>(rng: &SimRng, one: impl Fn() -> T) -> Vec<T> {
         let n = rng.gen_range_usize(0, 4);
         (0..n).map(|_| one()).collect()
@@ -516,7 +516,7 @@ fn any(rng: &SimRng, ids: &[TransferId]) -> Msg {
             id,
             said: said(),
             note: None,
-            share: rng.chance(0.3).then_some(ids[0]),
+            share: rng.chance(0.3).then(|| share.clone()),
             pages: number(rng),
             page: page(),
         },
@@ -608,18 +608,32 @@ async fn nonsense_harms_nobody_else() {
     let patience = Duration::from_secs(60);
     let honest = send_and_accept(&alice, &bob, &set, patience).await;
 
+    let all = [alice.node.peer_id(), bob.node.peer_id(), who.peer_id()];
+    let share = Share {
+        id: TransferId([9; 16]),
+        with: all.to_vec(),
+    };
+    for d in [&alice, &bob] {
+        d.node.policy().set_groups(vec![all.into()]);
+    }
+
     let mine = bob.src_dir().join("payload.bin");
     std::fs::write(&mine, vec![7; 6560]).unwrap();
     let page = page_of("payload.bin", 6560);
     let mut said = 0;
     // Much of it ends what it's about, so there's always something new.
     for _ in 0..8 {
+        // Half of it is about what all three get.
+        let how = SendOptions {
+            share: rng.chance(0.5).then(|| share.clone()),
+            ..Default::default()
+        };
         let (to, what) = (who.peer_id(), vec![mine.clone()]);
-        let sent = bob.node.start_send(to, what, SendOptions::default()).await;
-        let ids = [sent.unwrap(), TransferId::random(), TransferId([9; 16])];
+        let sent = bob.node.start_send(to, what, how.clone()).await;
+        let ids = [sent.unwrap(), TransferId::random(), share.id];
         for round in 0..8 {
             let mut ch = open().await;
-            let offer = offer(ids[1], 6560, page.clone());
+            let offer = offer(ids[1], 6560, page.clone(), how.share.clone());
             if ch.tx.send(&offer).await.is_err() {
                 continue;
             }
@@ -633,10 +647,10 @@ async fn nonsense_harms_nobody_else() {
             }
             for _ in 0..40 {
                 // Mostly what isn't refused at once, as that ends the session.
-                let right = std::iter::repeat_with(|| any(&rng, &ids).encode().ok());
+                let right = std::iter::repeat_with(|| any(&rng, &ids, &share).encode().ok());
                 let raw = match rng.chance(0.95) {
                     true => right.flatten().next().unwrap(),
-                    false => postcard::to_stdvec(&any(&rng, &ids)).unwrap(),
+                    false => postcard::to_stdvec(&any(&rng, &ids, &share)).unwrap(),
                 };
                 let sent = ch.tx.send(&raw).await.is_ok();
                 let next = tokio::time::timeout(Duration::from_millis(20), ch.rx.recv());

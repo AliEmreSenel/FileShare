@@ -5,7 +5,7 @@
 use fileshare_core::{
     discovery::PeerRecord,
     engine::rules::{End, Said, Says, Waits, Wanted},
-    manifest::{chunk_hash, TransferId},
+    manifest::{chunk_hash, Share, TransferId},
     wire::{Msg, Not, Region, Sharing, Why},
     Identity,
 };
@@ -98,7 +98,10 @@ fn wire() -> Value {
                 id,
                 said,
                 note: Some("golden test bundle".into()),
-                share: Some(TransferId([0x55; 16])),
+                share: Some(Share {
+                    id: TransferId([0x55; 16]),
+                    with: vec![alice.peer_id(), bob.peer_id()],
+                }),
                 pages: 2,
                 page: data.clone(),
             },
@@ -160,7 +163,7 @@ fn wire() -> Value {
                 id,
                 files: 1,
                 bytes: 904,
-                new: vec![0..904],
+                new: vec![0..904, 4096..5000],
             },
         ),
         (
@@ -175,13 +178,13 @@ fn wire() -> Value {
         (
             "SharesHas",
             shares(Sharing::Has {
-                ranges: vec![0..904],
+                ranges: vec![0..904, 4096..5000],
             }),
         ),
         (
             "SharesAsked",
             shares(Sharing::Asked {
-                ranges: vec![4096..5000],
+                ranges: vec![904..4096, 5000..6000],
             }),
         ),
         ("SharesGone", shares(Sharing::Gone)),

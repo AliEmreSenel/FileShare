@@ -816,7 +816,7 @@ impl App {
                             return Action::None;
                         }
                         let dest_dir = PathBuf::from(m.dest_dir.trim());
-                        let mut files = Ranges::from_iter([0..m.transfer.counts.files]);
+                        let mut files = Ranges::from(0..m.transfer.counts.files);
                         m.skip.iter().for_each(|r| files.remove(r));
                         return Action::Accept {
                             id: m.transfer.id,

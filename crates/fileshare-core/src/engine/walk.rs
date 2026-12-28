@@ -286,6 +286,13 @@ pub fn mtime(meta: &Metadata) -> Option<i64> {
     Some(at.as_secs() as i64)
 }
 
+/// Whether it's still what was received, as far as that shows.
+pub fn is_same(is: &Metadata, was: &Entry) -> bool {
+    // Some disks only know every other second.
+    let near = |(a, b): (i64, i64)| a.abs_diff(b) <= 2;
+    is.len() == was.size && mtime(is).zip(was.mtime).is_none_or(near)
+}
+
 pub fn entry(path: String, meta: &Metadata) -> Entry {
     #[cfg(unix)]
     let mode = {

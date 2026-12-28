@@ -318,7 +318,8 @@ impl NodeBuilder {
         let said = Mutex::new(store.load_said());
         for rec in store.load_all()? {
             let id = rec.id;
-            let t = Transfer::restore(rec, &store, &drives);
+            let mut t = Transfer::restore(rec, &store, &drives);
+            t.meets(self.identity.peer_id());
             state.transfers.insert(id, t);
         }
         state.names.sort(&state.peers);
@@ -352,6 +353,7 @@ impl NodeBuilder {
             identity: self.identity,
             cfg: self.cfg,
             changers: self.changers,
+            known: Mutex::default(),
             transports: self.transports,
             suites: self.suites,
             discovery: RwLock::new(self.discovery),
@@ -405,6 +407,7 @@ struct Inner {
     /// Network-change watch: last interface signature, pending probe.
     net: Mutex<NetWatch>,
     networks: watch::Sender<u64>,
+    known: Mutex<give::Known>,
     /// Something may be due before the next tick.
     wake: Notify,
     /// The number of the last [`record`](Node::record).
@@ -496,6 +499,8 @@ struct State {
     /// Ended, by connected peer, and not among the `transfers`: an offer of
     /// one may still be on its way over a slower connection.
     over: HashMap<PeerId, VecDeque<(TransferId, End)>>,
+    /// What's kept for others who are sent the same, by what it's called there.
+    keeps: HashMap<TransferId, shares::Keeps>,
     /// Of those that are over: folders that couldn't be deleted yet, and when to try again.
     left: Vec<Left>,
     left_at: Option<Instant>,
@@ -841,6 +846,7 @@ impl State {
         let swarms = self.transfers.going().filter_map(|t| t.swarm.as_ref());
         let mut all = self.familiar();
         all.extend(swarms.flat_map(|s| s.others()));
+        all.extend(self.keeps.values().flat_map(|k| k.others()));
         all
     }
 
@@ -2456,6 +2462,13 @@ impl Node {
         if away && (!met || !of_use) {
             self.put_off(&mut st, peer);
         }
+        let mut without = HashSet::new();
+        for t in st.transfers.going_mut().filter(|_| away) {
+            if t.swarm.as_ref().is_some_and(|s| s.has(&peer)) {
+                t.leaves(&peer, false);
+                without.insert(t.rec.peer);
+            }
+        }
         let waits = |t: &&Transfer| away && t.rec.peer == peer && t.status() == Status::Active;
         let wait: Vec<_> = st
             .transfers
@@ -2468,6 +2481,7 @@ impl Node {
         tracing::debug!("session {sid} to {peer:?} down: {reason}");
         self.emit(Event::SessionDown { peer, reason });
         self.pump_peer(&peer);
+        without.iter().for_each(|p| self.pump_peer(p));
         // They have no path now.
         wait.iter().for_each(|id| self.emit_update(id));
     }
@@ -2845,6 +2859,8 @@ impl Node {
             for s in st.sessions.values().flatten() {
                 s.speed.lock().unwrap().look(now);
             }
+            let (near, others) = self.share_tick(st, now);
+            steps.extend(others.into_iter().map(|id| (id, Step::Shows)));
             // The others may have what didn't come of the limits.
             let mut give_back = |back: HashMap<PeerId, u64>| -> u64 {
                 for (who, bytes) in &back {
@@ -2899,7 +2915,7 @@ impl Node {
                 let idle = t.load() == 0 && t.regions.is_empty();
                 let asked = !t.inflight.is_empty() || !t.regions.is_empty();
                 let several = theirs.len() > 1 && asked;
-                if limited || idle || several {
+                if limited || idle || several || t.swarm.is_some() {
                     pump.insert(peer);
                 }
             }
@@ -2909,6 +2925,7 @@ impl Node {
             let wants = st.transfers.going().filter(|t| t.wants_connection());
             let wanted: HashSet<PeerId> = wants
                 .map(|t| t.rec.peer)
+                .chain(near)
                 .chain(st.wanted.iter().copied())
                 .collect();
             for p in wanted {

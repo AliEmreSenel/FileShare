@@ -4,6 +4,10 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Range};
 
+/// Of what someone else says, no more separate parts are noted. Who says something else each time
+/// isn't worth more memory, and what isn't noted is only asked for or shown a little worse.
+pub const NOTED: usize = 1 << 17;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "Vec<(u64, u64)>", into = "Vec<(u64, u64)>")]
 pub struct Ranges {
@@ -15,6 +19,12 @@ pub struct Ranges {
 impl From<Vec<(u64, u64)>> for Ranges {
     fn from(all: Vec<(u64, u64)>) -> Self {
         all.into_iter().map(|(from, to)| from..to).collect()
+    }
+}
+
+impl From<Range<u64>> for Ranges {
+    fn from(r: Range<u64>) -> Self {
+        std::iter::once(r).collect()
     }
 }
 
@@ -120,6 +130,21 @@ impl Ranges {
         }
         self.count += new.end - new.start;
         self.all.insert(new.start, new.end);
+    }
+
+    /// Someone else says so.
+    pub fn note(&mut self, new: Range<u64>) {
+        if self.parts() < NOTED || self.has(new.start.saturating_sub(1)) {
+            self.insert(new);
+        }
+    }
+
+    /// Someone else says that it isn't so any more. With too many parts none are left.
+    pub fn unnote(&mut self, r: Range<u64>) {
+        if self.parts() >= NOTED {
+            *self = Self::default();
+        }
+        self.remove(r);
     }
 
     pub fn remove(&mut self, r: Range<u64>) {

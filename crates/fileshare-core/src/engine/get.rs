@@ -36,6 +36,9 @@ pub(super) const SAVE_AFTER: Duration = Duration::from_secs(2);
 /// Up to which file, why, and what to say of it if it's not up to the sender.
 pub type Lack = (u64, Why, Option<String>);
 
+/// Which piece is next: how soon its file is wanted, and where it is.
+pub type Key = (u8, u64);
+
 /// Which files the user wants, and which of them first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
@@ -184,8 +187,10 @@ pub struct Get {
     holds: Ranges,
     /// Pieces that are known and not here. Those to ask for, in order, and how many bytes that is.
     pub pieces: BTreeMap<u64, (Piece, Where)>,
-    pub todo: BTreeSet<(u8, u64)>,
+    pub todo: BTreeSet<Key>,
     pub waiting: u64,
+    /// The first that came to those since this was last looked at, and whether it was all new.
+    pub again: Option<(Key, bool)>,
     /// The first of the pieces with each content, and those that are the same. Unless all are to be
     /// sent.
     same: HashMap<Hash, (u64, Vec<u64>)>,
@@ -249,6 +254,7 @@ impl Get {
         let again = all.iter().filter_map(|(_, at)| self.pieces.get(at));
         let again = again.map(|(p, _)| (self.got.choice.rank(p.file), p.at));
         self.todo = again.collect();
+        self.again = Some(Default::default());
         Ok(())
     }
 
@@ -573,8 +579,17 @@ impl Get {
         if to == Where::Todo {
             self.todo.insert(todo);
             self.waiting += u64::from(piece.len);
+            let new = was == Where::Seeking;
+            let (first, some) = self.again.unwrap_or((todo, new));
+            self.again = Some((first.min(todo), some || new));
         }
         Some(piece)
+    }
+
+    /// Where it is among those to ask for.
+    pub fn key(&self, at: u64) -> Option<Key> {
+        let (piece, _) = self.pieces.get(&at)?;
+        Some((self.got.choice.rank(piece.file), at))
     }
 
     pub fn place(&self, at: u64) -> Option<Where> {
@@ -896,7 +911,7 @@ mod tests {
 
     #[test]
     fn a_folder_has_an_order_if_all_in_it_have_the_same() {
-        let some = |from, to| [from..to].into_iter().collect::<Ranges>();
+        let some = |from, to| Ranges::from(from..to);
         let choice = Choice {
             skip: some(0, 3),
             high: some(3, 5),

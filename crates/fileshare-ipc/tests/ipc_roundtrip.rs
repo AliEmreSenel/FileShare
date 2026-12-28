@@ -512,7 +512,7 @@ async fn transfer_controls_over_ipc() {
 
     a.pause(id).await.unwrap();
     b.accept(id, None, None).await.unwrap();
-    let one = |file| Ranges::from_iter([file..file + 1]);
+    let one = |file| Ranges::from(file..file + 1);
     b.transfers_set_priority(id, one(1), FilePriority::High)
         .await
         .unwrap();
