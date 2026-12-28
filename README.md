@@ -18,17 +18,16 @@ What you get
 - **You see exactly what you receive.** Before you accept, the offer shows
   who it's from and whether you know them, the words to compare with them,
   the files with their sizes, and where they go. You can accept only some
-  files or choose a different folder. (With very many files you see the first
-  ones, and get all or none.) `fsh accept` also shows the sender's fingerprint
-  and each file's BLAKE3 root.
-- **Transfers that survive anything.** The receiver pulls chunks and checks
-  each one against the signed manifest. Progress is written to disk.
-  Transfers resume after network cuts, relay or server restarts, crashes on
-  either side, and days offline, retrying with capped backoff. A tampered
-  chunk is rejected and fetched again.
+  files or choose a different folder, also of millions.
+- **Transfers that survive anything.** The receiver asks for piece by piece and
+  checks each one's hash. Progress is written to disk. Transfers go on after
+  network cuts, relay or server restarts, crashes on either side, and days
+  offline. They wait, and say for what, while a drive is away, there's no room or
+  a file can't be read, and are only over once you say so. A damaged piece is
+  fetched again.
 - **Either side stays in control.** Each side can pause and resume on its
-  own, and either side can cancel. A receiver can also reject the whole
-  offer or individual files.
+  own, and either side can cancel. A receiver can also leave out files, and
+  say which come first.
 - **Groups that share their bandwidth.** Send to several people at once. Those
   who agreed to it pass on what they have to each other, so it takes little
   longer for ten people than for one. Every piece is still checked against
@@ -51,9 +50,10 @@ What you get
   reachable by anyone, and that traffic counts against the holder's quota.
 - **Peer relays.** A device with a reachable port can relay for others
   (`[relay] serve = "auto"`), by default only for peers it issued a pass to.
-  Relays can list themselves in a public directory on the mainline DHT, and
-  devices behind NAT can find relays there that accept them
-  (`find_relays = true`) or use specific ones (`use_relays`).
+  Relays can list themselves in a public directory on the mainline DHT. While
+  none of its servers can be reached, a device behind NAT finds relays there that
+  accept it (always with `find_relays = true`), or uses specific ones
+  (`use_relays`). Whoever runs one sees who sends to whom, but not what.
 - **Modules.** Other ways to send and receive can be added on computers and
   phones, from *Settings → Modules* or with `fsh module install`. They run
   inside FileShare, reach only what you allow them, and show up next to its
@@ -67,7 +67,7 @@ Layout
 
 | Path | What it is |
 | --- | --- |
-| `crates/fileshare-core` | Identities, manifests, crypto suites, transfer engine, state store |
+| `crates/fileshare-core` | Identities, crypto suites, transfer engine, state store |
 | `crates/fileshare-rendezvous` | `/v2/ws` rendezvous protocol, hub (server side) and client (discovery + relay transport) |
 | `crates/fileshare-server` | The server: web app, rendezvous/relay, STUN, TURN |
 | `crates/fileshare-nat` | QUIC transport, ICE-style hole punching, STUN client, TURN client/server, port mapping |

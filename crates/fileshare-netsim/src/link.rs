@@ -80,20 +80,6 @@ impl Default for LinkProfile {
 }
 
 impl LinkProfile {
-    /// Construct a symmetric pair of profiles (forward, reverse).
-    pub fn symmetric(profile: LinkProfile) -> (LinkProfile, LinkProfile) {
-        (profile.clone(), profile)
-    }
-
-    /// Helper for a clean LAN-like link.
-    pub fn lan() -> Self {
-        Self {
-            latency: Duration::from_millis(1),
-            mtu: Some(1500),
-            ..Default::default()
-        }
-    }
-
     /// Helper for a typical WAN link.
     pub fn wan() -> Self {
         Self {

@@ -25,7 +25,7 @@ secure-channel suites and user interfaces.
 
 | Crate | Role |
 | --- | --- |
-| `fileshare-core` | Identities, signed manifests, wire protocol, secure-suite/transport/discovery traits, durable store, resumable transfer engine. No network-specific code beyond TCP and in-memory test transports. |
+| `fileshare-core` | Identities, wire protocol, secure-suite/transport/discovery traits, durable store, resumable transfer engine. No network-specific code beyond TCP and in-memory test transports. |
 | `fileshare-rendezvous` | Rendezvous/relay protocol (docs/RENDEZVOUS.md): shared message types, the server hub (library), and the client: a `Discovery` backend, a relay `Transport`, and a signalling channel used for hole punching and WebRTC. |
 | `fileshare-nat` | NAT traversal: STUN codec, client and server, candidate gathering, UDP hole punching coordinated over rendezvous signalling, UPnP-IGD/NAT-PMP/PCP port mapping, TURN server, and the QUIC transport (`quic://`, `ice://`). |
 | `fileshare-webrtc` | WebRTC data channels, the direct connections browsers have: made by the `webrtc` crate, or by the browser itself. |
@@ -64,16 +64,16 @@ secure-channel suites and user interfaces.
 1. Every session is end-to-end authenticated to a device key. Servers,
    relays, DHTs, and modules that connect or find devices never see
    plaintext or keys.
-2. What the receiver gets is fixed by a manifest signed by the sender's
-   device key. Every chunk is verified before it is written. A relay, a
+2. What the receiver gets is fixed by the list and the hashes that the sender
+   says over such a session. Every piece is checked before it is written. A relay, a
    server or someone else who's sent the same (PROTOCOL.md, "The same for
    several") cannot substitute content or hashes.
 3. Nothing reaches the destination folder unverified. Partial data lives in
    a hidden staging directory and is renamed into place only once complete.
 4. Received paths are sanitised (no traversal, reserved names, or
    case-collisions) and files never overwrite existing ones.
-5. Nothing is accepted without consent, except from whom the user said so:
-   one contact, or all of them. A device must be verified for that, or belong
+5. Nothing is accepted without consent, except from the people the user said
+   so of. A device must be verified for that, or belong
    to a contact of a module that the user lets take files
    ([IPC.md](IPC.md#people)).
 
@@ -81,8 +81,8 @@ Added modules are part of what the user trusts, as far as the user let them
 (MODULES.md):
 
 * One that's allowed `files` sees what is sent and received, and may change
-  whole files before the sender signs them and after the receiver checked
-  them. Between those two, a wrong chunk from it fails the check of 2.
+  whole files before the sender says what's in them and after the receiver
+  checked them. Between those two, a wrong piece from it fails the check of 2.
 * One that moves files to something other than FileShare sees those files.
   How they're protected on the way is up to it.
 * What it signs with the device key can't pass for anything FileShare signs.

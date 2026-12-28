@@ -30,9 +30,10 @@ tamarin() {
   done
   echo "== with a rule missing, it has to find the attack"
   breaks hidden NO_KNOCK a_stranger_learns_who_it_is verified
-  breaks files BARE_SIGNATURES only_what_was_offered_is_accepted falsified
-  breaks files UNCHECKED_CHUNKS what_is_stored_was_sent falsified
+  breaks files UNCHECKED_PIECES what_is_stored_was_sent falsified
+  breaks files ANYONE_NAMED only_who_was_sent_it_is_given_it falsified
   breaks login ANY_NAME nobody_else_gets_in_by_name falsified
+  breaks login BARE_SIGNATURES nobody_else_gets_in_by_name falsified
   breaks handshake UNBOUND_OFFER someone_in_between_makes_it_worse verified
 }
 

@@ -15,7 +15,6 @@ use unicode_security::confusable_detection::skeleton;
 
 /// A file no longer than this is a single piece.
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
-pub const MIN_CHUNK_SIZE: u32 = 4 * 1024;
 pub const MAX_CHUNK_SIZE: u32 = 1024 * 1024;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_COMPONENT_BYTES: usize = 255;

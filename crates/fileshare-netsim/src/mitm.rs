@@ -96,10 +96,6 @@ impl MitmController {
         }
     }
 
-    pub fn set_policy(&self, policy: MitmStreamPolicy) {
-        self.inner.lock().unwrap().policy = policy;
-    }
-
     pub fn set_active(&self, active: bool) {
         self.inner.lock().unwrap().policy.active = active;
     }
@@ -132,10 +128,6 @@ pub struct MitmTransport {
 impl MitmTransport {
     pub fn wrap(inner: Arc<dyn Transport>, ctl: MitmController) -> Arc<Self> {
         Arc::new(Self { inner, ctl })
-    }
-
-    pub fn controller(&self) -> &MitmController {
-        &self.ctl
     }
 }
 

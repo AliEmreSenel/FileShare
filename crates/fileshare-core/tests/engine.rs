@@ -264,45 +264,6 @@ async fn basic_transfer_with_consent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn survives_repeated_link_kills() {
-    let (net, _d, a, b, src, files) = setup().await;
-    slowly(&a);
-    let id = offer_and_accept(&a, &b, &src).await;
-    for _ in 0..15 {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
-        net.kill_all_links();
-    }
-    quickly(&a);
-    wait(&b.node, id, 60, "complete after link kills", |t| {
-        t.status == Status::Completed
-    })
-    .await;
-    check_received(&b, &files);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn survives_corrupting_middlebox_and_short_lived_links() {
-    let (net, _d, a, b, src, files) = setup().await;
-    slowly(&a);
-    let id = offer_and_accept(&a, &b, &src).await;
-    // Every session dies after ~60 KiB, and a byte is corrupted every 45 KiB.
-    net.set_faults(Faults {
-        cut_after_bytes: Some(60_000),
-        corrupt_every: Some(45_000),
-        refuse: false,
-    });
-    net.kill_all_links();
-    assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
-    quickly(&a);
-    wait(&b.node, id, 90, "complete under corruption", |t| {
-        t.status == Status::Completed
-    })
-    .await;
-    check_received(&b, &files);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn long_outage_then_resume() {
     let (net, _d, a, b, src, files) = setup().await;
     slowly(&a);

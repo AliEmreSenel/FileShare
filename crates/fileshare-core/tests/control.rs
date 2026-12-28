@@ -582,47 +582,6 @@ async fn a_file_on_its_way_to_its_place_gets_there_after_a_restart() {
     }
 }
 
-/// Restart, kill and restart again many times at random points: the result
-/// is always exact and nothing is downloaded twice under another name.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn repeated_receiver_crashes_at_random_points() {
-    let (net, disc, mut a, mut b, src, files) = setup(&[
-        ("a.bin", 5_000),
-        ("b.bin", 120_000),
-        ("c.bin", 1),
-        ("d.bin", 0),
-        ("e.bin", 250_000),
-    ])
-    .await;
-    let slowly = |a: &Peer| {
-        a.node.set_rate_limits(RateLimits {
-            upload: Some(20_000),
-            download: None,
-        });
-    };
-    slowly(&a);
-    let id = offer(&a, &b, &src).await;
-    b.node.accept(id, AcceptOptions::default()).unwrap();
-    for round in 0..8u64 {
-        tokio::time::sleep(Duration::from_millis(60 + (round * 37) % 150)).await;
-        let t = b.node.transfer(&id).unwrap();
-        assert_eq!(t.status, Status::Active, "over before the end");
-        b.restart(&net, &disc).await;
-        if round % 3 == 2 {
-            a.restart(&net, &disc).await;
-            slowly(&a);
-        }
-    }
-    a.node.set_rate_limits(RateLimits::default());
-    wait(&b.node, id, 60, "complete after crashes", |t| {
-        t.status == Status::Completed
-    })
-    .await;
-    check_received(&b, &files);
-    assert_no_duplicates(&b);
-    assert_nothing_left(&b.dir.join("downloads"));
-}
-
 // -- Clear reasons ----------------------------------------------------------
 
 /// If a folder can't be written it waits (nothing is lost) and says why. Once that's

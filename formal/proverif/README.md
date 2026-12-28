@@ -1,6 +1,6 @@
 # ProVerif Models for FileShare v2
 
-These models formalize the FileShare v2 cryptographic handshake, PAKE pairing, and signed manifest / chunk verification protocols specified in [docs/PROTOCOL.md](../../docs/PROTOCOL.md) and implemented in [`crates/fileshare-core`](../../crates/fileshare-core/src/).
+These models formalize the FileShare v2 cryptographic handshake and PAKE pairing protocols specified in [docs/PROTOCOL.md](../../docs/PROTOCOL.md) and implemented in [`crates/fileshare-core`](../../crates/fileshare-core/src/).
 
 Verified with **ProVerif 2.05**.
 
@@ -53,18 +53,3 @@ proverif formal/proverif/handshake_pake_xxpsk3.pv
 - `not attacker(sec_pake_ri[])` — **true** (payload/session-key secrecy)
 - `inj-event(RespPakeAccepted(i, r, np, h)) ==> inj-event(InitPakeSentMsg3(i, r, np, h))` — **true** (Eve cannot authenticate to Responder; injective agreement bound to nameplate + handshake hash)
 - `inj-event(InitPakeFinished(i, r, np, h)) ==> inj-event(RespPakeAccepted(i, r, np, h))` — **true** (Eve cannot impersonate Responder to Initiator; key confirmation verified)
-
-### 4. `signed_manifest.pv`
-Models end-to-end file transfer over an untrusted relay/server: Noise XX channel establishment, `SignedManifest` creation/verification (binding `transfer_id`, `sender`, `recipient`, and `file_root`), `Hashes` verification against `file_root`, and `Chunk` verification against `chunk_hash`.
-
-**Assumptions:**
-- The relay/rendezvous server is malicious (`net` is attacker-controlled and `sk_server` is leaked to the attacker).
-- Models sender `A`, intended recipient `B`, and a third honest peer `C`, testing both hash/content substitution ("server changes hashes") and recipient redirection.
-
-**Commands & Results:**
-```bash
-proverif formal/proverif/signed_manifest.pv
-```
-- `not attacker(secret_chunk[])` — **true** (relay/server learns neither file contents nor keys)
-- `event(ReceiverAcceptedManifest(s, r, tid, root)) ==> event(SenderSignedManifest(s, r, tid, root))` — **true** (server/relay cannot forge manifests, alter roots, or redirect to `C`)
-- `inj-event(ReceiverAcceptedChunk(s, r, tid, root, data)) ==> inj-event(SenderOfferedChunk(s, r, tid, root, data))` — **true** (server/relay cannot substitute chunk hashes or file bytes)

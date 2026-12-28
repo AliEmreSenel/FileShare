@@ -363,10 +363,6 @@ impl Get {
         self.holds.count() - skipped.sum::<u64>()
     }
 
-    pub fn is_held(&self, file: u64) -> bool {
-        self.holds.has(file)
-    }
-
     /// Go on without those that can't be had.
     pub fn leave_held(&mut self, list: &List) -> Result<()> {
         let all = std::mem::take(&mut self.holds);

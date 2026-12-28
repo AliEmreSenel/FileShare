@@ -41,9 +41,10 @@ rule Module_signs:
   -->
   [ Out(sign(<'fileshare module', id, data>, ~sk)) ]
 
-/* The same key signs manifests and more, all with a start of their own. */
+/* The same key signs records of where the device is, and more, all with a start
+   of their own. */
 rule FileShare_signs_something_else:
-  [ !Key(~sk), In(data) ] --> [ Out(sign(<'fileshare v2 manifest', data>, ~sk)) ]
+  [ !Key(~sk), In(data) ] --> [ Out(sign(<'fileshare v2 peer record', data>, ~sk)) ]
 
 /* Each offers both suites, and first the one that's fast for it: AES where the
    processor does it. A responder that's quick at AES too takes the first it

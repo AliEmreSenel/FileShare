@@ -462,7 +462,7 @@ In Rust that's one trait, `core::engine::change::Changer`, returned by
   ones after the transfer.
 - **On the way** (`pack`): it gets each chunk before it's sent, and the same
   module on the other device undoes it. FileShare checks what comes out
-  against the signed list of files, so a mistake ends the transfer rather
+  against what the sender said of it, so a mistake makes the transfer wait rather
   than damaging a file. Modules take turns by their `order`: FileShare's
   compression is 0, and what encrypts comes after it.
 - **After receiving** (`finish`): it may change the files that arrived, or

@@ -16,19 +16,24 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | --- | --- | --- |
 | `status` | – | `{peer_id, fingerprint, name, listen: [addr], discovery: [name], version, folder, metered, pause_on_metered, limits}`; `folder` is where its key, contacts and transfers are |
 | `subscribe` | – | `true`; events stream on this connection from now on |
-| `transfers.list` | – | `[TransferSummary]`. Here and in events, `files` are only the first 100 if there are more: then `short` (`{files, done, failed}`) says how many there are, are there by now, and couldn't be sent |
-| `transfers.get` | `{id}` | `TransferSummary` with all its files |
+| `transfers.list` | – | `[TransferSummary]`. Here and in events, `files` are only the first 100 if there are more. `counts` (`{files, done, without}`) says how many are wanted, are there by now, and don't come |
+| `transfers.get` | `{id}` | `TransferSummary` |
+| `transfers.files` | `{id, from?, most?}` | `[FileSummary]`: up to `most` (1000) of its files, from this number on |
+| `transfers.browse` | `{id, folder?, from?, most?}` | `[{name, from, files, priority, size, bytes_done, missing?, file?}]`: what's in one of its folders, or outermost. `from` and `files` say which files that is |
+| `transfers.brought` | `{path}` | `TransferSummary` of the transfer that the file at this place came with, or `null` |
+| `transfers.picked` | – | `[path]`: all that was picked for what isn't complete yet. It may be read again |
 | `transfers.map` | `{id}` | `TransferMap` (the transfer as one bar of cells) |
 | `transfers.set_limit` | `{id, limit?}` | `true`; bytes/s for this transfer, absent or 0 lifts it |
-| `transfers.set_priority` | `{id, files: [u32], priority}` | `true`; `"high"`, `"normal"`, `"low"` or `"skip"` |
+| `transfers.set_priority` | `{id, files: [[from, to]], priority}` | `true`; `"high"`, `"normal"`, `"low"` or `"skip"`. `files` are ranges of numbers, without the last one |
 | `transfers.allow_metered` | `{id, allow}` | `true`; lets one transfer use a metered network |
 | `activity.get` | `{seconds?}` | `ActivitySnapshot` (network and disk rates) |
 | `send` | `{to: peer id, handle, name, code or link, paths: [abs path], message?, modules?: [id], share?}` | `{id}`; `modules` are those that may change what's sent, instead of the ones that always do. `share` (`{id, with}`) is for those who are sent the same: [`groups.send`](#groups) sets it |
-| `accept` | `{id, files?: [u32], dest_dir?}` | `true` |
-| `reject` | `{id, reason?}` | `true` |
+| `accept` | `{id, files?: [[from, to]], dest_dir?}` | `true`; only these files, or all |
+| `reject` | `{id}` | `true` |
 | `pause` / `resume` | `{id}` | `true` |
-| `retry` | `{id}` | `true`; one that was declined or cancelled is sent again as a new one, with what was picked then |
-| `cancel` | `{id, reason?}` | `true` |
+| `retry` | `{id}` | `{id}` of a new transfer: what one that's over has sent is sent once more. Of one that isn't, the files that were changed since are sent as they are now |
+| `finish_without` | `{id}` | `true`; goes on without the files that can't be had |
+| `cancel` | `{id, delete?}` | `true`; `delete`: files that are complete already, too |
 | `remove` | `{id}` | `true` |
 | `peers.list` | – | `[PeerEntry]` (includes blocked devices, `blocked: true`). `added: false` are those the user has done nothing about: they only connected, or offered something that wasn't taken. A `name` ends with the start of the ID in brackets if someone the user is surer of is called the same |
 | `peers.update` | `{peer, name?, verified?, auto_accept?, asks?, dest_dir?, limits?}` | `true`. `auto_accept: true` needs a verified device (`InvalidParams` otherwise), `asks` is never to accept without asking; `verified: false` turns the one off and the other on. Both are what was said about this device alone: [`people.list`](#people) tells whose files are taken in the end, and `people.accept` changes that |
@@ -46,33 +51,32 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 | `shutdown` | – | `true` |
 
 Events (`params` of `"event"` notifications) are `offer_received`,
-`transfer_updated`, `transfer_removed` (`{id}`), `progress`, `hashing`, `file_completed`, `session_up`,
+`transfer_updated`, `transfer_removed` (`{id}`), `progress`, `file_completed`, `session_up`,
 `session_down`, `peer_updated`, `groups_changed` (ask for `groups.list` again), `warning`, `code_used` (`{nameplate, peer}`:
 someone paired with our code, which is now withdrawn) and `code_burned`
-(`{nameplate}`: three wrong tries disabled it). `hashing` (`{id, hashing}`) is
-how far `preparing` or `checking_progress` of that transfer is by now. `missed`
+(`{nameplate}`: three wrong tries disabled it). `missed`
 means that there was more to say than this client has read: it asks for the lists
 again.
 
 An answer and an event can overtake each other. `TransferSummary.as_of` says when
 it was so, and `transfer_removed` too: what's greater is later.
 
-`TransferSummary.remote_pause` says why the other side paused:
-`"user"`, `"metered"`, `"cant_save"` (or, if it's the sender, it can't read
-the files for the moment) or `"failed"` (it failed there and continues if they
-retry it).
+`TransferSummary.status` is `{"state": …}`: `offered`, `awaiting_decision`,
+`active`, and once it's over `completed`, `rejected` or `cancelled`. While it isn't,
+`waits` says why it doesn't go on, if it doesn't: `[{mine, reason, text}]`, with
+`mine` for this device and not the other one, and a `text` for people to read.
+`reason` is `paused` by its user, or something that ends by itself once it's put
+right: `metered`, `place` (the folder can't be used), `full`, `files` (all else is
+there, but some can't be had), `changed` (the same, as some were changed since: see
+`retry` and `finish_without`) or `module`. No transfer ever fails.
 
-What a transfer waits for on this side is in `paused_reason`, for its user to
-read: a drive or files that aren't there, no space. It goes on by itself once
-that's over, or with `resume` without them. That's also so while it's `preparing`.
-For a file that comes after all others, since something is wrong with it, `waits`
-says what. `unheard` means that nobody has been asked yet: the other device may be
-off.
+A file that can't be had right now says why in `waits`, and one that doesn't come at
+all in `failed`. `listing` is there while the sender still looks which files there
+are. `unheard` means that nobody has been asked yet: the other device may be off.
 
 `shared` is there if several were sent the same: its `id` is the same for all of
 these transfers. To the receiver it says how many `others` can pass on what they
-have, how many of them are `here`, and how many bytes were `got` from them and
-`given` to them.
+have, and how many of them are `here`.
 
 ### Reconnecting
 
@@ -171,7 +175,7 @@ only where the module can `pause`; speed limits and choosing files don't.
 
 | method | params | result |
 | --- | --- | --- |
-| `module.list` | – | `[{id, type, name, version, description, homepage?, interface, capabilities, needs, uses, service?, built_in, on, view, helper, trusted, folders, always, from, newer}]`: all there are, by type. `view` is what it shows now. `helper` is its part outside FileShare: `null`, or `{says, script, installed, busy, note}`. What follows that is what the user chose, which FileShare's own parts don't have; `from` is the link it came from, and `newer` a version there that wasn't installed by itself |
+| `module.list` | – | `[{id, type, name, version, description, homepage?, interface, capabilities, needs, uses, service?, built_in, on, setting, view, helper, trusted, folders, always, update, from, newer}]`: all there are, by type. `setting` is the key of a built-in one's switch, if it has one. `view` is what it shows now. `helper` is its part outside FileShare: `null`, or `{says, script, installed, busy, note}`. What follows that is what the user chose, which FileShare's own parts don't have; `from` is the link it came from, and `newer` a version there that wasn't installed by itself |
 | `module.interface` | – | `{version, types, capabilities, needs, functions}`: the interface between FileShare and its modules |
 | `module.act` | `{id, action, on?, text?}` | `null`; use one of its actions |
 | `module.call` | `{id, method, params?}` | whatever the module's own method answers. If it's starting, this waits |

@@ -47,9 +47,11 @@ taken to be unbreakable.
 
 `tamarin/files.spthy`, files after that:
 
-* A device accepts only what the sender signed, for this very device.
-* What it stores is what was sent, whatever modules on either side do to
-  chunks on their way, undo, or say they had already.
+* What a device stores is what was sent to it, whatever modules on either side do
+  to pieces on their way, undo, or say they had already, and whatever others who
+  are sent the same pass on.
+* Nobody is given anything by those others who wasn't sent it too, unless one who
+  was tells them what it's called.
 
 `tamarin/login.spthy`, logging in at servers, of which the attacker runs some:
 
@@ -58,8 +60,8 @@ taken to be unbreakable.
 
 `check.sh` also drops one rule at a time from the models and expects Tamarin to
 find the attack: a device that says who it is to whoever connects, modules'
-signatures without a start of their own, chunks that
-aren't checked, a server that believes what it's told that it's called, and a
+signatures without a start of their own, pieces that
+aren't checked, someone who's only named by the sender, a server that believes what it's told that it's called, and a
 handshake that doesn't cover the offer of suites. The last two were so once.
 
 ## Pairing with a code: ProVerif
@@ -72,7 +74,7 @@ a pairing code. The checks don't run them.
 * That the Tamarin and ProVerif models are what the code does. They're written
   by hand from `docs/PROTOCOL.md`.
 * WebAssembly's own walls (wasmtime), the system, and the cryptography.
-* What modules do to whole files before they're signed and after they're
+* What modules do to whole files before they're sent and after they're
   checked, and anything one with `disk`, `programs`, `administrator` or full
   trust does. The user trusts them with it.
 * What a module that can `receive` reads in the folder for received files. The

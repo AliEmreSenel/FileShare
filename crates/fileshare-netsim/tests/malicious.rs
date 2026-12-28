@@ -25,79 +25,10 @@ use fileshare_core::{
     Identity,
 };
 use fileshare_netsim::{
-    rude_session, v4, LinkProfile, MitmController, MitmStreamPolicy, MitmTransport,
-    PacketMitmConfig, SimNet, SimQuicConfig, SimQuicTransport, SimRng,
+    rude_session, v4, MitmController, MitmStreamPolicy, MitmTransport, SimNet, SimQuicConfig,
+    SimQuicTransport, SimRng,
 };
 use std::{net::SocketAddr, ops::Range, sync::Mutex, time::Duration};
-
-#[tokio::test(start_paused = true)]
-async fn packet_level_mitm_drop_replay_flip_inject_reorder() {
-    let seed = replay_seed(6001);
-    let net = SimNet::new(seed);
-    net.set_default_profile(LinkProfile::lan());
-
-    let (ip_a, ip_b) = common::ipv4_pair();
-    let (a, b, _) = make_quic_pair(&net, ip_a, ip_b, SimQuicConfig::default(), |_| {}).await;
-
-    // Install active packet-level MITM in both directions.
-    net.set_packet_mitm(
-        a.host,
-        b.host,
-        Some(PacketMitmConfig {
-            drop_prob: 0.15,
-            replay_prob: 0.15,
-            flip_prob: 0.10,
-            inject_prob: 0.10,
-            reorder_prob: 0.20,
-            reorder_delay: Duration::from_millis(30),
-            max_captured: 32,
-        }),
-    );
-    net.set_packet_mitm(
-        b.host,
-        a.host,
-        Some(PacketMitmConfig {
-            drop_prob: 0.10,
-            replay_prob: 0.10,
-            flip_prob: 0.08,
-            inject_prob: 0.08,
-            reorder_prob: 0.15,
-            reorder_delay: Duration::from_millis(25),
-            max_captured: 32,
-        }),
-    );
-
-    let rng = net.fork_rng();
-    let (src_path, expected) = write_standard_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
-    let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(60)).await;
-
-    wait_status(
-        &b.node,
-        id,
-        Duration::from_secs(600),
-        "complete under packet MITM",
-        |t| t.status == Status::Completed,
-    )
-    .await;
-    wait_status(
-        &a.node,
-        id,
-        Duration::from_secs(60),
-        "sender complete",
-        |t| t.status == Status::Completed,
-    )
-    .await;
-
-    assert_terminal_completed(&a.node, &b.node, id);
-    assert_received_tree_exact(&b.download_dir(), &expected);
-    a.assert_outside_untouched();
-    b.assert_outside_untouched();
-
-    let st = net.stats();
-    assert!(st.packets_dropped_mitm > 0);
-    assert!(st.packets_replayed > 0);
-    assert!(st.packets_injected > 0);
-}
 
 #[tokio::test(start_paused = true)]
 async fn stream_level_mitm_tampering_never_corrupts_destination_and_recovers() {

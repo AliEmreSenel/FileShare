@@ -1,17 +1,19 @@
 use fileshare_core::{
     crypto::noise,
     discovery::{PeerRecord, SignedPeerRecord},
-    manifest::{chunk_hash, root, FileEntry, Manifest, TransferId, DEFAULT_CHUNK_SIZE},
+    engine::{
+        list::{Entry, List},
+        rules::{Deal, End},
+    },
+    manifest::{chunk_hash, Share, TransferId},
     transport::Address,
-    wire::{ChunkRange, Control, ErrorCode, Msg, OfferReply, Role},
+    wire::{Msg, Not, Region, Sharing, Why},
     Identity, PROTOCOL_VERSION,
 };
 use fileshare_nat::stun::codec::{
     Builder, Class, Integrity, BINDING, CHANGE_REQUEST, XOR_MAPPED_ADDRESS,
 };
-use fileshare_rendezvous::proto::{
-    encode_relay_frame, B64Bytes, ClientMsg, Limits, ServerMsg,
-};
+use fileshare_rendezvous::proto::{encode_relay_frame, B64Bytes, ClientMsg, Limits, ServerMsg};
 use std::{fs, path::Path};
 
 fn write_seed(dir: &Path, name: &str, bytes: &[u8]) {
@@ -24,163 +26,163 @@ fn main() {
     let sender = Identity::from_seed([0x11; 32]);
     let recipient = Identity::from_seed([0x22; 32]);
 
-    // 1. SignedManifest & Manifest seeds
-    let manifest = Manifest {
-        version: PROTOCOL_VERSION,
-        transfer_id: TransferId([0xaa; 16]),
-        sender: sender.peer_id(),
-        recipient: Some(recipient.peer_id()),
-        created_at: 1_700_000_000,
-        chunk_size: DEFAULT_CHUNK_SIZE,
-        files: vec![
-            FileEntry {
-                path: "docs/readme.txt".into(),
-                size: 11,
-                root: root(PROTOCOL_VERSION, DEFAULT_CHUNK_SIZE, 11, &[(11, chunk_hash(b"hello world"))]),
-                mode: Some(0o644),
-                mtime: Some(1_700_000_000),
-                mime: Some("text/plain".into()),
-            },
-            FileEntry {
-                path: "empty.bin".into(),
-                size: 0,
-                root: root(PROTOCOL_VERSION, DEFAULT_CHUNK_SIZE, 0, &[]),
-                mode: None,
-                mtime: None,
-                mime: None,
-            },
-        ],
-        message: Some("seed transfer".into()),
-    };
-    let signed_manifest = manifest.sign(&sender).expect("sign manifest");
-    write_seed(
-        &corpus_root.join("manifest_verify"),
-        "signed_manifest.bin",
-        &postcard::to_stdvec(&signed_manifest).unwrap(),
-    );
-    write_seed(
-        &corpus_root.join("manifest_verify"),
-        "raw_manifest.bin",
-        &signed_manifest.bytes,
-    );
+    // 1. A page of a list of files
+    let at = std::env::temp_dir().join("fileshare-gen-corpus");
+    let mut list = List::new(at).expect("a file");
+    for (path, size) in [("docs/readme.txt", 11), ("empty.bin", 0)] {
+        let entry = Entry {
+            path: path.into(),
+            size,
+            mtime: Some(1_700_000_000),
+            mode: Some(0o644),
+        };
+        list.push(entry).unwrap();
+    }
+    list.save().unwrap();
+    let page = list.raw(0).unwrap().unwrap();
+    write_seed(&corpus_root.join("file_list"), "page.bin", &page);
 
     // 2. wire::Msg seeds
+    let id = TransferId([0xaa; 16]);
+    let hash = chunk_hash(b"hello world");
+    let of = Region {
+        files: 0..2,
+        bytes: 0..11,
+    };
+    let not = vec![Not {
+        files: 1..2,
+        why: Why::Away,
+        said: 1,
+    }];
+    let said = Deal::give().mine;
+    let share = Share {
+        id,
+        with: vec![recipient.peer_id()],
+    };
+    let shares = |what| Msg::Shares { id, what };
     let wire_msgs = vec![
         (
             "hello.bin",
             Msg::Hello {
                 version: PROTOCOL_VERSION,
-                agent: "fileshare/0.2.0".into(),
-                features: vec!["resume".into(), "pause".into()],
+                agent: "fileshare/0.3.0".into(),
+                features: vec!["pack:zstd=".into()],
             },
         ),
         (
             "offer.bin",
             Msg::Offer {
-                manifest: signed_manifest.clone(),
+                id,
+                said,
+                note: Some("seed".into()),
+                share: Some(share),
+                pages: 1,
+                page: page.clone(),
             },
         ),
         (
-            "offer_accept.bin",
-            Msg::OfferReply {
-                id: TransferId([0xaa; 16]),
-                reply: OfferReply::Accept { files: vec![0, 1] },
+            "say.bin",
+            Msg::Say {
+                id,
+                said: Deal::take(said).unwrap().mine,
+                heard: 1,
             },
         ),
         (
-            "offer_reject.bin",
-            Msg::OfferReply {
-                id: TransferId([0xaa; 16]),
-                reply: OfferReply::Reject {
-                    reason: "declined".into(),
-                },
+            "over.bin",
+            Msg::Over {
+                id,
+                how: Some(End::Cancelled),
+            },
+        ),
+        ("get_list.bin", Msg::GetList { id, page: 0 }),
+        (
+            "list.bin",
+            Msg::List {
+                id,
+                page: 0,
+                data: page,
+            },
+        ),
+        ("get_cuts.bin", Msg::GetCuts { id, of: of.clone() }),
+        (
+            "cuts.bin",
+            Msg::Cuts {
+                id,
+                of,
+                cuts: vec![(11, hash)],
+                not: not.clone(),
             },
         ),
         (
-            "offer_pending.bin",
-            Msg::OfferReply {
-                id: TransferId([0xaa; 16]),
-                reply: OfferReply::Pending,
+            "get.bin",
+            Msg::Get {
+                id,
+                what: vec![(0, 11)],
             },
         ),
         (
-            "get_hashes.bin",
-            Msg::GetHashes {
-                id: TransferId([0xaa; 16]),
-                file: 0,
-                start: 0,
-                count: 16,
-            },
-        ),
-        (
-            "hashes.bin",
-            Msg::Hashes {
-                id: TransferId([0xaa; 16]),
-                file: 0,
-                start: 0,
-                hashes: vec![chunk_hash(b"hello world")],
-            },
-        ),
-        (
-            "request.bin",
-            Msg::Request {
-                id: TransferId([0xaa; 16]),
-                file: 0,
-                ranges: vec![ChunkRange { start: 0, count: 4 }],
-            },
-        ),
-        (
-            "chunk.bin",
-            Msg::Chunk {
-                id: TransferId([0xaa; 16]),
-                file: 0,
-                index: 0,
+            "pieces.bin",
+            Msg::Pieces {
+                id,
+                what: vec![(0, 11)],
+                by: vec!["zstd".into()],
                 data: b"hello world".to_vec(),
             },
         ),
         (
-            "control_pause.bin",
-            Msg::Control {
-                id: TransferId([0xaa; 16]),
-                control: Control::Pause,
+            "without.bin",
+            Msg::Without {
+                id,
+                what: vec![(0, 11)],
+                not,
             },
         ),
         (
-            "control_resume.bin",
-            Msg::Control {
-                id: TransferId([0xaa; 16]),
-                control: Control::Resume,
+            "got.bin",
+            Msg::Got {
+                id,
+                files: 1,
+                bytes: 11,
+                new: vec![0..11],
             },
         ),
         (
-            "control_cancel.bin",
-            Msg::Control {
-                id: TransferId([0xaa; 16]),
-                control: Control::Cancel {
-                    reason: "cancelled".into(),
-                },
-            },
+            "turn.bin",
+            shares(Sharing::Turn {
+                nth: 0,
+                of: 2,
+                near: vec![recipient.peer_id()],
+            }),
+        ),
+        ("here.bin", shares(Sharing::Here { new: true })),
+        (
+            "has.bin",
+            shares(Sharing::Has {
+                ranges: vec![0..11],
+            }),
         ),
         (
-            "resume.bin",
-            Msg::Resume {
-                id: TransferId([0xaa; 16]),
-                role: Role::Receiver,
-                manifest_digest: signed_manifest.digest(),
-                paused: false,
-            },
+            "asked.bin",
+            shares(Sharing::Asked {
+                ranges: vec![0..11],
+            }),
         ),
-        ("done.bin", Msg::Done { id: TransferId([0xaa; 16]) }),
-        (
-            "error.bin",
-            Msg::Error {
-                id: Some(TransferId([0xaa; 16])),
-                code: ErrorCode::SourceChanged,
-                message: "changed".into(),
-            },
-        ),
+        ("gone.bin", shares(Sharing::Gone)),
         ("ping.bin", Msg::Ping { n: 42 }),
         ("pong.bin", Msg::Pong { n: 42 }),
+        (
+            "profile.bin",
+            Msg::Profile {
+                name: Some("Alice".into()),
+            },
+        ),
+        (
+            "signal.bin",
+            Msg::Signal {
+                data: b"{}".to_vec(),
+            },
+        ),
     ];
     for (name, msg) in wire_msgs {
         write_seed(
@@ -210,7 +212,11 @@ fn main() {
     );
     let mut raw_pair = signed_record.sig.clone();
     raw_pair.extend_from_slice(&signed_record.bytes);
-    write_seed(&corpus_root.join("peer_record_verify"), "raw_sig_bytes.bin", &raw_pair);
+    write_seed(
+        &corpus_root.join("peer_record_verify"),
+        "raw_sig_bytes.bin",
+        &raw_pair,
+    );
 
     // 4. crypto Preamble seeds (exact wire encoding from crypto::connect)
     let encode_preamble = |suites: &[&str], pake: bool, nameplate: &str| -> Vec<u8> {
@@ -298,6 +304,7 @@ fn main() {
                 nonce: B64Bytes(vec![0x77; 32]),
                 server: sender.peer_id(),
                 limits: Limits::default(),
+                login: 1,
             },
         ),
         (
@@ -330,12 +337,20 @@ fn main() {
     b_ok.address(XOR_MAPPED_ADDRESS, "198.51.100.42:54321".parse().unwrap())
         .unwrap();
     b_ok.sign(Integrity::Sha256, b"fileshare-fuzz-key").unwrap();
-    write_seed(&stun_dir, "binding_ok_sha256.bin", &b_ok.finish(true).unwrap());
+    write_seed(
+        &stun_dir,
+        "binding_ok_sha256.bin",
+        &b_ok.finish(true).unwrap(),
+    );
 
     let mut b_err = Builder::new(Class::Error, BINDING, tid).unwrap();
     b_err.error(420, "Unknown Attribute").unwrap();
     b_err.sign(Integrity::Sha1, b"fileshare-fuzz-key").unwrap();
-    write_seed(&stun_dir, "binding_err_sha1.bin", &b_err.finish(false).unwrap());
+    write_seed(
+        &stun_dir,
+        "binding_err_sha1.bin",
+        &b_err.finish(false).unwrap(),
+    );
 
     let mut b_v6 = Builder::new(Class::Success, BINDING, tid).unwrap();
     b_v6.address(XOR_MAPPED_ADDRESS, "[2001:db8::1]:3478".parse().unwrap())

@@ -22,10 +22,15 @@ rule Key_stolen:
 
 /* The same key signs what modules want, handshakes and more, all with a start
    of their own. */
+#ifdef BARE_SIGNATURES
+rule It_signs_something_else:
+  [ !Key(~sk), In(data) ] --> [ Out(sign(data, ~sk)) ]
+#else
 rule It_signs_something_else:
   [ !Key(~sk), In(<id, data>) ]
   -->
   [ Out(sign(<'fileshare module', id, data>, ~sk)) ]
+#endif
 
 /* Honest servers. One knows its name, which leads to nobody else, and a relay
    on somebody's device only knows its key. */

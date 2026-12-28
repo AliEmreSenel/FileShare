@@ -7,7 +7,7 @@ Standalone `cargo-fuzz` (libFuzzer) package — intentionally excluded from the 
 | Target | Crate / API | Properties Checked |
 | --- | --- | --- |
 | `wire_msg` | `fileshare_core::wire::Msg::decode` | No panics or unbounded allocations on arbitrary bytes; decoded messages re-encode and roundtrip identically. |
-| `manifest_verify` | `fileshare_core::manifest::{SignedManifest::verify, Manifest::validate}` | No panics on untrusted `SignedManifest` or `Manifest` postcard inputs; verified manifests re-validate cleanly. |
+| `file_list` | `fileshare_core::engine::list::List::add` | No panics on a page of a list of files from someone else. What is taken stays inside the folder, in order and without gaps, and can be read again. |
 | `peer_record_verify` | `fileshare_core::discovery::SignedPeerRecord::verify` | No panics on untrusted postcard `SignedPeerRecord` or raw `(sig \|\| bytes)` inputs; bounds and expiry checks hold. |
 | `crypto_preamble` | `fileshare_core::crypto::{accept, PakeCode::parse}` | Drives `crypto::accept` over an in-memory `AsyncRead + AsyncWrite` stream with both PAKE and non-PAKE policies; asserts suite-count and length invariants (`1..=16` suites, `<= 255`-byte strings). |
 | `rendezvous_proto` | `fileshare_rendezvous::proto::{ClientMsg::decode_json, ServerMsg::decode_json, decode_relay_frame}` | No panics on arbitrary JSON text frames or binary `u32be chan \| payload` relay frames; valid messages roundtrip identically. |
@@ -18,9 +18,6 @@ Standalone `cargo-fuzz` (libFuzzer) package — intentionally excluded from the 
 All initial seed corpora in `fuzz/corpus/<target>/` are generated from genuine encodings produced by `fileshare-core`, `fileshare-rendezvous`, and `fileshare-nat` via:
 
 ```bash
-export TMPDIR=/mnt/data/fs-scratch/tmp-formal
-export CARGO_BUILD_JOBS=3
-export CARGO_TARGET_DIR=/mnt/data/cargo-target/fs-formal
 cargo run --manifest-path fuzz/Cargo.toml --bin gen_corpus
 ```
 
@@ -29,11 +26,7 @@ cargo run --manifest-path fuzz/Cargo.toml --bin gen_corpus
 Run each target with `-j1`, a 1 GiB RSS cap, and at least 300 seconds (5 minutes):
 
 ```bash
-export TMPDIR=/mnt/data/fs-scratch/tmp-formal
-export CARGO_BUILD_JOBS=3
-export CARGO_TARGET_DIR=/mnt/data/cargo-target/fs-formal
-
-for t in wire_msg manifest_verify peer_record_verify crypto_preamble rendezvous_proto stun_codec; do
+for t in wire_msg file_list peer_record_verify crypto_preamble rendezvous_proto stun_codec; do
   (cd fuzz && cargo +nightly fuzz run "$t" "corpus/$t" -- -j1 -rss_limit_mb=1024 -max_total_time=300)
 done
 ```

@@ -34,9 +34,10 @@ prologue. A man in the middle who removes a suite from the offer, changes
 the reply or clears the flag then makes the handshake fail instead of
 silently downgrading it (the attack the ProVerif model in
 `formal/proverif/handshake_noise_xx.pv` found). Initiators always set it.
-Responders still accept an initiator without it, so older senders keep
-working, but an initiator that sets it needs a responder that knows it:
-devices from before the change can't be dialled by newer ones.
+
+Devices with version 0.2 have other suites. Who calls offers one of these last,
+only to find out from `Hello` that the other device is that old, and to tell the
+user. Who's called by such a device refuses it.
 
 ## Noise suites
 
@@ -95,44 +96,35 @@ per direction, and any AEAD failure closes the session.
 
 ## Messages
 
-Messages are postcard-encoded `wire::Msg`: Hello, Offer, OfferReply,
-GetHashes, Hashes, Request, Chunk, Control, Resume, Done, Error, Ping,
-Pong, FileFailed, Profile, ChunkZ, Have, GetChunkMap, ChunkMap, Packed,
-Signal, Later, Several and Shares.
+Messages are postcard-encoded `wire::Msg`. Each side begins with
+`Hello { version, agent, features }`. If the version isn't its own (5), a device
+says to its user which of the two has to be updated, and hangs up.
+
+| message | from | |
+| --- | --- | --- |
+| `Offer { id, said, note, share, pages, page }` | sender | Here are files for you. `page` is the first of the `pages` that their list has |
+| `Say { id, said, heard }` | both | Everything I say about this transfer now, and the number of what I heard from you last |
+| `Over { id, how }` | both | I don't have it (any more), and how it ended if I know |
+| `GetList`, `List { id, page, data }` | receiver, sender | Another page of the list |
+| `GetCuts { id, of }`, `Cuts { id, of, cuts, not }` | receiver, sender | What are these files, or this part of a large one, made of? The length and hash of each piece, and which files can't be had |
+| `Get { id, what }`, `Pieces { id, what, by, data }` | receiver, sender | The pieces at these places. Those of `Pieces` go together, 1 MiB at most |
+| `Without { id, what, not }` | sender | These don't come, and because of which files |
+| `Got { id, files, bytes, new }` | receiver | So much is here by now, for the sender to show |
+| `Shares { id, what }` | several | See [the same for several](#the-same-for-several) |
+| `Ping`, `Pong`, `Profile`, `Signal` | both | Is the connection alive, what I call myself, and what isn't about transfers |
+
+Whoever is asked for something always answers, or the session ends. So nobody has
+to guess when to ask again.
+
 Both ends keep to the same bounds, and one that doesn't loses the session:
 
-* A message is at most 2 MiB. The list of files of a transfer goes in one, so
-  it has room for some 14,000 files with long names, up to 37,000 with short
-  ones. More go in parts (see below).
-* All files on such a list have at most 2^27 chunks together, each counted as
-  short as it can be (see below). A file that wouldn't fit is cut into chunks of
-  1 MiB, so that's 128 TiB. More go in parts too.
-* Hashes and chunk maps come in lists of at most 16,384, `Request` and `Have`
-  with at most 1,024 ranges.
-* A reason or error is at most 4,096 bytes, a device's name 128. The sender
-  cuts longer ones at the end of a character. Whoever shows a text from
-  elsewhere leaves out control characters and those that nobody can see.
-
-`Hello.features` says what else a peer understands. A sender sends
-`ChunkZ` (a zstd-compressed chunk) only to peers that list `zstd`, and only
-when compression saves at least ~6%. It doesn't try for well-known
-compressed formats (images, video, audio, archives), and a file whose
-chunks keep failing to shrink is only re-probed every 32nd chunk. The
-receiver decompresses into a buffer no larger than the maximum chunk size
-and checks the hash of the result exactly as for `Chunk`. A receiver sends
-`Have { id, file, ranges }` (batched, about twice a second) for chunks it
-has verified and stored, to peers that list `have`. That lets the sender
-show what really arrived rather than what it sent.
-
-Modules can change chunks too (`MODULES.md`). A device lists each such module
-it has as `pack:<id>=<text>`, where the text is up to the module, 200 bytes at
-most, and sends another Hello when they change. The sender's module decides
-by it whether to change a transfer's chunks, leave them or end the transfer.
-A changed chunk goes as `Packed { id, file, index, by, data }`, with the
-modules in `by` in the order they changed it, `zstd` among them. It's sent only
-to peers that list all of these. The receiver has the same modules undo it in
-reverse, each result at most 64 KiB larger than the largest chunk, then checks
-the hash as for `Chunk`. So a module can stop a transfer, but not alter it.
+* A message is at most 2 MiB, a page of the list at most 1 MiB, also when it's
+  unpacked.
+* `GetCuts` is about at most 4,096 files, and at most 16 MiB of a large one.
+  `Cuts` has at most 16,384 pieces, `Get` 1,024.
+* A note is at most 4,096 bytes, a device's name 128. The sender cuts longer ones
+  at the end of a character. Whoever shows a text from elsewhere leaves out
+  control characters and those that nobody can see.
 
 `Profile { name }` follows `Hello` on every session, and is sent again when
 the name changes. It is the only way a device name travels between
@@ -141,74 +133,53 @@ keys and addresses only, and the name is added solely to records on the
 local network (the Nearby list). A received name is display-only and never
 replaces a nickname the user gave the contact.
 
-To peers that list `0.3`, chunks of up to 256 KiB that were asked for one after
-the other go together, as `Several { id, chunks, zstd, data }`: at most 1,024 of
-them and 1 MiB, also of several files. They're compressed as one, which makes up
-for what short chunks cost otherwise. The receiver checks each one's hash.
+**Pieces that are changed on their way.** Modules can change pieces
+(`MODULES.md`), and FileShare's own compression (`zstd`) is one of these. A
+device lists each it has as `pack:<id>=<text>` in `Hello.features`, where the
+text is up to the module, 200 bytes at most, and sends another Hello when they
+change. The sender's module decides by it whether to change what a transfer
+sends, leave it or end the transfer. `Pieces.by` has the modules in the order
+they changed it, only such that the receiver has too. The receiver undoes it in
+reverse, each result at most 64 KiB larger than the largest piece, then checks
+each piece's hash. So a module can stop a transfer, but not alter it.
 
-## Manifest and hashing
+For compression the sender tries up to four blocks of 64 KiB, at random places of
+a file above 1 MiB. If none of them gets smaller, that file goes as it is.
+Others are compressed, small pieces that go together as one.
 
-A file is cut into chunks where its content says so (FastCDC). What's the same in
-two files or two places, or was there before something was put in ahead of it,
-gives the same chunks then, and is sent once. `version` in the manifest says how:
+## Files
 
-| version | chunks | for |
-| --- | --- | --- |
-| 4 | Up to 1 GiB 16 to 256 KiB, most around 64. Up to 1 TiB 256 KiB to 1 MiB, most around 512 KiB. Above that all 1 MiB. | peers that list `0.3` |
-| 3 | 16 to 256 KiB, most around 64 | peers that don't (0.2) |
-| 2 | all of `chunk_size`, but for the last | the same peers, for files above 1 TiB |
+All files of a transfer, one after the other, are one long tape of bytes.
+Whatever is asked for, here, or missing is said by its place on that.
 
-How long they are is up to the sender. A receiver only sees to it that a list has
-an end: none is above 1 MiB, and but for the last one none is below 4 KiB in
-version 4 (64 KiB from 1 GiB on, and 1 MiB from 1 TiB on), or 16 KiB in version 3.
+**The list** has each file's path, size, time and mode, folder by folder, in pages
+of about 64 KiB (postcard, compressed with zstd). The first one comes with the
+offer, all others when they're asked for. So there can be any number of files, and
+neither side has all of them in memory. The receiver checks that each path stays
+in the folder and can be stored on every system, and that they're in order: none
+is there twice.
 
-* `chunk_hash = BLAKE3-derive-key("fileshare v2 chunk", data)`
-* What stands for a file in the manifest is its `root`:
-  * version 4: `BLAKE3-derive-key("fileshare v4 file", size u64le ‖ (len u32le ‖ chunk_hash)*)`.
-    For a file of at most `chunk_size` (256 KiB) it's the hash of its only chunk,
-    so nobody has to ask for its list.
-  * version 3: `BLAKE3-derive-key("fileshare v3 cdc file root\0", (len u32le ‖ chunk_hash)*)`
-  * version 2: `BLAKE3-derive-key("fileshare v2 root", chunk_size u32le ‖ size u64le ‖ chunk_hash*)`
-* The list of a file comes with `GetChunkMap` and `ChunkMap`, or in version 2,
-  where all lengths are known, with `GetHashes` and `Hashes`.
-* The manifest is postcard bytes, and the signature covers
-  `"fileshare v2 manifest\0" ‖ bytes`. The canonical bytes travel with the
-  signature. The receiver requires `manifest.sender == session peer` and, if
-  set, `manifest.recipient == self`. An offer it can't take it turns down with
-  the reason, and the session goes on.
+**What a file is made of** is only read when the receiver asks for it, so an offer
+is there at once, whatever its size. Files are cut where their content says so
+(FastCDC). What's the same in two files or two places, or was there before
+something was put in ahead of it, gives the same pieces then, and is sent once.
 
-## Transfers in parts
+| file | pieces |
+| --- | --- |
+| up to 256 KiB | one |
+| up to 1 GiB | 16 to 256 KiB, most around 64 |
+| up to 1 TiB | 256 KiB to 1 MiB, most around 512 KiB |
+| larger | 1 MiB |
 
-What doesn't fit into one offer goes in parts, so there's no limit to how many
-files can be sent. Each part is a transfer like any other, with a list, a
-signature and an id of its own. What follows the list in its manifest,
-`(Option<Part>, Option<Share>)`, has a `Part { first, nth, files, bytes, last }`:
+A large file is cut in windows of 16 MiB, each from its start on. A receiver only
+sees to it that no piece is above 1 MiB, and that they're as long as what it asked
+about.
 
-* `first` is the id of the first part, and `nth` how many came before this one.
-  The id of a later part is the start of
-  `BLAKE3-derive-key("fileshare v2 part", first ‖ nth u32le)`. A manifest in
-  which that isn't so is malformed.
-* `files` and `bytes` are those of all parts, counted before the first was
-  offered. That's what the receiver's user is asked about.
-* `last` is there in the last part only: how many of the files counted were gone
-  by the time it was their turn.
+* `hash = BLAKE3-derive-key("fileshare v2 chunk", piece)`
 
-The sender offers a part once it has the receiver's `Done` for the one before,
-and prepares it while that one is on its way. An offer that follows a part of
-which everything is there takes its place, on both sides, with what their users
-said about it: the folder, speed limits, and who paused it. The receiver doesn't
-ask its user again, as long as all parts so far are no more than a tenth over
-what they said yes to, in files or bytes. It does if they are, and a
-second yes is for all that follows. After a no or a cancel, no part follows,
-whichever part the other device heard it for. To its users it's one transfer.
-
-Between two parts both sides say that they have all of the first one, but that
-it isn't the end (`Done`, then a `Ping`, until its `Pong` arrives). That `Ping`
-is another one than for how the transfer ended. So who cancels in between knows
-which of the two the other one heard.
-
-A device that doesn't know of parts doesn't look behind the list. It gets
-transfers one after the other, and its user is asked for each.
+Nothing of this is signed: who it came from is known from the connection, and
+that nobody changed it. What comes from elsewhere (a module, or one of several who
+are sent the same) is only taken if it has the hash that the sender gave.
 
 ## The same for several
 
@@ -216,18 +187,18 @@ Several people who are sent the same files can pass on to each other what they
 have. Then the sender's connection isn't shared among them: each gets another
 piece from the sender first, and has it for the others.
 
-To each of them it's a transfer of its own from the sender, with a manifest
-signed for them. After the list, all of these have the same `Share { id, with }`:
-`id` is what they call it among each other (in parts, the later ones are derived
-from it as those of the transfer are), and `with` is who else takes part.
+To each of them it's a transfer of its own from the sender. All of these offers
+have the same `Share { id, with }`: `with` is who else takes part. What they call
+the transfer among each other, the *common id*, is the start of
+`BLAKE3-derive-key("fileshare v2 shared list", id ‖ the list's pages)`. So only
+those who were sent exactly the same have anything to do with each other.
 A device takes part only if its user has agreed to that with the sender and
 the other one, whatever `with` says: see [Groups](#groups). It gives nothing to
-anyone else, and asks nobody else. The sender leaves `Share` out for those who
-didn't agree, and where a module changes the chunks.
+anyone else, and asks nobody else. It also doesn't where a module changes the
+pieces in a way that only it can undo.
 
-All of it goes over sessions like any other, as `Shares { id, what }`, to peers
-that list `0.3`. Chunks are counted through all files here, each file with as
-many as it can have at most, and its last one stands for the rest.
+All of it goes over sessions like any other, as `Shares { id, what }`, by places
+on the tape.
 
 | `what` | from | |
 | --- | --- | --- |
@@ -237,48 +208,40 @@ many as it can have at most, and its last one stands for the rest.
 | `Asked { ranges }` | | These are on their way to me. |
 | `Gone` | | I don't take part for now: it's paused, or over. |
 
-They ask each other with `Request`, and `GetHashes` or `GetChunkMap` where the
-sender is away and hasn't said yet what a file is made of. The answers are those
-the sender would give, with the common id. Nobody gives anything, or says that
-id, to someone whose `Here` hasn't shown that they know it: who's in `with` but
-was never sent the files learns nothing.
+They ask each other with `Get`, and the answers are those the sender would give,
+with the common id. What files are made of only the sender says. Everyone asks
+for that well ahead, so that they can go on for a while when the sender is away.
+Nobody gives anything, or says the common id, to someone whose `Here` hasn't
+shown that they know it: who's in `with` but was never sent the files learns
+nothing.
 
-* Pieces of 16 chunks each, about 1 MiB, belong to one of them, by their place in
-  the order of their ids or by `Turn`. A file takes up as many places in that
-  order as it has MiB, so that small ones are shared out too. What nobody has is asked of the sender, first one's own
-  pieces, then a share of the others', then all that's left. So the sender sends
-  each about once.
+* Parts of 64 KiB to 1 MiB belong to one of them each, by their place in the order
+  of their ids or by `Turn`. What nobody has is asked of the sender, first one's
+  own parts, then a share of the others', then all that's left. So the sender
+  sends each about once.
 * What one of the others has is asked of them, first what's one's own too. So
   each piece is asked of whom it came to first by one only, who then has it for
   another.
 * What someone else has `Asked` for isn't asked for as well, unless it takes them
-  too long. Then nobody waits for that one with these chunks a second time,
+  too long. Then nobody waits for that one with these pieces a second time,
   whatever they say about them.
 * Nobody waits for the others: once nothing else is left, all that's missing is
   asked of the sender. What's on its way from someone slow is asked of someone
   who'd have it sooner.
-* Every chunk is checked with what the sender signed. Who sends something else
-  isn't asked again in this transfer, nor is what they said a file is made of
-  believed. Someone who doesn't answer gets a rest, longer each time.
+* Who sends something else than what the sender said isn't asked again in this
+  transfer. Someone who doesn't answer gets a rest, 10 s at first and longer each
+  time.
 * A device connects by itself to at most 8 of the others: those the sender named,
   of those that take part, some near it in the order and some far away, so that
   all are connected through each other. Over a metered connection it gives them
   nothing and connects to none.
-* Who has everything keeps the list of it for the others until the sender says
-  that all have it, or for 24 hours. The files are where the user has them: what
-  was changed or moved since isn't given.
-
-* `ranges` are in order and don't overlap. From the first one that isn't, the
-  rest doesn't count.
+* Who has everything keeps it for the others until the sender says that all have
+  it, or for 24 hours. The files are where the user has them: what was changed or
+  moved since isn't given.
 * Nobody is given it without end: three times its size, and 16 MiB more, to each
   of the others. After that their requests get no answer. Who has said more than
   1000 times that they leave, begin anew, or don't have something after all is
-  out of it; what they say within a second counts once.
-* A list of chunks someone in it gives comes in full pages: as many chunks as
-  were asked for, or the rest of the file. Who gives fewer is out of it. The next
-  one is asked after 8 s, then 16 s, and so on.
-* Who said they'd give something and didn't isn't asked for that again, also if
-  they leave and come back. All of this counts for a transfer with all its parts.
+  out of it.
 
 Whoever takes part can see how much of it the others have, and their addresses.
 They can't change it, or keep someone from getting it from the sender. They can
@@ -305,19 +268,37 @@ lost, or whoever was away, in the end both know the same.
 A device has at most 64 groups of one person, and 8 unanswered invitations from
 people its user doesn't know. A group has at most 200 people.
 
-## Transfer state machine
+## How a transfer goes
 
-```
-sender:   Offered ──Accept──▶ Active ──Done──▶ Completed
-             │ Reject             │ Cancel (either side) / Failed
-receiver: AwaitingDecision ──user accept──▶ Active ──all files verified──▶ Completed
-```
+Each side only ever says everything it has to say about a transfer at once, as
+`Said { n, says, waits, wanted }`. `n` grows with each change, and the highest one
+counts. So it's no matter if something is lost, comes twice or in another order:
+both repeat what they say on each new session and until the other one has heard
+it. What's said is saved before.
 
-* **Pull.** The receiver fetches the list of each file's chunks, in pages, and
-  checks it against the root. It then keeps requests outstanding for as
-  many bytes as `max_inflight` full chunks have, up to 512 chunks of small
-  files. The sender drops requests beyond 1024 per session. Requests time out
-  and are re-issued. Duplicates are ignored.
+| `says` | who | |
+| --- | --- | --- |
+| `Gives` | sender | Here are files for you |
+| `Thinks` | receiver | Nobody has answered yet |
+| `Takes` | receiver | Yes |
+| `Has` | receiver | Everything that's wanted is here: **complete** |
+| `No` | receiver | **Declined** |
+| `Stops` | either | **Cancelled** |
+
+`waits` is why a side can't go on now: its user paused it, it only has a metered
+network, the folder can't be used, there's no room, files can't be read, or a
+module is missing. Files move while the receiver says `Takes` and neither side
+waits for anything. Only a pause ends by hand. For all else a device looks by
+itself whether it's still so, every 2 s at first and every 16 to 64 s later.
+
+There's no transfer that has failed. It goes on, waits and says for what, or is
+over because a user said so. What each side does with what it hears is
+`engine/rules.rs`, and proven (`formal/README.md`).
+
+* **Pull.** The receiver asks what files are made of some way ahead, and for
+  pieces as fast as they come: at most 512 are on their way, and as many bytes
+  as `max_inflight` full ones have. It asks first for the files its user wants
+  first, but that's only a wish: what's here by when depends on much else.
 * **Multipath.** A device can be reached over several sessions at once: one
   directly over each network it is on (Ethernet, Wi-Fi, a VPN), one through each of
   the other device's relays while nothing direct works, and one over
@@ -325,95 +306,52 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   that are missing are tried (at once, then every 5 to 60 s); each side sees
   to its own networks. Extra networks are left alone when they are metered
   and `pause_on_metered` is on. The receiver measures each session's speed, keeps about
-  4 s of requests queued on it, and asks for each chunk where it arrives
+  4 s of requests queued on it, and asks for each piece where it arrives
   soonest. A path adding less than 2 % is only kept as a spare. One that goes
-  silent (2 s or more, depending on its speed) loses its chunks to the others.
-  A chunk may take a slow path a minute: every time limit, the idle timeout
+  silent (2 s or more, depending on its speed) loses its pieces to the others.
+  A piece may take a slow path a minute: every time limit, the idle timeout
   included, counts from the last bytes that came, not from the last message.
-* **Durability.** Chunk data is written to
-  `<dest>/.fileshare-<id>/<file>.part`. The bitmap is persisted only after
-  `fsync` of the data. Completed files are renamed to a unique path, which is
-  noted before. The folders are synced once, before the transfer is called
-  completed and the staging folder goes: a file whose move was lost until then
-  is still in there.
-* **Resume.** On every new session, each side sends `Resume` for each live
-  transfer. It also re-sends an `Offer` that hasn't been answered, and
-  re-sends `Accept` for active transfers. Unknown transfer ids are answered
-  with `Cancel`, so stale peers stop retrying.
-* **Endings.** A transfer that has ended here is owed to the other side until
-  it's sure to have heard: on every session, after `Hello`, comes `Done`,
-  `Cancel` or `Reject`, followed by a `Ping`, until its `Pong` arrives. A
-  receiver says `Accept` and, to peers that list `have`, `Have` for every
-  file before its `Done`, so a sender that missed them knows what arrived.
-  What the user removes disappears from their list at once, but is kept until
-  then. An offer for something that ended while the two were connected is
-  ignored: it was overtaken on a slower session.
-* **Reconnection.** Reconnection is automatic for any non-terminal transfer
-  that the local side hasn't paused. Capped exponential backoff with jitter
-  retries forever. Every known address is dialled concurrently, and the first
-  *authenticated* session wins.
-* **Control.** Pause and resume are per side. A transfer moves only when
-  neither side has paused it. Cancel is terminal for both sides, and the
-  receiver deletes its staging data. To peers that list `pause-why`, a
-  pause says why (`PauseWhy`): its user paused it, it waits for an
-  unmetered network, or it can't save files (or read them, if it's the
-  sender). To peers that also list
-  `pause-failed`, a side where the transfer *failed* says so with a pause
-  (`Failed`) rather than a cancel: the transfer stays alive on the other
-  side, and a retry on the failed side resumes both. A failed transfer still
-  hears the other side's cancels and pauses. Older peers get a plain pause.
-* **Source changes.** The sender re-hashes every chunk it reads. If a
-  source file no longer matches what was offered, the sender gives up on that
-  file alone and sends `FileFailed { id, file, reason }` (again for every later
-  request for it). The receiver stops asking for that file, discards its
-  partial data and finishes the others. Nothing unverified is ever written to
-  the destination. The transfer ends `Completed` if any file arrived, or
-  `Failed` if none could (partial data is then kept, so a retry after the
-  file is restored resumes). A retry at the sender is enough: the receiver
-  goes on when it hears of it.
-* **Missing files.** What can't be read for now is waited for, and nobody gives
-  up on it before the sender's user, who is told what it is:
-  * If all of the files may be away (the drive or network share they're on is
-    gone), the sender pauses.
-  * If it's only one file (it was moved or deleted, nobody may read it, another
-    program is using it, a read error), the others come first. The sender
-    answers a request for it with `Later { id, file }`, and the receiver asks for
-    all others. Once it has those, it says `Later` itself. Then the sender
-    pauses, or, if it isn't waiting for any file by now, says `Resume`. After a
-    `Later` of its own and a `Resume`, the receiver asks for those files again.
-    If it wants another one while the sender waits, it says `Later` for that one,
-    and the sender goes on. Only peers that list `0.3` are told that: others
-    get `FileFailed` at once.
-  * In parts, the next one would have to wait for that. So instead of pausing,
-    the sender gives up on such files with `FileFailed`, and tells its user which.
-  * A file that the receiver can't save comes last in the same way. Then its user
-    is asked, and if it still can't be saved the receiver gives up on it, with a
-    `FileFailed` of its own that says why.
-  * While the files of a send are still being read, before it's offered, it
-    waits in the same way.
-
-  The sender looks every 10 seconds whether it can read them again, and then
-  goes on. If its user resumes before that, what still can't be read is given
-  up on.
-* **Dedup.** The receiver knows every chunk's hash before it asks for
-  it. A chunk identical to one it already stored (in any file of the
-  transfer) is copied locally from disk, re-checked against its hash, and
-  never requested. If the copy can't be read back it is fetched instead.
-  Identical chunks already on their way are not requested twice.
+* **Durability.** What comes is written to `<dest>/.fileshare-<id>/<file>.part`.
+  Every 2 s that's synced, and only then noted as safe. A file that's all safe is
+  moved to its place, under a name that's free, and that name is noted before. A
+  folder that was there already isn't added to: the new one is `photos (1)`.
+* **Resume.** After a restart, files that nobody has touched since are gone on
+  with where they were. Of others, such as after a crash or a power cut, what was
+  safe is checked against its hash and only fetched again if it isn't there.
+* **Endings.** A transfer that has ended here is kept until the other side has
+  heard it, also if the user took it off the list. A device is looked for only
+  to tell it that for 7 days, and told whenever it comes by after that.
+* **Reconnection.** Whoever has a transfer that could go on looks for the other
+  device, with growing breaks and without end. Every known address is dialled at
+  once, and the first *authenticated* session wins.
+* **Files that can't be read.** All others come first. The sender says for which
+  files that's so and why (`Not`): it's away with its drive or was moved or
+  deleted, it can't be read, or it's another one by now. When nothing else is
+  left the receiver says that it waits for files. The sender looks by itself
+  whether they're back, and says so. Its user can also send without them, or
+  send a changed one as it is now, as a transfer of its own. The receiver's
+  user can do without them, too.
+* **Files that can't be saved** come last in the same way. A drive that's away or
+  full makes all of it wait.
+* **What's here already.** The receiver knows each piece's hash before it asks for
+  it. One that's in another file of the transfer, or in one that came earlier *from
+  the same device*, is copied from there and checked. Others aren't used, or
+  someone could find out what's here by offering it. If it can't be read it's
+  fetched. What's on its way already isn't asked for twice.
 * **What a device may cost.** Whatever comes from others, each step takes
   little time, and what's kept for them has an end:
   * Replies wait for a peer that reads slowly, up to 4 MiB. Then nothing more
-    is read from it until it takes some. A receiver asks for at most 2 MiB of
-    hashes at once, so two that receive from each other don't both wait.
-  * A chunk with the wrong content is asked for again. After 8 of them the
-    transfer fails.
+    is read from it until it takes some.
+  * A piece with the wrong content is asked for again. After three of one file
+    that file waits, as one that has changed.
   * Devices the user has done nothing about (didn't add, verify, name, send
-    something to, or take something from) are strangers. At most 64 of them are
+    something to, or take something from) are strangers. They can only connect if
+    this device is discoverable or they have its link. At most 64 of them are
     connected, have at most 64 offers of 16 MiB together, and 256 are remembered.
     A new one takes the place of one that wants nothing, or has withdrawn its
     offer. Nobody else is ever turned away because of them.
   * Devices the user knows can have tens of thousands of offers waiting for an
-    answer: 256 MiB of lists, 4 KiB more counted for each. Of what they offered
+    answer: 256 MiB of them, 4 KiB more counted for each. Of what they offered
     and took back, the last 100 are kept.
   * Of what a device says about other things than transfers (`Signal`s), 1 MiB
     waits to be read. What it says beyond that is lost, for it alone.
@@ -432,9 +370,9 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
     good enough, nothing changes.
   * There's always room for a direct connection, however many relays are in use,
     and the only one over Bluetooth never makes room for a relay.
-  * What was asked for on one path and doesn't come is asked for on another:
-    chunks as soon as that would be quicker (what's overdue is taken to need as
-    long again as it already did), lists of chunks after 8 s, then 16, and so on.
+  * What was asked for on one path and doesn't come is asked for on another, as
+    soon as that would be quicker: what's overdue is taken to need as long again
+    as it already did. A path that doesn't answer for 8 s gets a rest.
   * A relay whose connection was of no use is tried after the others the next
     time: 0.6 s later, then 1.2 s, and so on up to 19 s, or as soon as no other
     one is left. It was of no use if it ended in silence, or within 30 s without
@@ -447,9 +385,8 @@ receiver: AwaitingDecision ──user accept──▶ Active ──all files ver
   within `probe_timeout` (4 s) are dropped (not Bluetooth, which no network
   change affects), so transfers move to a working
   path in seconds instead of waiting for the 45 s idle timeout.
-* **Self-healing.** An active download with nothing in flight (a lost
-  reply) is re-pumped on the next tick. A staging file that vanished or
-  shrank under the receiver is downloaded again instead of being finalised.
+* **Unfinished files that vanish** or get shorter under the receiver are fetched
+  again.
 
 ## Records
 
