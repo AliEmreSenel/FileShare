@@ -229,19 +229,24 @@ impl Get {
         placed.count() - skip.iter().map(|r| placed.count_in(r)).sum::<u64>()
     }
 
-    /// The user wants these. Of a list that isn't all there, it has to be said once more then.
+    /// The user wants these. Of a list that isn't all there, it has to be said once more then. If it
+    /// can't be read, nothing changes.
     pub fn choose(&mut self, choice: Choice, list: &List) -> Result<()> {
-        let mut out = Ranges::default();
         let known = |r: Range<u64>| r.start.min(list.files())..r.end.min(list.files());
-        for files in choice.skip.iter().chain(self.got.left.iter()) {
-            out.insert(list.span(known(files))?);
+        let (mut out, mut not) = (Ranges::default(), Vec::new());
+        for files in self.got.left.iter().map(known) {
+            out.insert(list.span(files)?);
         }
-        let not: Vec<_> = choice.skip.iter().map(known).collect();
+        for files in choice.skip.iter().map(known) {
+            let bytes = list.span(files.clone())?;
+            out.insert(bytes.clone());
+            not.push((files, bytes));
+        }
         self.got.choice = choice;
         self.out = out;
         self.changed = true;
-        for files in not {
-            self.unseek_all(files, list)?;
+        for (files, bytes) in not {
+            self.unseek_these(files, bytes);
         }
         self.pieces.sort(|file| self.got.choice.rank(file));
         Ok(())
@@ -352,10 +357,15 @@ impl Get {
 
     /// The same for all there is of some files.
     pub fn unseek_all(&mut self, files: Range<u64>, list: &List) -> Result<()> {
-        self.pieces.forget_all(list.span(files.clone())?);
+        let bytes = list.span(files.clone())?;
+        self.unseek_these(files, bytes);
+        Ok(())
+    }
+
+    fn unseek_these(&mut self, files: Range<u64>, bytes: Range<u64>) {
+        self.pieces.forget_all(bytes);
         self.windows.retain(|f, _| !files.contains(f));
         self.sought.remove(files);
-        Ok(())
     }
 
     /// These can't be had for now. What was known of them is out of date by then.
