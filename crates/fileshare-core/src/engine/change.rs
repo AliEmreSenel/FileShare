@@ -9,7 +9,8 @@
 use super::{
     deal::Transfer,
     fsio,
-    get::{self, Where, WINDOW},
+    get::{self, WINDOW},
+    line::Goes,
     list::List,
     meter, no_transfer, place,
     rules::{End, Waits},
@@ -581,7 +582,6 @@ impl Node {
 
     /// A piece that changers have to undo. They may take their time.
     pub(super) fn on_packed(&self, ctx: &SessCtx, id: TransferId, packed: Packed) {
-        let (at, len) = packed.at;
         let mut st = self.inner.st.lock().unwrap();
         st.arrived(ctx, packed.data.len() as u64);
         let all = st.full();
@@ -589,20 +589,7 @@ impl Node {
         let Some(t) = t.filter(|t| t.rec.peer == ctx.peer && t.takes()) else {
             return;
         };
-        if t.get.pieces.place(at) != Some(Where::Asked) || t.line.unpacked.contains_key(&at) {
-            return;
-        }
-        // It takes up as much as it is now, or will be.
-        let size = u64::from(len).max(packed.data.len() as u64);
-        let asked = t.inflight.get(&at).map_or(0, |of| of.len);
-        let stays = all.takes(t.load(), asked, size);
-        t.inflight.remove(&at);
-        t.stalls = false;
-        if !stays {
-            t.get.pieces.put(at, Where::Todo);
-            return;
-        }
-        if let Some(goes) = t.line.unpack(packed, size) {
+        if let Some(goes) = t.comes_packed(packed, &all) {
             drop(st);
             let (node, ctx) = (self.clone(), ctx.clone());
             tokio::spawn(async move { node.unpack_all(&ctx, id, goes).await });
@@ -610,7 +597,7 @@ impl Node {
     }
 
     /// Have what waits for that changed back, until nobody waits for it.
-    async fn unpack_all(&self, ctx: &SessCtx, id: TransferId, goes: watch::Receiver<()>) {
+    async fn unpack_all(&self, ctx: &SessCtx, id: TransferId, goes: Goes) {
         let next = || self.with(&id, |t| t.line.next_packed(&goes)).flatten();
         while let Some(packed) = next() {
             let ((at, _), wire) = (packed.at, packed.data.len());
@@ -625,13 +612,7 @@ impl Node {
                     self.came(ctx, id, what, data, wire, Some(&goes));
                 }
                 Err(e) => {
-                    let waits = self.with(&id, |t| {
-                        let waits = t.line.is_unpacked(&at, &goes);
-                        if waits && t.get.pieces.place(at) == Some(Where::Asked) {
-                            t.get.pieces.put(at, Where::Todo);
-                        }
-                        waits
-                    });
+                    let waits = self.with(&id, |t| t.stays_packed(at, &goes));
                     if waits == Some(true) {
                         self.lacks(&id, e);
                     }
@@ -889,13 +870,7 @@ impl Node {
         if pieces.is_empty() {
             return;
         }
-        self.with(id, |t| {
-            for p in pieces {
-                if t.get.pieces.place(p.at) == Some(Where::Seeking) {
-                    t.get.pieces.put(p.at, Where::Todo);
-                }
-            }
-        });
+        self.with(id, |t| t.not_here(pieces));
         self.pump_of(id);
     }
 }

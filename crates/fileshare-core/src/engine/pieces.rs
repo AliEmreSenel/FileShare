@@ -25,6 +25,7 @@ pub struct Piece<H = Hash> {
 
 /// Where a piece is that's known and not here yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Where {
     /// It can be asked for.
     Todo,
@@ -85,6 +86,13 @@ impl<H: Ord + Copy> Pieces<H> {
 
     pub fn place(&self, at: u64) -> Option<Where> {
         self.all.get(&at).map(|k| k.place)
+    }
+
+    /// The last one that any of these bytes is in.
+    pub fn last_in(&self, bytes: Range<u64>) -> Option<Range<u64>> {
+        let (at, last) = self.all.range(..bytes.end).next_back()?;
+        let end = at + u64::from(last.piece.len);
+        (end > bytes.start).then_some(*at..end)
     }
 
     pub fn key(&self, at: u64) -> Option<Key> {
@@ -219,18 +227,7 @@ impl<H: Ord + Copy> Pieces<H> {
 #[cfg(kani)]
 mod proofs {
     use super::*;
-
-    const WHERE: [Where; 5] = [
-        Where::Todo,
-        Where::Seeking,
-        Where::Asked,
-        Where::Writing,
-        Where::Twin,
-    ];
-
-    fn place() -> Where {
-        WHERE[kani::any_where::<usize, _>(|n| *n < WHERE.len())]
-    }
+    use crate::engine::whole::{any_others, any_small_one, small_number};
 
     fn piece(at: u64) -> Piece<u8> {
         Piece {
@@ -244,12 +241,16 @@ mod proofs {
 
     /// Any two, one or none that are known, wherever they are.
     fn some() -> Pieces<u8> {
-        let one = |at| {
-            let (piece, place, rank) = (piece(at), place(), kani::any());
+        let (a, b) = (kani::any(), kani::any());
+        kani::assume(a < b);
+        both(piece(a), piece(b))
+    }
+
+    fn both(a: Piece<u8>, b: Piece<u8>) -> Pieces<u8> {
+        let one = |piece| {
+            let (place, rank) = (kani::any(), kani::any());
             kani::any::<bool>().then_some(Known { piece, place, rank })
         };
-        let (a, b): (u64, u64) = (kani::any(), kani::any());
-        kani::assume(a < b);
         let (a, b) = (one(a), one(b));
         let is = |k: &Option<Known<u8>>, at: Where| k.as_ref().is_some_and(|k| k.place == at);
         let todo = |k: &Option<Known<u8>>| {
@@ -341,7 +342,7 @@ mod proofs {
     #[kani::unwind(4)]
     fn one_that_moves_on_is_where_it_was_put() {
         let mut it = some();
-        let (at, to, other): (_, _, u64) = (kani::any(), place(), kani::any());
+        let (at, to, other): (u64, Where, u64) = (kani::any(), kani::any(), kani::any());
         kani::assume(to != Where::Twin && other != at);
         let was = (it.place(at), it.place(other));
         let is = it.put(at, to);
@@ -385,5 +386,394 @@ mod proofs {
             assert!(it.place(other) == Some(Where::Writing));
         }
         is_right(&it);
+    }
+
+    /// Any two that there can be, one or none: one of them has the byte, or none has. Nothing is
+    /// done with the numbers but to compare them, and there are few of them: so small ones do.
+    fn as_known(does: impl FnOnce(&mut Pieces<u8>, known::Its<u8>)) {
+        any_small_one();
+        any_others();
+        let (a, b) = (any_piece(), any_piece());
+        kani::assume(a.at + u64::from(a.len) <= b.at && a.at < b.at);
+        let mut it = both(a, b);
+        let was = known::of(&it);
+        does(&mut it, was);
+        kani::cover!(true, "it can get this far");
+    }
+
+    fn any_piece() -> Piece<u8> {
+        let it = Piece {
+            at: small_number(),
+            file: small_number(),
+            start: small_number(),
+            len: kani::any::<u8>().into(),
+            hash: kani::any(),
+        };
+        kani::assume(known::is_right(&it));
+        it
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn what_is_asked_of_them_is_known() {
+        as_known(|it, was| {
+            let (at, bytes) = (small_number(), small_number()..small_number());
+            assert!(known::may_be_at(&was, at, it.place(at)));
+            assert!(known::may_be_last(&was, &bytes, &it.last_in(bytes.clone())));
+            assert!(known::may_count(&was, it.len(), it.waiting()));
+            assert!(it.is_empty() == (it.len() == 0));
+            let piece = any_piece();
+            assert!(known::may_be_written(&was, &piece, it.is_written(&piece)));
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn where_a_new_one_is_is_known() {
+        as_known(|it, was| {
+            let (piece, twins) = (any_piece(), kani::any());
+            // Nobody adds one where another one is: see `Get::known`.
+            let end = piece.at + u64::from(piece.len);
+            let last = it.last_in(piece.at..end);
+            kani::assume(last.is_none_or(|last| last == (piece.at..end)));
+            let is_new = it.add(piece, kani::any(), twins);
+            assert!(known::may_add(
+                &was,
+                (&piece, twins),
+                (&known::of(it), is_new)
+            ));
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn where_one_goes_is_known() {
+        as_known(|it, was| {
+            let (at, to) = (small_number(), kani::any());
+            let piece = it.put(at, to);
+            assert!(known::may_put(&was, (at, to), (&known::of(it), &piece)));
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn what_is_forgotten_is_known() {
+        as_known(|it, was| {
+            let (at, bytes) = (small_number(), small_number()..small_number());
+            kani::assume(bytes.start <= bytes.end);
+            match kani::any() {
+                true => {
+                    it.forget(at);
+                    assert!(known::may_forget(&was, &(at..at + 1), &known::of(it)));
+                }
+                false => {
+                    it.forget_all(bytes.clone());
+                    assert!(known::may_forget(&was, &bytes, &known::of(it)));
+                }
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn what_comes_is_known() {
+        as_known(|it, was| {
+            let (at, len) = (small_number(), kani::any::<u8>().into());
+            let all = it.comes(at, len);
+            assert!(known::may_come(&was, (at, len), (&known::of(it), &all)));
+        });
+    }
+}
+
+/// What's known of all pieces after what's proven above, for the one that a byte is in that nothing
+/// else is said of. Any of the others may be anywhere. As with [`super::ranges::known`], what each
+/// of the above may do is said once, and the real one is proven to do nothing else.
+#[cfg(kani)]
+pub(super) mod known {
+    use super::*;
+    use crate::engine::whole::{anything, one, others};
+
+    /// The one with the byte, if it's known, and where it is.
+    pub type Its<H> = Option<(Piece<H>, Where)>;
+
+    pub fn with<H: Ord + Copy>(piece: Its<H>) -> Pieces<H> {
+        let its = piece.map(|(piece, place)| (piece.at, known(piece, place)));
+        Pieces {
+            all: BTreeMap::of([its, None, None]),
+            ..Pieces::default()
+        }
+    }
+
+    /// Only this one, and it waits.
+    pub fn waits<H: Ord + Copy>(piece: Piece<H>, rank: u8) -> Pieces<H> {
+        Pieces {
+            todo: BTreeSet::of([Some((rank, piece.at)), None, None]),
+            ..with(Some((piece, Where::Todo)))
+        }
+    }
+
+    fn known<H>(piece: Piece<H>, place: Where) -> Known<H> {
+        let rank = 0;
+        Known { piece, place, rank }
+    }
+
+    pub fn its<H: Ord + Copy>(it: &Pieces<H>) -> Its<H> {
+        let [one, ..] = it.all.each();
+        one.map(|(_, k)| (k.piece, k.place))
+    }
+
+    /// The same of one that is as it really is.
+    pub fn of<H: Ord + Copy>(it: &Pieces<H>) -> Its<H> {
+        let its = |k: Option<&(u64, Known<H>)>| {
+            let (at, k) = k?;
+            assert!(*at == k.piece.at && is_right(&k.piece));
+            covers(&k.piece).then_some((k.piece, k.place))
+        };
+        let [a, b, c] = it.all.each();
+        let (a, b, c) = (its(a), its(b), its(c));
+        let some = |a: &Its<H>| u8::from(a.is_some());
+        assert!(some(&a) + some(&b) + some(&c) <= 1);
+        a.or(b).or(c)
+    }
+
+    /// It's all of one file, and either this one or one of the others.
+    pub fn is_right<H>(p: &Piece<H>) -> bool {
+        let (of, end) = (one(), p.at.saturating_add(p.len.into()));
+        let within = of.bytes.start <= p.at && end <= of.bytes.end;
+        let its = p.file == of.file && p.start == of.bytes.start && within;
+        others(p) || covers(p) && its
+    }
+
+    /// Whether the byte is in it.
+    pub fn covers<H>(piece: &Piece<H>) -> bool {
+        let at = one().byte;
+        piece.at <= at && at - piece.at < u64::from(piece.len)
+    }
+
+    /// A hash at once, not byte by byte.
+    pub fn is_same<H>(a: &Piece<H>, b: &Piece<H>) -> bool {
+        let same = match size_of::<H>() {
+            32 => {
+                let all =
+                    |p: &Piece<H>| unsafe { std::mem::transmute_copy::<H, [u128; 2]>(&p.hash) };
+                let (hash, other) = (all(a), all(b));
+                hash[0] == other[0] && hash[1] == other[1]
+            }
+            size => {
+                assert!(size == 1);
+                let all = |p: &Piece<H>| unsafe { std::mem::transmute_copy::<H, u8>(&p.hash) };
+                all(a) == all(b)
+            }
+        };
+        same && a.len == b.len && a.at == b.at && a.file == b.file && a.start == b.start
+    }
+
+    fn are_same<H>(a: &Its<H>, b: &Its<H>) -> bool {
+        match (a, b) {
+            (Some((a, here)), Some((b, there))) => here == there && is_same(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn is<H: Copy>(was: &Its<H>, at: u64) -> bool {
+        was.is_some_and(|(piece, _)| piece.at == at)
+    }
+
+    fn at_place<H: Copy>(was: &Its<H>, place: Where) -> Its<H> {
+        was.map(|(piece, _)| (piece, place))
+    }
+
+    /// Any of the places it can be.
+    fn becomes<H: Ord + Copy>(it: &mut Pieces<H>, may: impl Fn(&Its<H>, &Its<H>) -> bool) {
+        let was = its(it);
+        let new = match kani::any() {
+            true => at_place(&was, kani::any()),
+            false => None,
+        };
+        kani::assume(may(&was, &new));
+        it.all = with(new).all;
+    }
+
+    /// Any other one that's known.
+    fn other<H: Ord + Copy>(at: u64) -> Piece<H> {
+        let it = Piece { at, ..anything() };
+        kani::assume(others(&it));
+        it
+    }
+
+    pub fn may_be_at<H: Copy>(was: &Its<H>, at: u64, place: Option<Where>) -> bool {
+        !is(was, at) || was.map(|(_, place)| place) == place
+    }
+
+    pub fn place<H: Ord + Copy>(it: &Pieces<H>, at: u64) -> Option<Where> {
+        kani::any_where(|place| may_be_at(&its(it), at, *place))
+    }
+
+    pub fn may_be_last<H: Copy>(
+        was: &Its<H>,
+        bytes: &Range<u64>,
+        last: &Option<Range<u64>>,
+    ) -> bool {
+        let its = was.map(|(piece, _)| piece.at..piece.at + u64::from(piece.len));
+        let within = |r: &Range<u64>| r.start < bytes.end && bytes.start < r.end;
+        let Some(last) = last else {
+            return !its.is_some_and(|its| within(&its));
+        };
+        // None of the others has the byte, or any that this one has.
+        let is_its = its.as_ref() == Some(last);
+        within(last)
+            && (is_its || !last.contains(&one().byte))
+            && (is_its || its.as_ref() != Some(bytes))
+    }
+
+    pub fn last_in<H: Ord + Copy>(it: &Pieces<H>, bytes: Range<u64>) -> Option<Range<u64>> {
+        let last = kani::any::<bool>().then_some(kani::any()..kani::any());
+        kani::assume(may_be_last(&its(it), &bytes, &last));
+        last
+    }
+
+    pub fn may_count<H: Copy>(was: &Its<H>, n: usize, waiting: u64) -> bool {
+        let todo = was.filter(|(_, place)| *place == Where::Todo);
+        (n > 0 || was.is_none()) && todo.is_none_or(|(piece, _)| waiting >= u64::from(piece.len))
+    }
+
+    pub fn len<H: Ord + Copy>(it: &Pieces<H>) -> usize {
+        kani::any_where(|n| may_count(&its(it), *n, u64::MAX))
+    }
+
+    pub fn is_empty<H: Ord + Copy>(it: &Pieces<H>) -> bool {
+        len(it) == 0
+    }
+
+    pub fn waiting<H: Ord + Copy>(it: &Pieces<H>) -> u64 {
+        kani::any_where(|n| may_count(&its(it), 1, *n))
+    }
+
+    /// Without those, it's as before: or it's the next of its content that has to come.
+    pub fn may_forget<H: Copy>(was: &Its<H>, those: &Range<u64>, new: &Its<H>) -> bool {
+        if was.is_some_and(|(piece, _)| those.contains(&piece.at)) {
+            return new.is_none();
+        }
+        let twin = was.is_some_and(|(_, place)| place == Where::Twin);
+        are_same(was, new) || twin && are_same(&at_place(was, Where::Todo), new)
+    }
+
+    pub fn forget<H: Ord + Copy>(it: &mut Pieces<H>, at: u64) {
+        becomes(it, |was, new| may_forget(was, &(at..at + 1), new));
+    }
+
+    pub fn forget_all<H: Ord + Copy>(it: &mut Pieces<H>, bytes: Range<u64>) {
+        assert!(bytes.start <= bytes.end, "a range that runs backwards");
+        becomes(it, |was, new| may_forget(was, &bytes, new));
+    }
+
+    /// Where a new one is, after the one that began there was forgotten.
+    pub fn may_add<H: Copy>(
+        was: &Its<H>,
+        (piece, twins): (&Piece<H>, bool),
+        (new, is_new): (&Its<H>, bool),
+    ) -> bool {
+        let place = if is_new { Where::Seeking } else { Where::Twin };
+        let its = Some((*piece, place));
+        (twins || is_new)
+            && match covers(piece) {
+                true => are_same(&its, new),
+                false => may_forget(was, &(piece.at..piece.at + 1), new),
+            }
+    }
+
+    pub fn add<H: Ord + Copy>(it: &mut Pieces<H>, piece: Piece<H>, _: u8, twins: bool) -> bool {
+        let is_new = !twins || kani::any();
+        if covers(&piece) {
+            assert!(
+                its(it).is_none_or(|(old, _)| old.at == piece.at),
+                "one byte is in two pieces"
+            );
+            let place = if is_new { Where::Seeking } else { Where::Twin };
+            it.all = with(Some((piece, place))).all;
+        } else {
+            forget(it, piece.at);
+        }
+        is_new
+    }
+
+    pub fn may_put<H: Copy>(
+        was: &Its<H>,
+        (at, to): (u64, Where),
+        (new, piece): (&Its<H>, &Option<Piece<H>>),
+    ) -> bool {
+        if is(was, at) {
+            let its = was
+                .zip(*piece)
+                .is_some_and(|((its, _), piece)| is_same(&its, &piece));
+            return its && are_same(&at_place(was, to), new);
+        }
+        are_same(was, new) && piece.is_none_or(|piece| piece.at == at && others(&piece))
+    }
+
+    pub fn put<H: Ord + Copy>(it: &mut Pieces<H>, at: u64, to: Where) -> Option<Piece<H>> {
+        let was = its(it);
+        if is(&was, at) {
+            it.all = with(at_place(&was, to)).all;
+            return was.map(|(piece, _)| piece);
+        }
+        kani::any::<bool>().then(|| other(at))
+    }
+
+    /// Those with the same content as one that came are written, and nothing else is.
+    pub fn may_come<H: Copy>(
+        was: &Its<H>,
+        (at, len): (u64, u32),
+        (new, all): (&Its<H>, &[Piece<H>]),
+    ) -> bool {
+        // It's something else, or it's being written already.
+        let wrong = |(piece, place): (Piece<H>, Where)| piece.len != len || place == Where::Writing;
+        let (ours, wrong) = (is(was, at), was.is_some_and(wrong));
+        let mut comes = false;
+        for (n, piece) in all.iter().enumerate() {
+            let its = was.is_some_and(|(its, _)| is_same(&its, piece));
+            if (n == 0) != (piece.at == at) || !its && !others(piece) {
+                return false;
+            }
+            comes |= its;
+        }
+        let twin = was.is_some_and(|(_, place)| place == Where::Twin);
+        let now = if comes {
+            at_place(was, Where::Writing)
+        } else {
+            *was
+        };
+        are_same(&now, new) && if ours { comes != wrong } else { !comes || twin }
+    }
+
+    /// For how many places something is that comes: each number of them is looked at by itself.
+    pub static mut PLACES: usize = 1;
+
+    pub fn comes<H: Ord + Copy>(it: &mut Pieces<H>, at: u64, len: u32) -> Vec<Piece<H>> {
+        let was = its(it);
+        let mut some = |ours: bool, at: u64| match was.filter(|_| ours) {
+            Some((piece, _)) => piece,
+            None => other(at),
+        };
+        let first = some(is(&was, at), at);
+        let all = match unsafe { PLACES } {
+            0 => vec![],
+            1 => vec![first],
+            _ => vec![first, some(!is(&was, at) && kani::any(), kani::any())],
+        };
+        becomes(it, |was, new| may_come(was, (at, len), (new, &all)));
+        all
+    }
+
+    pub fn may_be_written<H: Copy>(was: &Its<H>, piece: &Piece<H>, is_written: bool) -> bool {
+        match was.filter(|(its, _)| its.at == piece.at) {
+            Some((its, place)) => is_written == (place == Where::Writing && is_same(&its, piece)),
+            None => !is_written || others(piece),
+        }
+    }
+
+    pub fn is_written<H: Ord + Copy>(it: &Pieces<H>, piece: &Piece<H>) -> bool {
+        kani::any_where(|is| may_be_written(&its(it), piece, *is))
     }
 }

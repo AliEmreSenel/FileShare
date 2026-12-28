@@ -59,6 +59,7 @@ impl Purpose {
 /// Serialises as its base32 string in human-readable formats (JSON, TOML)
 /// and as 32 raw bytes in binary formats (the wire protocol).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct PeerId(pub [u8; 32]);
 
 crate::id::fixed_id_serde!(PeerId, 32);

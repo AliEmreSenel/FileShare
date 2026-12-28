@@ -6,12 +6,12 @@
 use super::{
     activity::{meter, Io},
     fsio,
+    get::Moving,
     volume::{self, Volume},
 };
 use crate::{
     drives::Drives,
     manifest::{self, Hash},
-    store::path::One,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -97,7 +97,7 @@ pub fn part_name(file: u64) -> String {
 }
 
 impl Found {
-    pub fn at(drives: &Drives, staging: &Path, moving: &BTreeMap<u64, One>) -> Self {
+    pub fn at(drives: &Drives, staging: &Path, moving: &Moving) -> Self {
         #[cfg(all(test, target_os = "linux"))]
         super::disk::waits();
         let within = staging.parent().is_some_and(|dir| dir.exists());

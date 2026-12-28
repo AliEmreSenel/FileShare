@@ -2,7 +2,7 @@
 //! number, are apart: nothing has to be done about them any more, so nobody who
 //! looks for that goes through them.
 
-use super::*;
+use super::{line::Back, *};
 
 #[derive(Default)]
 pub(super) struct Transfers {
@@ -12,7 +12,7 @@ pub(super) struct Transfers {
     /// among them. If it's sent again, that's another one.
     shared: HashMap<TransferId, Vec<TransferId>>,
     /// Of those that are over: see [`given_up`](line::OnTheWay::given_up).
-    back: HashMap<PeerId, u64>,
+    back: Back,
 }
 
 impl Transfers {
@@ -57,7 +57,7 @@ impl Transfers {
     }
 
     /// What those that are over asked for and didn't get, since this was last asked.
-    pub fn given_up(&mut self) -> HashMap<PeerId, u64> {
+    pub fn given_up(&mut self) -> Back {
         std::mem::take(&mut self.back)
     }
 

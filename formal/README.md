@@ -3,20 +3,97 @@
 Of the code itself, never of a description of it. `formal/check.sh` proves all of
 it, and so do the checks for every version. What isn't here is only tested.
 
-[Kani](https://model-checking.github.io/kani/) takes the real functions and
-tries every input there is, within the limits given here.
+[Kani](https://model-checking.github.io/kani/) takes the real functions and tries
+every input there is, within the limits given here. Most of this is proven **by
+induction**: from *any* valid state, whatever happens next, the state after it is
+valid too. So nothing ever leads anywhere else, however long it goes on and in
+whatever order things happen.
+
+## A whole transfer
+
+`fileshare-core`, `engine/whole.rs`. From any valid state of a transfer, each of
+these leads to a valid one:
+
+* anything the other side or someone else sends, asked for or not, once or twice, late
+  or never: what files are made of, that some are gone, pieces, pieces to be changed back
+* a connection ends, whenever that is
+* something is asked for, looked for here, found or not
+* the disk writes, saves and moves, fails to, is full, or isn't there any more
+* the list of files can't be read, at any time
+* FileShare ends, at any time, and starts again with what was saved
+* the user pauses, goes on, wants other files, tries again, or goes on without some
+
+That's done for one file and one byte of it that nothing is said of, so it holds
+for all of them. A state is valid if, among other things:
+
+* a byte that's missing is asked about, or will be, or it's known which piece it's in,
+  and that piece is really on its way, looked for or being written
+* what's safe is here, what's to be made safe is here, and a file only gets its place,
+  or is said to have it, once every byte of it is here and saved
+* a file is never moved while someone looks for it, and it's looked for after a crash
+* a file that's all here gets its place, unless the user left it out
+
+| So | Where |
+| --- | --- |
+| It's only complete if every wanted file has its place, and every byte of it is there for good | `it_is_settled` |
+| As long as something is missing, there's something to do: something is on its way, or is asked for next, or it waits for a reason that's shown | `something_is_left_to_do`, `it_asks_about_files`, `engine/paths.rs`, `engine/line.rs` |
+| Whatever worked takes nothing back: a byte only gets further, until its file is in its place. Only what failed is done again | `check_on` in most steps |
+
+### Two devices, or more
+
+| Proven | Where |
+| --- | --- |
+| Sender and receiver may do anything at any time (pause, resume, accept, cancel, start again, lose the connection), and messages may come late, twice, or in another order. Files move only if both want that and nobody waits. Once they're connected, both know the same after three messages, and nobody waits for ever for something that's over | `engine/rules.rs` |
+| One set back to an older state, as from a backup, catches up. Whatever the other one says, also against all rules, changes only what's known of that one | same |
+| However many devices send the same to each other: one that promises something and doesn't send it is waited for once at most, and in the end the sender is asked | `engine/shares.rs` |
+
+A receiver takes anything from anyone, as the steps above do. So with any number of
+devices, honest or not, each of them stays in a valid state.
+
+### What it stands on
+
+The proof of a whole transfer takes sets of bytes, the pieces, and which part is
+next as what's known of them, or it would never end. That's proven of the real ones
+first, and then that they do nothing but what the proof takes for granted
+(`…_is_known`).
 
 | Proven | Limits | Where |
 | --- | --- | --- |
-| A transfer: sender and receiver may do anything at any time (pause, resume, accept, cancel, restart, lose the connection), and messages may come late, twice or in another order. Nothing leads to a state that shouldn't be; files move only if both want that and nobody waits; once they're connected both know the same after three messages, and nobody waits for ever for something that's over. | Two devices, by induction from any state there can be. Fewer than 2^64 changes of one transfer | `fileshare-core`, `engine/rules.rs` |
-| One set back to an older state, as from a backup, catches up. Whatever the other side says, also against all rules, changes only what's known of the other side. A file that couldn't be read and then can be is never waited for in vain. | same | same |
-| Which bytes and files are here, wanted, left out: what's put in is in, what's taken out isn't, nothing else changes, and what comes next is the first there is. So a transfer is only complete if every wanted file has its place or was left out. | Any numbers. Sets with up to two separate parts at first, as nothing looks further than the next one | `fileshare-core`, `engine/ranges.rs` |
-| Every piece that's known and not here is in one state, and in the list to ask for only if it can be. Of those with the same content one comes, and whoever waits for it gets it too, or one of those that wait comes instead. | Any state of up to two pieces, and one more | `fileshare-core`, `engine/pieces.rs` |
-| Every part of a large file is asked about unless it's here, and none twice. | Files of up to two parts of 16 MiB | `fileshare-core`, `engine/get.rs` |
-| Wherever a file may be cut, its chunks are all of it: none is empty or too long, and only the last is shorter than the shortest. | Files of 12 bytes, 4 places to cut, chunks of 2 to 5 bytes | `fileshare-core`, `cdc.rs` |
-| As long as something is missing there's a connection to ask for it on, or something is on its way already. One that was given up on is asked only if all were, and none for more than it answers. What's stuck goes to another one that works. | Up to three connections of any speed, with anything on its way. How long a chunk takes counts as any time there is | `fileshare-core`, `engine/paths.rs` |
-| What's asked for, or waits for a slow disk or module, is never more than there's room for, plus one chunk of each transfer. Who has nothing on its way can always ask for something. | Any sizes, and any number of transfers | `fileshare-core`, `engine/line.rs` |
-| Whatever a sender sends, also unasked or longer than asked for: what's kept of it is never more than half as much again, and two messages of each transfer. | Any sizes, and any number of transfers | `fileshare-core`, `engine/line.rs` |
+| Which bytes and files are here, wanted, or left out: what's put in is in, what's taken out isn't, nothing else changes, and what comes next is the first there is | Sets with up to two separate parts, as nothing looks further than the next one | `engine/ranges.rs` |
+| Every piece that's known and not here is in one state. Of those with the same content one comes, and whoever waits for it gets it too, or one of those that wait comes instead | Any state of up to two pieces, and one more | `engine/pieces.rs` |
+| Every part of a large file is asked about unless it's here, and none twice | Files of up to two parts of 16 MiB | `engine/get.rs` |
+| Wherever a file may be cut, its chunks are all of it: none is empty or too long, and only the last is shorter than the shortest | Files of 12 bytes, 4 places to cut, chunks of 2 to 5 bytes | `cdc.rs` |
+| What's asked for is asked on a connection that answers, and what's stuck goes to another one | Up to three connections of any speed, with anything on its way | `engine/paths.rs` |
+| What's asked for, or waits for a slow disk or module, is never more than there's room for. Whatever a sender sends, also unasked or longer than asked for: what's kept is never more than half as much again, and two messages of each transfer | Any sizes, and any number of transfers | `engine/line.rs` |
+
+## Modules
+
+Whatever a module does, or the lack of one on either side, reaches a transfer only as
+one of the steps above. So they hold with a module on one device, on both, or on
+none:
+
+* One that **connects** devices brings messages, late or not at all, or a connection that
+  ends. If only one side has it, there's none. That nobody changes what it brings is what
+  the encryption is for.
+* One that **finds** devices says where one might be. Who answers there has to
+  be that device: that's checked with its key.
+* One that **changes** pieces gives something back, or fails, or never answers. What it
+  gives is checked like everything else. If the other side lacks it, it isn't used, or the transfer
+  waits and says for which.
+
+What each does by itself:
+
+| Module | Proven | Where |
+| --- | --- | --- |
+| Groups | From any state of the one who made the group and of a member, whatever is lost, late, or comes twice: both stay in a valid one, and know the same in the end, also after a backup of either. Nobody else can say yes for someone | `fileshare-daemon`, `groups/rules.rs` |
+| Relays | Whatever is opened, taken and closed: a channel is between the same two connections until it's closed, and what goes in at one end comes out at the other one only | `fileshare-rendezvous`, `channels.rs` |
+| QUIC, ICE | They share a port. What one side sends to get through a router, or to connect, gets to the part of the other that it's for, and never to another one | `fileshare-nat`, `datagram.rs` |
+| ICE | Anything that anyone sends there is read without a crash, and the address one side writes is the one the other reads | `fileshare-nat`, `stun/codec.rs` |
+| Bluetooth, sending to other devices | A file arrives whole or not at all, and is only said to have arrived if it did. Anything the other side sends is read without a crash, and never more is kept than was allowed | `fileshare-bluetooth`, `obex.rs` |
+| Compression, and parts that are here already | What they give is taken, or fails, in a valid state: `something_comes_packed`, `it_stays_packed`, `it_is_found`, `it_is_not_found_here` | `fileshare-core`, `engine/whole.rs` |
+
+TCP, WebRTC, the server, the local network, BitTorrent, IPFS and Nostr have no
+rules of their own beyond what's said above. That they connect and find devices is tested.
 
 ## Someone in between
 
@@ -62,10 +139,25 @@ a pairing code. The checks don't run them.
 * What happens when the disk loses what it had saved, or when two devices have
   the same key, because someone copied FileShare's folder.
 * That it always finishes with modules: one can always keep a transfer waiting.
-* What the proofs above take for granted: Rust's own maps and sets work, what
-  was synced is on the disk, nobody else writes into the folder for unfinished
-  files, two pieces with the same BLAKE3 hash are the same, and a file that has
-  the same size and time as before has the same content.
+* What the proofs above take for granted:
+  * Rust's own maps and sets work.
+  * What was synced is on the disk, and nobody else writes into the folder for
+    unfinished files.
+  * Two pieces with the same BLAKE3 hash are the same, and a file that has the
+    same size and time as before has the same content.
+  * In the list of files each begins where the one before it ends, and the list
+    says the same every time it can be read. That's tested (`engine/list.rs`).
+  * Whatever is begun ends at some time, well or not: writing, saving, moving, and
+    what a module was asked to do.
+  * What's done with many files or parts one after the other is as many steps, so
+    it's proven for any one of them.
+  * No more than three files or parts of files are looked at for the same byte at once.
+  * One transfer changes fewer than 2^64 times.
+  * The clock of a device that made a group isn't behind what it said before it was set
+    back to a backup.
+* How the sender finds and reads what it's asked for. What's wrong with it is noticed by the
+  receiver, which is proven. That it answers at all is tested.
+* How fast anything is, and that speed limits are kept: tested.
 * That what the proven parts decide is done: reading, writing, saving, moving
   files to their place, and sending. That's tested, also with everything
   happening at random (`engine/chaos.rs`).

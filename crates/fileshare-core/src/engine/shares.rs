@@ -13,11 +13,12 @@ use super::{
     asked::Asked,
     change,
     deal::Transfer,
-    get::{Get, Got, Key},
+    get::{Few, Get, Got, Key},
     give::Served,
     line::Wrote,
     list::{Entry, List},
     paths::Lane,
+    pieces::Pieces,
     ranges::Ranges,
     rules::{End, Waits},
     take::{place_of, InFlight},
@@ -152,11 +153,32 @@ impl Other {
         new.for_each(|r| self.soon[0].note(r));
     }
 
+    /// What they asked for should be there by now.
+    fn looks(&mut self) {
+        let [lately, before] = std::mem::take(&mut self.soon);
+        self.soon[1] = lately;
+        // Who says that without end isn't believed any more.
+        let late = &mut self.past.late;
+        *late = match before.is_empty() {
+            false => (*late + 1).min(2 * LATE),
+            true => late.saturating_sub(1),
+        };
+        self.breaks(before);
+    }
+
+    /// Whether to wait for what they've asked for. Nobody has to break that many promises.
+    fn is_believed(&self) -> bool {
+        self.past.late < LATE && !self.broken.is_full()
+    }
+
     /// What they asked for doesn't come.
     fn breaks(&mut self, these: Ranges) {
         for r in these.iter() {
             self.soon.iter_mut().for_each(|s| s.unnote(r.clone()));
-            self.broken.note(r);
+            // Once that's too much, it stays so.
+            if !self.broken.is_full() {
+                self.broken.insert(r);
+            }
         }
     }
 
@@ -249,13 +271,19 @@ impl Choice<'_> {
     }
 
     /// Some of what's to be got, from where this got to. Whether that's all there is.
-    fn some(&self, get: &Get, from: &mut Key, count: usize, bytes: u64) -> (Vec<At>, bool) {
-        let (mut out, mut sum) = (Vec::new(), 0);
+    fn some<H: Ord + Copy>(
+        &self,
+        pieces: &Pieces<H>,
+        from: &mut Key,
+        count: usize,
+        bytes: u64,
+    ) -> (Few<At>, bool) {
+        let (mut out, mut sum) = (Few::default(), 0);
         for _ in 0..LOOKS {
             if out.len() >= count || sum >= bytes {
                 break;
             }
-            let Some(((first, _), (at, len))) = get.pieces.todo(*from).next() else {
+            let Some(((first, _), (at, len))) = pieces.todo(*from).next() else {
                 return (out, true);
             };
             let whole = at..at + u64::from(len);
@@ -340,7 +368,7 @@ impl Swarm {
     fn choice(&self, who: &PeerId, now: Instant) -> Choice<'_> {
         let other = self.others.get(who);
         let there = self.others.values().filter(|o| o.is_there(now));
-        let soon = self.others.values().filter(|o| o.past.late < LATE);
+        let soon = self.others.values().filter(|o| o.is_believed());
         let soon = soon.flat_map(|o| &o.soon).filter(|s| !s.is_empty());
         Choice {
             has: other.map(|o| &o.has),
@@ -361,7 +389,7 @@ impl Swarm {
         (count, bytes): (usize, u64),
         more: bool,
         now: Instant,
-    ) -> (Vec<At>, bool) {
+    ) -> (Few<At>, bool) {
         if let Some((again, new)) = get.pieces.again.take() {
             let others = self.others.values_mut().map(|o| {
                 o.dry = None;
@@ -375,11 +403,13 @@ impl Swarm {
             }
         }
         if count == 0 || bytes == 0 {
-            return (Vec::new(), false);
+            return (Few::default(), false);
         }
         loop {
             let mut far = self.others.get(who).map_or(self.far, |o| o.far);
-            let (some, all) = self.choice(who, now).some(get, &mut far.from, count, bytes);
+            let (some, all) = self
+                .choice(who, now)
+                .some(&get.pieces, &mut far.from, count, bytes);
             let other = self.others.get_mut(who);
             let last = far.round == LAST[usize::from(other.is_some())];
             let next = some.is_empty() && all && !last && (other.is_some() || !more);
@@ -423,15 +453,7 @@ impl Swarm {
         }
         self.looked = now;
         for o in self.others.values_mut() {
-            let [lately, before] = std::mem::take(&mut o.soon);
-            o.soon[1] = lately;
-            // Who says that without end isn't believed any more.
-            let late = &mut o.past.late;
-            *late = match before.is_empty() {
-                false => (*late + 1).min(2 * LATE),
-                true => late.saturating_sub(1),
-            };
-            o.breaks(before);
+            o.looks();
         }
     }
 
@@ -1214,6 +1236,96 @@ impl Node {
         }
         drop(st);
         self.inner.wake.notify_one();
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::engine::{
+        pieces::Piece,
+        ranges::known::{any, has_byte},
+        whole::{any_one, anything, one},
+    };
+
+    fn any_rank(_: u64, _: (u32, u32)) -> u8 {
+        // It's somebody's turn in the end.
+        static mut SKIPS: bool = false;
+        let skips = unsafe { std::mem::replace(&mut *std::ptr::addr_of_mut!(SKIPS), true) };
+        kani::any_where(|n| *n <= 2 && (!skips || *n == 0))
+    }
+
+    /// Whatever the others say that they have, and don't send: a piece that waits is asked of the
+    /// sender in the end, unless one of them has just promised it.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::stub(Ranges::has_all, crate::engine::ranges::known::has_all)]
+    #[kani::stub(Ranges::next, crate::engine::ranges::known::part)]
+    #[kani::stub(Ranges::next_missing, crate::engine::ranges::known::next_missing)]
+    #[kani::stub(rank, any_rank)]
+    fn the_sender_is_asked_in_the_end() {
+        any_one();
+        let piece = Piece {
+            at: one().byte,
+            len: kani::any_where(|n| *n > 0),
+            ..anything()
+        };
+        kani::assume(piece.at < 1 << 60);
+        let it = crate::engine::pieces::known::waits::<u8>(piece, kani::any());
+        let has = any();
+        let choice = |round: u8| Choice {
+            has: None,
+            round,
+            part: kani::any_where(|n| *n > 0),
+            turn: (0, 0),
+            have: vec![&has],
+            soon: Vec::new(),
+        };
+        let mut from = Key::default();
+        let (some, _) = choice(LAST[0]).some(&it, &mut from, 1, 1);
+        assert!(some.first() == Some(&(piece.at, piece.len)));
+        std::mem::forget((some, it));
+    }
+
+    /// Whatever one of the others says that they'll have soon, and how often: for the same byte
+    /// nobody waits for longer than until it's looked through twice, and never again after that.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(Ranges::insert, crate::engine::ranges::known::insert)]
+    #[kani::stub(Ranges::remove, crate::engine::ranges::known::remove)]
+    #[kani::stub(Ranges::count, crate::engine::ranges::known::count)]
+    #[kani::stub(Ranges::is_empty, crate::engine::ranges::known::is_empty)]
+    #[kani::stub(Ranges::is_full, crate::engine::ranges::known::is_full)]
+    #[kani::stub(Ranges::note, crate::engine::ranges::known::note)]
+    #[kani::stub(Ranges::unnote, crate::engine::ranges::known::unnote)]
+    fn a_promise_counts_once() {
+        any_one();
+        let mut o = Other {
+            has: any(),
+            soon: [any(), any()],
+            broken: any(),
+            past: Past {
+                late: kani::any_where(|n| *n <= 2 * LATE),
+                ..Past::default()
+            },
+            ..Other::default()
+        };
+        let waits = |o: &Other| has_byte(&o.soon[0]) || has_byte(&o.soon[1]);
+        // If too much was broken, they aren't believed at all.
+        let never = |o: &Other| has_byte(&o.broken) && !waits(o) || o.broken.is_full();
+        let (was, long) = (never(&o), has_byte(&o.soon[1]));
+        match kani::any() {
+            0u8 => o.asked([kani::any()..kani::any()].into_iter()),
+            1 => o.has(kani::any()..kani::any()),
+            _ => {
+                o.looks();
+                assert!(!has_byte(&o.soon[0]));
+                assert!(!long || never(&o));
+            }
+        }
+        assert!(!was || never(&o));
+        assert!(!o.broken.is_full() || !o.is_believed());
+        std::mem::forget(o);
     }
 }
 

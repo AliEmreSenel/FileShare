@@ -2,7 +2,7 @@
 
 use super::{
     deal::Transfer,
-    get::Lack,
+    get::{Held, Lack},
     list::{List, Listed},
     ranges::Ranges,
     rules::Waits,
@@ -152,7 +152,7 @@ impl Transfer {
     }
 
     /// The files that don't come, and those that can't be had right now.
-    fn not_had(&self) -> (&Ranges, &BTreeMap<u64, Lack>) {
+    fn not_had(&self) -> (&Ranges, &Held) {
         match self.sends() {
             true => (&self.rec.left, &self.give.held),
             false => (&self.get.got.left, &self.get.held),

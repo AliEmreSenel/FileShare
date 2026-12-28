@@ -4,6 +4,8 @@
 //! no more is asked for than there's room for, and what nobody asked for is left
 //! out if there's none.
 
+#[cfg(kani)]
+use super::small::{watch, HashMap};
 use super::{
     change::Packed,
     deal::Transfer,
@@ -12,7 +14,10 @@ use super::{
     Node, State,
 };
 use crate::{id::PeerId, manifest::TransferId};
-use std::collections::{hash_map, HashMap, VecDeque};
+#[cfg(not(kani))]
+use std::collections::HashMap;
+use std::collections::VecDeque;
+#[cfg(not(kani))]
 use tokio::sync::watch;
 
 /// Messages of one transfer that are checked and written side by side, unless
@@ -53,6 +58,12 @@ pub(super) struct Line {
     goes: watch::Sender<()>,
 }
 
+/// Says whether someone still waits for what's changed back.
+pub(super) type Goes = watch::Receiver<()>;
+
+/// How many bytes of what was asked of whom don't come.
+pub(super) type Back = HashMap<PeerId, u64>;
+
 /// Chunks that were asked for, until they come.
 #[derive(Default)]
 pub(super) struct OnTheWay {
@@ -60,7 +71,7 @@ pub(super) struct OnTheWay {
     bytes: u64,
     /// How much of it was given up, by whom it was asked of, and not yet given
     /// back to the limits.
-    back: HashMap<PeerId, u64>,
+    back: Back,
 }
 
 impl std::ops::Deref for OnTheWay {
@@ -72,7 +83,7 @@ impl std::ops::Deref for OnTheWay {
 
 impl<'a> IntoIterator for &'a OnTheWay {
     type Item = (&'a u64, &'a InFlight);
-    type IntoIter = hash_map::Iter<'a, u64, InFlight>;
+    type IntoIter = <&'a HashMap<u64, InFlight> as IntoIterator>::IntoIter;
     fn into_iter(self) -> Self::IntoIter {
         self.all.iter()
     }
@@ -114,7 +125,7 @@ impl OnTheWay {
     }
 
     /// How many bytes that was since this was last asked.
-    pub fn given_up(&mut self) -> HashMap<PeerId, u64> {
+    pub fn given_up(&mut self) -> Back {
         std::mem::take(&mut self.back)
     }
 }
@@ -201,7 +212,7 @@ impl Line {
 
     /// A chunk that takes up `size`. If someone has to begin with changing it back,
     /// it's until what comes back here is over.
-    pub fn unpack(&mut self, packed: Packed, size: u64) -> Option<watch::Receiver<()>> {
+    pub fn unpack(&mut self, packed: Packed, size: u64) -> Option<Goes> {
         self.here += size;
         self.unpacked.insert(packed.at.0, size);
         self.packed.push_back(packed);
@@ -212,7 +223,7 @@ impl Line {
     }
 
     /// The next one of them.
-    pub fn next_packed(&mut self, goes: &watch::Receiver<()>) -> Option<Packed> {
+    pub fn next_packed(&mut self, goes: &Goes) -> Option<Packed> {
         goes.has_changed().ok()?;
         let next = self.packed.pop_front();
         self.unpacking -= usize::from(next.is_none());
@@ -220,7 +231,7 @@ impl Line {
     }
 
     /// It's changed back, or can't be. Whether someone waits for it.
-    pub fn is_unpacked(&mut self, chunk: &u64, goes: &watch::Receiver<()>) -> bool {
+    pub fn is_unpacked(&mut self, chunk: &u64, goes: &Goes) -> bool {
         let len = goes.has_changed().ok();
         let len = len.and_then(|_| self.unpacked.remove(chunk));
         self.here -= len.unwrap_or_default();
@@ -249,6 +260,10 @@ impl Transfer {
     /// Nothing more is to be written of it, but for what's being written.
     pub(super) fn stops(&mut self) {
         self.nothing_comes(|_| true);
+        self.nothing_waits();
+    }
+
+    pub(super) fn nothing_waits(&mut self) {
         self.line.goes = watch::Sender::default();
         self.line.packed.clear();
         self.line.unpacking = 0;
@@ -261,9 +276,8 @@ impl Transfer {
         for came in std::mem::take(&mut self.line.waits) {
             self.line.here -= came.data.len() as u64;
             self.line.count -= came.expected.len();
-            for w in came.expected.iter().flat_map(|(.., to)| to) {
-                self.get.not_written(w.piece.at);
-            }
+            let to = came.expected.iter().flat_map(|(.., to)| to);
+            to.for_each(|w| self.get.not_written(w.piece.at));
         }
     }
 }
@@ -335,6 +349,57 @@ mod proofs {
     use crate::manifest::MAX_CHUNK_SIZE;
 
     const CHUNK: u64 = MAX_CHUNK_SIZE as u64;
+
+    /// Nothing waits unless someone is at work, who takes the next one when they're done.
+    fn goes_on(it: &Line) -> bool {
+        (it.waits.is_empty() || it.at_work > 0) && (it.packed.is_empty() || it.unpacking > 0)
+    }
+
+    /// Whatever happens to what came, in whatever order: it doesn't wait for ever.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn nothing_waits_alone() {
+        let came = || Came {
+            from: None,
+            expected: Vec::new(),
+            data: Vec::new(),
+        };
+        let packed = |at| Packed {
+            at: (at, 0),
+            by: Vec::new(),
+            data: Vec::new(),
+        };
+        let mut it = known::line(None);
+        it.at_work = kani::any();
+        it.count = 0;
+        if kani::any() {
+            it.waits.push_back(came());
+        }
+        if kani::any() {
+            it.packed.push_back(packed(kani::any()));
+        }
+        kani::assume(goes_on(&it) && it.at_work < usize::MAX);
+        match kani::any() {
+            0u8 => {
+                let now = it.add(came(), &known::full(it.here));
+                assert!(now.is_some() || !it.waits.is_empty());
+                std::mem::forget(now);
+            }
+            1 => {
+                // Whoever is done was at work.
+                kani::assume(it.at_work > 0);
+                std::mem::forget(it.wrote(0, 0));
+            }
+            2 => std::mem::forget(it.unpack(packed(kani::any()), kani::any::<u32>().into())),
+            3 => {
+                kani::assume(it.unpacking > 0);
+                std::mem::forget(it.next_packed(&known::goes()));
+            }
+            _ => _ = it.is_unpacked(&kani::any(), &known::goes()),
+        }
+        assert!(goes_on(&it));
+        std::mem::forget(it);
+    }
 
     fn full(bytes: u64) -> Full {
         Full {
@@ -890,6 +955,91 @@ mod tests {
                 until(&bob, id, |s| *s == Status::AwaitingDecision).await;
             }
             assert_eq!(ann.transfer(&id).unwrap().rate_limit, Some(7_000));
+        }
+    }
+}
+
+#[cfg(kani)]
+pub(super) mod known {
+    use super::*;
+    use crate::engine::whole::{anything, elapsed, now};
+
+    /// One that was asked for of someone, if any.
+    pub fn asked(at: Option<u64>) -> OnTheWay {
+        let len = kani::any_where(|n| *n <= 1 << 50);
+        let of = || InFlight {
+            at: now(),
+            due: now(),
+            waited: elapsed(&now()),
+            sess: kani::any(),
+            len,
+            ..anything()
+        };
+        let one = at.map(|at| (at, of()));
+        OnTheWay {
+            all: HashMap::of([one, None, None]),
+            bytes: if at.is_some() { len } else { 0 },
+            back: Back::default(),
+        }
+    }
+
+    /// One that's being changed back, if any.
+    pub fn line(unpacked: Option<u64>) -> Line {
+        let here = kani::any_where(|n| *n <= 1 << 50);
+        let len = kani::any_where(|n| *n <= here);
+        Line {
+            waits: VecDeque::new(),
+            at_work: kani::any_where(|n| 0 < *n && *n <= WRITES),
+            here,
+            count: kani::any_where(|n| 1 < *n && *n <= 1 << 30),
+            unpacked: HashMap::of([unpacked.map(|at| (at, len)), None, None]),
+            packed: VecDeque::new(),
+            unpacking: kani::any_where(|n| *n <= WRITES),
+            goes: watch::Sender::default(),
+        }
+    }
+
+    /// This one waits to be written.
+    pub fn waits(it: &mut Line, w: Write) {
+        it.waits.push_back(Came {
+            from: None,
+            expected: vec![(w.piece.at, w.piece.len, vec![w])],
+            data: Vec::new(),
+        });
+    }
+
+    /// Some were written: what's next.
+    pub fn wrote(it: &mut Line) -> Option<Came> {
+        it.wrote(0, kani::any_where(|n| *n <= 1))
+    }
+
+    /// What waits to be written.
+    pub fn waiting(it: &Line) -> Option<&Came> {
+        it.waits.front()
+    }
+
+    pub fn goes() -> Goes {
+        watch::Sender::default().subscribe()
+    }
+
+    pub fn is_asked(it: &OnTheWay, at: u64) -> bool {
+        it.all.contains_key(&at)
+    }
+
+    pub fn is_idle(it: &Line) -> bool {
+        it.unpacked.is_empty()
+    }
+
+    pub fn is_unpacked(it: &Line, at: u64) -> bool {
+        it.unpacked.contains_key(&at)
+    }
+
+    /// What there is of all, with one that has so much.
+    pub fn full(its: u64) -> Full {
+        Full {
+            bytes: kani::any_where(|n| its <= *n && *n <= 1 << 60),
+            at_work: kani::any(),
+            among: kani::any(),
         }
     }
 }

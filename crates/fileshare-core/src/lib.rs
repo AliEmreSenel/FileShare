@@ -18,9 +18,22 @@
 //! `docs/PROTOCOL.md`: a receiver-driven pull of individually-verified
 //! pieces, saved progress, and automatic resumption over any path after any
 //! failure.
+#![cfg_attr(kani, recursion_limit = "4096")]
 
 #[cfg(all(test, target_os = "linux"))]
 extern crate self as fileshare_core;
+
+/// Nothing is logged in a proof.
+#[cfg(kani)]
+extern crate self as tracing;
+#[cfg(kani)]
+macro_rules! nothing {
+    ($($what:tt)*) => {
+        ()
+    };
+}
+#[cfg(kani)]
+pub(crate) use {nothing as debug, nothing as error, nothing as info, nothing as warn};
 
 pub mod cdc;
 pub mod crypto;

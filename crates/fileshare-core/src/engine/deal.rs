@@ -2,6 +2,8 @@
 //! its user can do with it. How files are sent is in [`give`](super::give), and how they're received
 //! in [`take`](super::take).
 
+#[cfg(kani)]
+use super::small::{HashMap, HashSet};
 use super::{
     change::Changer,
     get::{Choice, Get},
@@ -22,8 +24,9 @@ use crate::{
 
 /// Whether what was received so far is there, in a folder of its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(super) enum Folder {
-    /// Nobody has looked since the start.
+    /// Nobody has looked since the start, or since what's known of it could be wrong.
     #[default]
     New,
     There,
@@ -180,7 +183,6 @@ impl Transfer {
         for at in got.names.values_mut().chain(got.moving.values_mut()) {
             at.0 = fsio::relocated(std::mem::take(&mut at.0));
         }
-        let choice = got.choice.clone();
         self.get = Get::new(got, self.get.staging.clone());
         // A sender makes a new one, if it wasn't done.
         if !self.is_open() || self.sends() && !self.rec.listed {
@@ -189,7 +191,7 @@ impl Transfer {
         let list = List::open(store.list(&self.rec.id), self.rec.listed)?;
         self.pages = self.rec.pages;
         if !self.sends() {
-            self.get.choose(choice, &list)?;
+            self.get.starts_over(&list)?;
             self.get.changed = false;
         }
         self.list = Some(list);
@@ -424,20 +426,20 @@ impl Transfer {
             self.regions.retain(|region, asked| {
                 let gone = is(asked.sess);
                 if gone {
-                    let _ = get.unseek(region, list);
+                    get.unseek(region, list);
                 }
                 !gone
             });
         }
     }
 
-    /// Look at what's wrong with it, now or later the more often it was of no use.
     /// Ask again for what couldn't be had.
     pub fn tries_all(&mut self) {
         self.get.unhold();
         self.rec.deal.wait(Waits::FILES, false);
     }
 
+    /// Look at what's wrong with it, the later the more often it was of no use.
     pub fn look_later(&mut self) {
         // To see if there's room again something is written: that's not done as often.
         let most = if self.rec.deal.mine.waits.has(Waits::FULL) {

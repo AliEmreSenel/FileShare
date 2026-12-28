@@ -10,7 +10,7 @@ use std::ops::Range;
 
 /// Of what someone else says, no more separate parts are noted. Who says something else each time
 /// isn't worth more memory, and what isn't noted is only asked for or shown a little worse.
-pub const NOTED: usize = 1 << 17;
+pub const NOTED: usize = if cfg!(kani) { 2 } else { 1 << 17 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "Vec<(u64, u64)>", into = "Vec<(u64, u64)>")]
@@ -89,8 +89,25 @@ impl Ranges {
         self.all.range(from..).next().map(|(from, to)| *from..*to)
     }
 
+    #[cfg(not(kani))]
     pub fn iter(&self) -> impl Iterator<Item = Range<u64>> + '_ {
         self.all.iter().map(|(from, to)| *from..*to)
+    }
+
+    /// The same, by what's proven of it. What's done with one part after the other is as many steps,
+    /// so any one part is enough.
+    #[cfg(kani)]
+    pub fn iter(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        let mut end = None;
+        std::iter::from_fn(move || {
+            if let Some(end) = end {
+                known::is_last(self, end);
+                return None;
+            }
+            let next = known::part(self, 0);
+            end = Some(next.as_ref().map_or(0, |next| next.end));
+            next
+        })
     }
 
     /// Those of these that are in it.
@@ -103,8 +120,15 @@ impl Ranges {
         })
     }
 
-    /// Those of these that aren't.
+    /// Those of these that aren't. For the proofs one of them is enough, as with [`Self::iter`].
     pub fn missing(&self, r: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
+        #[cfg(kani)]
+        return known::gap(self, r).into_iter();
+        #[cfg(not(kani))]
+        self.gaps(r)
+    }
+
+    fn gaps(&self, r: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
         let mut at = r.start;
         std::iter::from_fn(move || {
             let from = self.next_missing(at);
@@ -112,6 +136,15 @@ impl Ranges {
             at = to;
             (from < to).then_some(from..to)
         })
+    }
+
+    /// Those of these that are in none of them.
+    pub fn without(r: Range<u64>, them: &[&Ranges]) -> Ranges {
+        let mut some = Ranges::from(r.clone());
+        for one in them {
+            one.within(r.clone()).for_each(|r| some.remove(r));
+        }
+        some
     }
 
     pub fn count_in(&self, r: Range<u64>) -> u64 {
@@ -136,16 +169,21 @@ impl Ranges {
         self.all.insert(new.start, new.end);
     }
 
+    /// Nothing more is noted of what someone says.
+    pub fn is_full(&self) -> bool {
+        self.parts() >= NOTED
+    }
+
     /// Someone else says so.
     pub fn note(&mut self, new: Range<u64>) {
-        if self.parts() < NOTED || self.has(new.start.saturating_sub(1)) {
+        if !self.is_full() || self.has(new.start.saturating_sub(1)) {
             self.insert(new);
         }
     }
 
     /// Someone else says that it isn't so any more. With too many parts none are left.
     pub fn unnote(&mut self, r: Range<u64>) {
-        if self.parts() >= NOTED {
+        if self.is_full() {
             *self = Self::default();
         }
         self.remove(r);
@@ -243,11 +281,12 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+    use crate::engine::whole::{any_one, any_small_one, small_number};
 
     /// Any set of two parts, one or none. What's done with one never looks further than the next, but
     /// where a range covers several.
-    fn some(most: u64) -> Ranges {
-        let (first, second) = (any(most), any(most));
+    fn some(number: fn() -> u64) -> Ranges {
+        let (first, second) = (number()..number(), number()..number());
         kani::assume(first.start < first.end && first.end < second.start);
         kani::assume(second.start < second.end);
         let one = |r: Range<u64>| kani::any::<bool>().then_some((r.start, r.end));
@@ -259,9 +298,8 @@ mod proofs {
         }
     }
 
-    fn any(most: u64) -> Range<u64> {
-        let to = |most: u64| kani::any_where(|n| *n <= most);
-        to(most)..to(most)
+    fn any() -> Range<u64> {
+        kani::any()..kani::any()
     }
 
     /// None is empty or touches the next.
@@ -277,7 +315,7 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(4)]
     fn they_are_counted() {
-        let (mut it, r) = (some(63), any(63));
+        let (mut it, r) = (some(small_number), small_number()..small_number());
         match kani::any() {
             true => it.insert(r),
             false => it.remove(r),
@@ -290,7 +328,7 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(4)]
     fn what_is_put_in_is_in_it_and_nothing_else() {
-        let (mut it, r, at) = (some(u64::MAX), any(u64::MAX), kani::any());
+        let (mut it, r, at) = (some(kani::any), any(), kani::any());
         let was = it.has(at);
         it.insert(r.clone());
         assert_eq!(it.has(at), was || r.contains(&at));
@@ -300,7 +338,7 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(4)]
     fn what_is_taken_out_is_not_and_everything_else_is() {
-        let (mut it, r, at) = (some(u64::MAX), any(u64::MAX), kani::any());
+        let (mut it, r, at) = (some(kani::any), any(), kani::any());
         let was = it.has(at);
         it.remove(r.clone());
         assert_eq!(it.has(at), was && !r.contains(&at));
@@ -311,7 +349,7 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(4)]
     fn nothing_is_passed_over() {
-        let (it, from, at): (_, u64, u64) = (some(u64::MAX), kani::any(), kani::any());
+        let (it, from, at): (_, u64, u64) = (some(kani::any), kani::any(), kani::any());
         let missing = it.next_missing(from);
         assert!(missing >= from && !it.has(missing));
         assert!(!(from..missing).contains(&at) || it.has(at));
@@ -323,7 +361,7 @@ mod proofs {
             }
             None => assert!(at < from || !it.has(at)),
         }
-        let r = any(u64::MAX);
+        let r = any();
         if it.has_all(r.clone()) {
             assert!(!r.contains(&at) || it.has(at));
         } else {
@@ -335,7 +373,7 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(4)]
     fn what_is_in_it_and_what_is_not_are_all() {
-        let (it, r, at) = (some(u64::MAX), any(u64::MAX), kani::any());
+        let (it, r, at) = (some(kani::any), any(), kani::any());
         let is_in = |all: &mut dyn Iterator<Item = Range<u64>>| {
             let (mut times, mut last) = (0, r.start);
             for part in all {
@@ -348,13 +386,96 @@ mod proofs {
         let wanted = r.contains(&at);
         let has = is_in(&mut it.within(r.clone()));
         assert_eq!(has, u32::from(wanted && it.has(at)));
-        let not = is_in(&mut it.missing(r.clone()));
+        let not = is_in(&mut it.gaps(r.clone()));
         assert_eq!(not, u32::from(wanted && !it.has(at)));
     }
 
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn those_in_none_are_left() {
+        let (a, b, r, at) = (one(kani::any), one(kani::any), any(), kani::any());
+        let left = Ranges::without(r.clone(), &[&a, &b]);
+        assert_eq!(left.has(at), r.contains(&at) && !a.has(at) && !b.has(at));
+    }
+
+    /// Whatever the set is, and whatever is done with it: what's known of it afterwards is what
+    /// [`known`] allows. So what's proven with that is so for the real one. Nothing is done with
+    /// the numbers but to compare them, and there are few of them: so small ones do for all.
+    fn as_known(does: impl FnOnce(&mut Ranges, Ranges, Range<u64>)) {
+        any_small_one();
+        let mut it = some(small_number);
+        let was = known::of(&it);
+        does(&mut it, was, small_number()..small_number());
+        kani::cover!(true, "it can get this far");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn what_is_asked_of_it_is_known() {
+        as_known(|it, was, r| {
+            let at = r.start;
+            assert!(known::may_have(&was, at, it.has(at)));
+            assert!(known::may_have_all(&was, &r, it.has_all(r.clone())));
+            assert!(known::may_miss(&was, at, it.next_missing(at)));
+            assert!(known::may_be_next(&was, at, &it.next(at)));
+            assert!(known::may_count(&was, it.count()));
+            assert!(it.is_empty() == (it.count() == 0));
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn what_is_missing_is_known() {
+        as_known(|it, was, r| {
+            it.gaps(r.clone())
+                .for_each(|gap| assert!(known::may_be_gap(&was, &r, &gap)));
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn what_is_put_in_is_known() {
+        as_known(|it, was, r| match kani::any() {
+            true => {
+                it.insert(r.clone());
+                assert!(known::may_insert(&was, &r, &known::of(it)));
+            }
+            false => {
+                it.note(r.clone());
+                assert!(known::may_note(&was, &r, &known::of(it)));
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn what_is_taken_out_is_known() {
+        as_known(|it, was, r| match kani::any() {
+            true => {
+                it.remove(r.clone());
+                assert!(known::may_remove(&was, &r, &known::of(it)));
+            }
+            false => {
+                it.unnote(r.clone());
+                assert!(known::may_unnote(&was, &r, &known::of(it)));
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn what_is_in_none_is_known() {
+        any_small_one();
+        let (a, b) = (one(small_number), one(small_number));
+        let r = small_number()..small_number();
+        let known = (known::of(&a), known::of(&b));
+        let left = known::of(&Ranges::without(r.clone(), &[&a, &b]));
+        assert!(known::may_be_without(&r, &[&known.0, &known.1], &left));
+    }
+
     /// One part, or none.
-    fn one() -> Ranges {
-        let r = any(u64::MAX);
+    fn one(number: fn() -> u64) -> Ranges {
+        let r = number()..number();
         let all = (r.start < r.end).then_some((r.start, r.end));
         Ranges {
             count: r.end.saturating_sub(r.start),
@@ -365,10 +486,15 @@ mod proofs {
     /// None that should be found is passed over, and all that's found should be: whichever number is
     /// looked at.
     fn the_first_is_found(of: Option<&Ranges>) {
-        let (a, b, end) = (one(), one(), kani::any());
+        any_one();
+        let (a, b, end) = (one(kani::any), one(kani::any), kani::any());
         let at: u64 = kani::any();
         let is = at < end && !a.has(at) && !b.has(at) && of.is_none_or(|of| of.has(at));
-        match first_in_none(&[&a, &b], of, end) {
+        let first = first_in_none(&[&a, &b], of, end);
+        let known = (known::of(&a), known::of(&b), of.map(known::of));
+        let known = (&[&known.0, &known.1][..], known.2.as_ref(), end);
+        assert!(known::may_be_first(known, &first));
+        match first {
             Some(r) => {
                 assert!(r.start < r.end && r.end <= end);
                 assert!(!is || at >= r.start);
@@ -387,6 +513,304 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(5)]
     fn the_first_of_one_in_no_other_is_found() {
-        the_first_is_found(Some(&one()));
+        the_first_is_found(Some(&one(kani::any)));
+    }
+}
+
+/// What's known of a set after what's proven above, for two numbers and one range of them that
+/// nothing else is said of. That's enough to prove something for all there are, however large the set
+/// is: it stands for any set that's the same there. What each of the above may do to it is said once:
+/// whatever that allows is looked at, and the real one is proven to do nothing else.
+#[cfg(kani)]
+pub(super) mod known {
+    use super::*;
+    use crate::engine::whole::one;
+
+    /// Whether the number of the file is in it, that of the byte, all bytes of the file, and any.
+    const FILE: u64 = 1;
+    const BYTE: u64 = 2;
+    const ALL: u64 = 4;
+    const SOME: u64 = 8;
+    /// Nothing more is noted.
+    const FULL: u64 = 16;
+
+    fn is(it: &Ranges, bit: u64) -> bool {
+        it.count & bit != 0
+    }
+
+    pub fn has_file(it: &Ranges) -> bool {
+        is(it, FILE)
+    }
+
+    pub fn has_byte(it: &Ranges) -> bool {
+        is(it, BYTE)
+    }
+
+    pub fn has_every(it: &Ranges) -> bool {
+        is(it, ALL)
+    }
+
+    /// What's so for both numbers, if they're in it or aren't.
+    fn both(it: &Ranges, so: impl Fn(u64, bool) -> bool) -> bool {
+        so(one().file, is(it, FILE)) & so(one().byte, is(it, BYTE))
+    }
+
+    pub fn is_in(at: u64, r: &Range<u64>) -> bool {
+        r.start <= at && at < r.end
+    }
+
+    fn covers(r: &Range<u64>, all: &Range<u64>) -> bool {
+        r.start <= all.start && all.end <= r.end
+    }
+
+    fn apart(r: &Range<u64>, all: &Range<u64>) -> bool {
+        r.start >= r.end || r.end <= all.start || all.end <= r.start
+    }
+
+    /// Those that there can be.
+    fn is_sound(it: &Ranges) -> bool {
+        let (all, some, bytes) = (is(it, ALL), is(it, SOME), &one().bytes);
+        let same = one().file != one().byte || is(it, FILE) == is(it, BYTE);
+        // Of nothing, neither.
+        let nothing = bytes.start >= bytes.end;
+        same & if nothing { !all & !some } else { !all | some }
+            & both(it, |at, is| {
+                !is_in(at, bytes) || if is { some } else { !all }
+            })
+    }
+
+    /// The same for one that is as it really is.
+    pub fn of(it: &Ranges) -> Ranges {
+        let Range { start, end } = one().bytes;
+        let some = start < end && it.next(start).is_some_and(|r| r.start < end);
+        let all = start < end && it.has_all(start..end);
+        let bit = |is: bool, bit: u64| if is { bit } else { 0 };
+        let has = bit(it.has(one().file), FILE) | bit(it.has(one().byte), BYTE);
+        let known = Ranges {
+            all: BTreeMap::default(),
+            count: has | bit(all, ALL) | bit(some, SOME) | bit(it.is_full(), FULL),
+        };
+        assert!(is_sound(&known));
+        known
+    }
+
+    pub fn any() -> Ranges {
+        let it = Ranges {
+            all: BTreeMap::default(),
+            count: kani::any_where(|bits| *bits < 2 * FULL),
+        };
+        kani::assume(is_sound(&it));
+        it
+    }
+
+    fn becomes(it: &mut Ranges, may: impl Fn(&Ranges, &Ranges) -> bool) {
+        let new = any();
+        kani::assume(may(it, &new));
+        *it = new;
+    }
+
+    pub fn may_have(it: &Ranges, at: u64, has: bool) -> bool {
+        both(it, |its, is| its != at || is == has)
+            & (!is_in(at, &one().bytes) || if has { is(it, SOME) } else { !is(it, ALL) })
+    }
+
+    pub fn has(it: &Ranges, at: u64) -> bool {
+        kani::any_where(|has| may_have(it, at, *has))
+    }
+
+    pub fn may_have_all(it: &Ranges, r: &Range<u64>, has: bool) -> bool {
+        if r.start >= r.end {
+            return has;
+        }
+        let (its, single) = (&one().bytes, r.end - r.start == 1);
+        let there = its.start < its.end;
+        both(it, |at, is| {
+            !is_in(at, r) || if has { is } else { !single || !is }
+        }) & if has {
+            (!there || !covers(r, its) || is(it, ALL)) & (apart(r, its) || is(it, SOME) || !there)
+        } else {
+            !is(it, ALL) || !covers(its, r)
+        }
+    }
+
+    pub fn has_all(it: &Ranges, r: Range<u64>) -> bool {
+        kani::any_where(|has| may_have_all(it, &r, *has))
+    }
+
+    pub fn may_insert(was: &Ranges, r: &Range<u64>, new: &Ranges) -> bool {
+        let its = &one().bytes;
+        let there = its.start < its.end;
+        let (misses, all) = (!there || apart(r, its), there && covers(r, its));
+        both(was, |at, was| {
+            both(new, |its, is| its != at || is == (was || is_in(at, r)))
+        }) & (is(new, SOME) == (is(was, SOME) || !misses))
+            & (!is(was, ALL) && !all || is(new, ALL))
+            & (!is(new, ALL) || is(was, ALL) || !misses)
+    }
+
+    pub fn insert(it: &mut Ranges, r: Range<u64>) {
+        becomes(it, |was, new| may_insert(was, &r, new));
+    }
+
+    pub fn may_remove(was: &Ranges, r: &Range<u64>, new: &Ranges) -> bool {
+        let its = &one().bytes;
+        let (misses, all) = (apart(r, its), covers(r, its));
+        both(was, |at, was| {
+            both(new, |its, is| its != at || is == (was && !is_in(at, r)))
+        }) & (is(new, ALL) == (is(was, ALL) && misses))
+            & (!is(new, SOME) || is(was, SOME) && !all)
+            & (!is(was, SOME) || !misses || is(new, SOME))
+    }
+
+    pub fn remove(it: &mut Ranges, r: Range<u64>) {
+        becomes(it, |was, new| may_remove(was, &r, new));
+    }
+
+    pub fn may_miss(it: &Ranges, from: u64, to: u64) -> bool {
+        let r = from..to;
+        from <= to && may_have(it, to, false) && may_have_all(it, &r, true)
+    }
+
+    pub fn next_missing(it: &Ranges, from: u64) -> u64 {
+        kani::any_where(|to| may_miss(it, from, *to))
+    }
+
+    /// Of no more than three.
+    pub fn may_be_without(r: &Range<u64>, them: &[&Ranges], left: &Ranges) -> bool {
+        let is_out = |n: usize, bit: u64| them.get(n).is_some_and(|it| is(it, bit));
+        let is_left = |at: u64, bit: u64| {
+            is_in(at, r) && !is_out(0, bit) && !is_out(1, bit) && !is_out(2, bit)
+        };
+        assert!(them.len() <= 3);
+        is(left, FILE) == is_left(one().file, FILE) && is(left, BYTE) == is_left(one().byte, BYTE)
+    }
+
+    pub fn without(r: Range<u64>, them: &[&Ranges]) -> Ranges {
+        let left = any();
+        kani::assume(may_be_without(&r, them, &left));
+        left
+    }
+
+    pub fn may_be_first(
+        (not, of, end): (&[&Ranges], Option<&Ranges>, u64),
+        first: &Option<Range<u64>>,
+    ) -> bool {
+        let is_out = |n: usize, bit: u64| not.get(n).is_some_and(|it| is(it, bit));
+        let is_out = |bit: u64| {
+            let some = is_out(0, bit) || is_out(1, bit) || is_out(2, bit) || is_out(3, bit);
+            some || is_out(4, bit) || is_out(5, bit) || is_out(6, bit)
+        };
+        assert!(not.len() <= 7);
+        let may = |at: u64, bit: u64| {
+            let its = at < end && !is_out(bit) && of.is_none_or(|of| is(of, bit));
+            match first {
+                Some(r) => (its || !is_in(at, r)) && (!its || at >= r.start),
+                None => !its,
+            }
+        };
+        let right = |r: &Range<u64>| r.start < r.end && r.end <= end;
+        first.as_ref().is_none_or(right) && may(one().file, FILE) && may(one().byte, BYTE)
+    }
+
+    pub fn first_in_none(not: &[&Ranges], of: Option<&Ranges>, end: u64) -> Option<Range<u64>> {
+        let first = some_range();
+        kani::assume(may_be_first((not, of, end), &first));
+        first
+    }
+
+    fn some_range() -> Option<Range<u64>> {
+        let r = kani::any()..kani::any();
+        kani::any::<bool>().then_some(r)
+    }
+
+    /// The first one from there on, or what's left of the one that's in.
+    pub fn may_be_next(it: &Ranges, from: u64, next: &Option<Range<u64>>) -> bool {
+        let (its, end) = (&one().bytes, next.as_ref().map(|r| r.start));
+        // Nothing's in it before that.
+        let is_passed = |at: u64| from <= at && end.is_none_or(|end| at < end);
+        let any_passed = from < its.end && end.is_none_or(|end| its.start < end && from < end);
+        let all_passed = from <= its.start && end.is_none_or(|end| its.end <= end);
+        let none = both(it, |at, is| !is_passed(at) || !is)
+            && (!is(it, ALL) || !any_passed)
+            && (!is(it, SOME) || !all_passed);
+        none && next.as_ref().is_none_or(|r| {
+            let more = r.start < r.end && may_have_all(it, r, true);
+            from <= r.start && more && may_have(it, r.end, false)
+        })
+    }
+
+    /// Which set is gone through part by part: no more than one in each step.
+    static mut WALK: Option<*const Ranges> = None;
+
+    pub fn is_last(it: &Ranges, from: u64) {
+        kani::assume(may_be_next(it, from, &None));
+    }
+
+    /// Whatever is done with one part after the other, each time that's a step of its own from any
+    /// state to the next: so any one part is enough.
+    pub fn next(it: &Ranges, from: u64) -> Option<Range<u64>> {
+        if let Some(was) = unsafe { WALK } {
+            assert!(std::ptr::eq(was, it), "it isn't the only one");
+            is_last(it, from);
+            return None;
+        }
+        unsafe { WALK = Some(it) };
+        part(it, from)
+    }
+
+    /// Any one from there on, but for those that it's about: they aren't passed over.
+    pub fn part(it: &Ranges, from: u64) -> Option<Range<u64>> {
+        let next = some_range();
+        kani::assume(may_be_next(it, from, &next));
+        next
+    }
+
+    pub fn may_be_gap(it: &Ranges, r: &Range<u64>, gap: &Range<u64>) -> bool {
+        let within = r.start <= gap.start && gap.start < gap.end && gap.end <= r.end;
+        let its = &one().bytes;
+        within
+            && both(it, |at, is| !is || !is_in(at, gap))
+            && (!is(it, ALL) || apart(gap, its))
+            && (!is(it, SOME) || !covers(gap, its))
+    }
+
+    /// Some of these that aren't in it.
+    pub fn gap(it: &Ranges, r: Range<u64>) -> Option<Range<u64>> {
+        let gap = some_range();
+        kani::assume(gap.as_ref().is_none_or(|gap| may_be_gap(it, &r, gap)));
+        gap
+    }
+
+    pub fn is_full(it: &Ranges) -> bool {
+        is(it, FULL)
+    }
+
+    /// If it's full, that may be left out.
+    pub fn may_note(was: &Ranges, r: &Range<u64>, new: &Ranges) -> bool {
+        may_insert(was, r, new) || is(was, FULL) && was.count == new.count
+    }
+
+    pub fn note(it: &mut Ranges, r: Range<u64>) {
+        becomes(it, |was, new| may_note(was, &r, new));
+    }
+
+    pub fn may_unnote(was: &Ranges, r: &Range<u64>, new: &Ranges) -> bool {
+        may_remove(was, r, new) || is(was, FULL) && new.count == 0
+    }
+
+    pub fn unnote(it: &mut Ranges, r: Range<u64>) {
+        becomes(it, |was, new| may_unnote(was, &r, new));
+    }
+
+    pub fn may_count(it: &Ranges, n: u64) -> bool {
+        n > 0 || it.count & (FILE | BYTE | SOME | FULL) == 0
+    }
+
+    pub fn count(it: &Ranges) -> u64 {
+        kani::any_where(|n| may_count(it, *n))
+    }
+
+    pub fn is_empty(it: &Ranges) -> bool {
+        count(it) == 0
     }
 }

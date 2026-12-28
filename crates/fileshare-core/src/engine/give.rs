@@ -6,7 +6,7 @@ use super::{
     change::SourceFile,
     deal::{first_of, Transfer},
     fsio,
-    get::Lack,
+    get::Held,
     list::{List, Listed},
     ranges::Ranges,
     rules::{Deal, Waits, Wanted},
@@ -43,7 +43,7 @@ pub(super) struct Give {
     /// Bytes that went out.
     pub sent: Ranges,
     /// Files that can't be read right now.
-    pub held: BTreeMap<u64, Lack>,
+    pub held: Held,
     /// Where looking for those got to.
     looked: u64,
     /// Long files, from the first that's read of them on.

@@ -51,14 +51,20 @@ pub mod rules;
 mod shares;
 mod shown;
 #[cfg(kani)]
-mod small;
+pub mod small;
+#[cfg(not(kani))]
 mod staged;
 mod take;
+#[cfg(not(kani))]
 mod volume;
 pub mod walk;
+#[cfg(kani)]
+mod whole;
 pub use fsio::place;
 pub use limits::{SharedPolicy, Trust};
 pub use ranges::Ranges;
+#[cfg(kani)]
+use whole::disk::{self as staged, self as volume};
 
 pub use events::{
     Event, FileCounts, FileSpan, FileSummary, Item, Reason, Shared, Status, TransferMap,
@@ -2948,7 +2954,7 @@ impl Node {
             let (near, others) = self.share_tick(st, now);
             steps.extend(others.into_iter().map(|id| (id, Step::Shows)));
             // The others may have what didn't come of the limits.
-            let mut give_back = |back: HashMap<PeerId, u64>| -> u64 {
+            let mut give_back = |back: line::Back| -> u64 {
                 for (who, bytes) in &back {
                     let theirs = st.peers.get(who).and_then(|p| p.limits.download);
                     let bucket = st.peer_down.entry(*who).or_default();

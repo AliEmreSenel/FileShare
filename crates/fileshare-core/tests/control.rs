@@ -649,7 +649,9 @@ async fn one_bad_file_holds_up_no_others() {
         let (_n, _d, a, b, src, mut files) = setup(&[("a", 9000), ("z", 100_000)]).await;
         let (from, to) = (src.join("zz/b"), b.dir.join("downloads/set/zz"));
         std::fs::create_dir(src.join("zz")).unwrap();
-        std::fs::write(&from, noise(70_000, 7)).unwrap();
+        // One that's asked about in several parts, too.
+        let bad = noise(if saved { 17 << 20 } else { 70_000 }, 7);
+        std::fs::write(&from, &bad).unwrap();
         a.node.set_rate_limits(RateLimits {
             upload: Some(20_000),
             download: None,
@@ -695,7 +697,7 @@ async fn one_bad_file_holds_up_no_others() {
             }
         }
         if helped {
-            files.push(("set/zz/b".into(), noise(70_000, 7)));
+            files.push(("set/zz/b".into(), bad));
         }
         let done = |t: &TransferSummary| t.status == Status::Completed;
         for p in [&a, &b] {

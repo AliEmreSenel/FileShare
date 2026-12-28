@@ -46,6 +46,13 @@ impl Listed {
     pub fn bytes(&self) -> Range<u64> {
         self.start..self.start + self.entry.size
     }
+
+    /// A part of it, and never of another one.
+    pub fn part(&self, at: u64, len: u32) -> Range<u64> {
+        let end = self.bytes().end;
+        let at = (self.start + at).min(end);
+        at..(at + u64::from(len)).min(end)
+    }
 }
 
 /// What's directly in a folder: a file, or another folder and all that's in there.
@@ -87,6 +94,124 @@ pub struct List {
     /// Those that go into the next page, and how much that is.
     next: (Vec<Entry>, usize),
     seen: Mutex<VecDeque<(usize, Arc<Open>)>>,
+}
+
+/// Any list there can be, for one file that nothing else is said of.
+#[cfg(kani)]
+pub(super) mod known {
+    use super::*;
+    use crate::engine::whole::one;
+
+    /// Nothing in here is looked at.
+    pub fn any() -> List {
+        List {
+            path: PathBuf::new(),
+            pages: Vec::new(),
+            end: 0,
+            files: 0,
+            bytes: 0,
+            last: String::new(),
+            next: Default::default(),
+            seen: Mutex::default(),
+        }
+    }
+
+    pub fn its(index: u64, bytes: Range<u64>) -> Listed {
+        let entry = Entry {
+            path: String::new(),
+            size: bytes.end - bytes.start,
+            mtime: None,
+            mode: None,
+        };
+        let start = bytes.start;
+        Listed {
+            index,
+            start,
+            entry,
+        }
+    }
+
+    /// The disk may fail, at any time.
+    fn fails() -> Result<()> {
+        match kani::any() {
+            true => Err(Error::Closed),
+            false => Ok(()),
+        }
+    }
+
+    /// Any other one.
+    pub fn other() -> Listed {
+        let bytes: Range<u64> = kani::any()..kani::any();
+        let apart = bytes.end <= one().bytes.start || one().bytes.end <= bytes.start;
+        kani::assume(bytes.start <= bytes.end && bytes.end <= one().all && apart);
+        let it = its(kani::any(), bytes);
+        kani::assume(it.index != one().file && it.index < one().files);
+        it
+    }
+
+    pub fn files(_: &List) -> u64 {
+        one().files
+    }
+
+    pub fn bytes(_: &List) -> u64 {
+        one().all
+    }
+
+    pub fn start(_: &List, index: u64) -> Result<u64> {
+        fails()?;
+        let it = one();
+        if index >= it.files {
+            return Ok(it.all);
+        }
+        let at = kani::any();
+        kani::assume(at <= it.all);
+        kani::assume(index != it.file || at == it.bytes.start);
+        kani::assume(index != it.file + 1 || at == it.bytes.end);
+        kani::assume(index >= it.file || at <= it.bytes.start);
+        kani::assume(index <= it.file || at >= it.bytes.end);
+        Ok(at)
+    }
+
+    pub fn get(it: &List, index: u64) -> Result<Listed> {
+        match index < one().files {
+            true => one_of(it, index),
+            false => Err(Error::Closed),
+        }
+    }
+
+    fn one_of(it: &List, index: u64) -> Result<Listed> {
+        kani::assume(index < one().files);
+        let bytes = span(it, index..index + 1)?;
+        kani::assume(bytes.start <= bytes.end);
+        Ok(its(index, bytes))
+    }
+
+    pub fn span(it: &List, files: Range<u64>) -> Result<Range<u64>> {
+        let bytes = start(it, files.start)?..start(it, files.end)?;
+        kani::assume(files.start > files.end || bytes.start <= bytes.end);
+        Ok(bytes)
+    }
+
+    pub fn at(it: &List, byte: u64) -> Result<Listed> {
+        if byte >= one().all {
+            return Err(Error::Closed);
+        }
+        let index = kani::any();
+        let of = one_of(it, index)?;
+        kani::assume(of.bytes().contains(&byte));
+        Ok(of)
+    }
+
+    /// What's done with one after the other is as many steps, so one of them is enough: the one that
+    /// it's about, or any other.
+    pub fn some(it: &List, files: Range<u64>, _: usize) -> Result<Vec<Listed>> {
+        assert!(files.start < files.end && files.end <= one().files);
+        let index = match files.contains(&one().file) {
+            true => one().file,
+            false => kani::any_where(|n| files.contains(n)),
+        };
+        Ok(vec![one_of(it, index)?])
+    }
 }
 
 impl List {

@@ -273,6 +273,10 @@ impl Msg {
 
     fn fits(&self) -> bool {
         let sum = |what: &[At]| what.iter().map(|(_, len)| u64::from(*len)).sum::<u64>();
+        let some = |what: &[At]| {
+            what.len() <= MAX_RANGES && what.iter().all(|(_, len)| *len <= MAX_CHUNK_SIZE)
+        };
+        let sound = |not: &[Not]| not.iter().all(|n| n.files.start <= n.files.end);
         match self {
             Msg::Hello {
                 agent, features, ..
@@ -289,10 +293,10 @@ impl Msg {
                     && cuts.len() <= MAX_CUTS
                     && cuts.iter().all(each)
                     && not.len() as u64 <= MAX_FILES
+                    && sound(not)
             }
-            Msg::Get { what, .. } | Msg::Without { what, .. } => {
-                what.len() <= MAX_RANGES && what.iter().all(|(_, len)| *len <= MAX_CHUNK_SIZE)
-            }
+            Msg::Get { what, .. } => some(what),
+            Msg::Without { what, not, .. } => some(what) && sound(not),
             Msg::Pieces { what, by, data, .. } => {
                 // Together they're as long as one can be.
                 what.len() <= MAX_RANGES
@@ -369,6 +373,10 @@ mod tests {
                     not: Vec::new(),
                 });
             }
+            let files = 1..2 - 2 * more;
+            let (why, said) = (Why::Away, 1);
+            let (what, not) = (Vec::new(), vec![Not { files, why, said }]);
+            add(Msg::Without { id: ID, what, not });
             let ranges = vec![u64::MAX - 1..u64::MAX; MAX_RANGES + over];
             add(Msg::Got {
                 id: ID,

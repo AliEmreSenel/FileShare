@@ -382,6 +382,42 @@ async fn what_is_not_what_was_said_never_counts() {
     bob.assert_outside_untouched();
 }
 
+/// Files that don't come, from the last to the first: that's no reason to fall over.
+#[tokio::test(start_paused = true)]
+async fn files_named_backwards_harm_nobody() {
+    let (_, bob, _, open) = with_someone_rude(replay_seed(6006)).await;
+    let id = TransferId::random();
+    let mut ch = open().await;
+    let page = page_of("payload.bin", 9);
+    ch.tx.send(&offer(id, 9, page, None)).await.unwrap();
+    let asks = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+    wait_status(&bob.node, id, Duration::from_secs(10), "an offer", asks).await;
+    bob.node.accept(id, AcceptOptions::default()).unwrap();
+    let (last, first) = (1, 0);
+    while let Some(msg) = hear(&mut ch).await {
+        let Msg::GetCuts { id, of } = msg else {
+            continue;
+        };
+        let cuts = vec![(9, chunk_hash(b"something"))];
+        let not = Vec::new();
+        let cuts = Msg::Cuts { id, of, cuts, not };
+        ch.tx.send(&cuts.encode().unwrap()).await.unwrap();
+        let not = |why| Not {
+            files: last..first,
+            why,
+            said: 1,
+        };
+        let not = vec![not(Why::Away), not(Why::Left)];
+        let what = Vec::new();
+        let without = postcard::to_stdvec(&Msg::Without { id, what, not });
+        ch.tx.send(&without.unwrap()).await.unwrap();
+    }
+    assert!(bob
+        .node
+        .transfer(&id)
+        .is_some_and(|t| t.status == Status::Active));
+}
+
 /// Numbers that are often a problem, or just any.
 fn number(rng: &SimRng) -> u64 {
     let some = [0, 1, 2, 5, 904, 6560, 6561, 1 << 20, 16 << 20, 1 << 32];
