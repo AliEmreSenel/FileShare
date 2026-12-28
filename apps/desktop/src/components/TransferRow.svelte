@@ -54,7 +54,7 @@
     const active = t.status.state === 'active';
     const far = `${formatBytes(t.bytes_done)} of ${size}`;
     // How far it is shows beside it.
-    if (info.isPaused) return `${say}${info.tone === 'danger' && info.reason ? `: ${info.reason}` : ''}`;
+    if (info.isPaused) return `${say}${(info.tone === 'danger' || t.refused) && info.reason ? `: ${info.reason}` : ''}`;
     if (t.listing) return inLine(lookingText(t));
     if (info.tone === 'danger') return `${active ? `${far} · ` : ''}${say}: ${info.reason}`;
     if (!active) {

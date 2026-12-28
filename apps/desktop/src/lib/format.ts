@@ -102,7 +102,8 @@ export function waiting(w: Wait, t: TransferSummary): Pick<StatusInfo, 'label' |
   const say = (mine: string, theirs: string) => (w.mine ? mine : `${atStart(them(t))} ${theirs}`);
   switch (w.reason) {
     case 'paused':
-      if (w.mine) return { label: 'Paused', tone: 'warning' };
+      // A module that couldn't reach them says why it stopped trying.
+      if (w.mine) return { label: 'Paused', tone: 'warning', ...(t.refused && { reason: plain(t.refused) }) };
       return { label: `Paused by ${them(t)}`, tone: 'warning', reason: 'It goes on when they resume it.' };
     case 'metered': {
       const reason = say("You're on", 'is on');
