@@ -319,8 +319,8 @@ pub const ZSTD: &str = "zstd";
 pub struct Zstd;
 
 impl Zstd {
+    /// A piece as it was sent never gets larger than the largest there is.
     pub fn unpack_now(data: &[u8]) -> Result<Vec<u8>> {
-        // Bounded: a chunk never decompresses past the largest chunk size.
         Ok(zstd::bulk::decompress(data, MAX_CHUNK_SIZE as usize)?)
     }
 }
@@ -346,7 +346,8 @@ impl Changer for Zstd {
         smaller(data)
     }
     async fn unpack(&self, _: &Piece, data: &[u8]) -> Result<Vec<u8>> {
-        Self::unpack_now(data)
+        // Others may have made it longer first.
+        Ok(zstd::bulk::decompress(data, MAX_PACKED)?)
     }
 }
 
@@ -367,13 +368,13 @@ pub(super) async fn pack(
     let mut by = Vec::new();
     for c in chain.iter().filter(|c| worth || !c.optional()) {
         if let Some(new) = c.pack(piece, &data).await.map_err(of(&**c))? {
+            // The other side takes no more either, whatever the next one makes of it.
+            if new.len() > MAX_PACKED {
+                return Err(of(&**c)(Error::malformed("the piece grew too large")));
+            }
             data = new;
             by.push(c.name().to_string());
         }
-    }
-    if !by.is_empty() && data.len() > MAX_PACKED {
-        let by = by.join(", ");
-        return Err(Error::Other(format!("{by} made a piece too large")));
     }
     Ok((data, by))
 }
@@ -1029,4 +1030,48 @@ fn check(new: &[SourceFile], given: &[SourceFile], out: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Makes every piece as long as that.
+    struct Makes(usize);
+
+    #[async_trait]
+    impl Changer for Makes {
+        fn name(&self) -> &str {
+            "makes"
+        }
+        fn does(&self) -> Does {
+            Does {
+                pack: true,
+                ..Does::default()
+            }
+        }
+        async fn pack(&self, _: &Piece, _: &[u8]) -> Result<Option<Vec<u8>>> {
+            Ok(Some(vec![7; self.0]))
+        }
+    }
+
+    /// What goes out can be unpacked, whatever the others make of it before it's compressed.
+    #[tokio::test]
+    async fn what_is_packed_can_be_unpacked() {
+        let piece = Piece {
+            id: TransferId([1; 16]),
+            file: 0,
+            index: 0,
+            name: "a".into(),
+        };
+        let pack = async |long| {
+            let chain: Vec<Arc<dyn Changer>> = vec![Arc::new(Makes(long)), Arc::new(Zstd)];
+            pack(&chain, &piece, vec![7; 9], true).await
+        };
+        let (data, by) = pack(MAX_PACKED).await.unwrap();
+        assert_eq!(by, ["makes", ZSTD]);
+        let before = Zstd.unpack(&piece, &data).await.unwrap();
+        assert_eq!(before.len(), MAX_PACKED);
+        assert!(pack(MAX_PACKED + 1).await.is_err());
+    }
 }

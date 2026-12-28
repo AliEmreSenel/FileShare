@@ -111,7 +111,8 @@ impl Bucket {
                 + rate as f64 * now.saturating_duration_since(last).as_secs_f64())
             .min(burst),
         };
-        self.last = Some(now);
+        // Whoever came first may have looked at the clock last.
+        self.last = self.last.max(Some(now));
     }
 
     /// Bytes that may go now (negative while in debt); `None` if unlimited.
