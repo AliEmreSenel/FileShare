@@ -1,10 +1,7 @@
 # What's proven
 
-Two kinds of proof: Kani for the code itself, Tamarin for what two devices say
-to each other. `formal/check.sh kani` and `formal/check.sh tamarin` run them, and
-so do the checks for every version. What isn't here is only tested.
-
-## The code itself: Kani
+Of the code itself, never of a description of it. `formal/check.sh` proves all of
+it, and so do the checks for every version. What isn't here is only tested.
 
 [Kani](https://model-checking.github.io/kani/) takes the real functions and
 tries every input there is, within the limits given here.
@@ -13,7 +10,7 @@ tries every input there is, within the limits given here.
 | --- | --- | --- |
 | A module gets a function only if it has one of the permissions this asks for, and can do one of the things it's for. Naming the modules it uses is as good as the permission for all modules, and as no other. | Any function that asks for up to two | `fileshare-ipc`, `module/proofs.rs` |
 | It signs, connects and is reached only as itself, and calls only the modules it names or was allowed. | Ids of 2 and 3 letters | same |
-| What's signed for it says which module and what data in one way only, so it's never what's signed for another module or by FileShare. | Ids of 2, 3, 31 and 32 letters, 8 bytes of data | same |
+| What's signed for it says which module and what data in one way only, so it's never what's signed for another module. | Ids of 2, 3, 31 and 32 letters, 8 bytes of data | same |
 | Only modules made for a version of the interface that this FileShare has all of run. | All versions | same |
 | A transfer: sender and receiver may do anything at any time (pause, resume, accept, cancel, restart, lose the connection), and messages may come late, twice or in another order. Nothing leads to a state that shouldn't be; files move only if both want that and nobody waits; once they're connected both know the same after three messages, and nobody waits for ever for something that's over. | Two devices, by induction from any state there can be. Fewer than 2^64 changes of one transfer | `fileshare-core`, `engine/rules.rs` |
 | One set back to an older state, as from a backup, catches up. Whatever the other side says, also against all rules, changes only what's known of the other side. A file that couldn't be read and then can be is never waited for in vain. | same | same |
@@ -24,45 +21,19 @@ tries every input there is, within the limits given here.
 | As long as something is missing there's a connection to ask for it on, or something is on its way already. One that was given up on is asked only if all were, and none for more than it answers. What's stuck goes to another one that works. | Up to three connections of any speed, with anything on its way. How long a chunk takes counts as any time there is | `fileshare-core`, `engine/paths.rs` |
 | What's asked for, or waits for a slow disk or module, is never more than there's room for, plus one chunk of each transfer. Who has nothing on its way can always ask for something. | Any sizes, and any number of transfers | `fileshare-core`, `engine/line.rs` |
 | Whatever a sender sends, also unasked or longer than asked for: what's kept of it is never more than half as much again, and two messages of each transfer. | Any sizes, and any number of transfers | `fileshare-core`, `engine/line.rs` |
+| Whatever the device's key signs, it's for one purpose and one text: a signature for one is worth nothing for any other, nor for TLS. All signing goes through this. | Any two of the purposes, and 16 bytes of data, which is more than what one start is longer than another | `fileshare-core`, `id.rs` |
+| Who's at the other end is only taken from who signed this very connection: the key it has there, and all that was said on it. | Any 0 to 97 bytes instead of a signature. Nobody can forge one | `fileshare-core`, `crypto.rs` |
+| Nobody gets in at a server without the device's own signature for this server and this time. | A name of 32 letters. Nobody can forge a signature | `fileshare-rendezvous`, `proto.rs` |
 
-## The protocol: Tamarin
+## Someone in between
 
-[Tamarin](https://tamarin-prover.com) proves it for any number of devices and
-connections at once, against an attacker who is the whole network **and every
-module on every device**. It can also get a device's key at any time, and have
-any data signed the way modules can. Signatures, hashes and encryption are
-taken to be unbreakable.
-
-`tamarin/handshake.spthy`, two devices that know each other's key:
-
-* Each is who it says, and both saw the same handshake, once.
-* Nobody else gets the keys, not even with both devices' own keys later.
-* Nobody in between can talk them into the suite they like less.
-
-`tamarin/hidden.spthy`, devices that don't know each other's:
-
-* Nobody can tell which device is where who wasn't told its ID, by a link or
-  because it was discoverable. That holds for what it says nearby and in public
-  networks, and for whoever connects to it.
-
-`tamarin/files.spthy`, files after that:
-
-* What a device stores is what was sent to it, whatever modules on either side do
-  to pieces on their way, undo, or say they had already, and whatever others who
-  are sent the same pass on.
-* Nobody is given anything by those others who wasn't sent it too, unless one who
-  was tells them what it's called.
-
-`tamarin/login.spthy`, logging in at servers, of which the attacker runs some:
-
-* Who gets in is the device itself, once, and it meant this very server.
-  Whatever it signs for others is worth nothing here.
-
-`check.sh` also drops one rule at a time from the models and expects Tamarin to
-find the attack: a device that says who it is to whoever connects, modules'
-signatures without a start of their own, pieces that
-aren't checked, someone who's only named by the sender, a server that believes what it's told that it's called, and a
-handshake that doesn't cover the offer of suites. The last two were so once.
+That nobody on the way can read or change anything, relays included, is what
+[Noise](https://noiseprotocol.org) promises for its pattern XX, which others have
+[analysed](https://noiseexplorer.com/patterns/XX/). FileShare adds its own signatures to it, and what both sides had said before
+it began. That this is put together right is tested with real connections and
+someone in between who changes, repeats, leaves out and makes up what's said
+(`fileshare-netsim`, `malicious.rs`; `crypto.rs`; for groups `fileshare-core`,
+`tests/shares/liars.rs`).
 
 ## Pairing with a code: ProVerif
 
@@ -71,9 +42,9 @@ a pairing code. The checks don't run them.
 
 ## What isn't proven
 
-* That the Tamarin and ProVerif models are what the code does. They're written
-  by hand from `docs/PROTOCOL.md`.
-* WebAssembly's own walls (wasmtime), the system, and the cryptography.
+* That nobody in between can read or change anything: see above.
+* WebAssembly's own walls (wasmtime), the system, and the cryptography: Noise as
+  the `snow` library has it, Ed25519 signatures, BLAKE3.
 * What modules do to whole files before they're sent and after they're
   checked, and anything one with `disk`, `programs`, `administrator` or full
   trust does. The user trusts them with it.

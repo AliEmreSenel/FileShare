@@ -41,7 +41,7 @@ secure-channel suites and user interfaces.
 | `fileshare-tui` | Full-screen terminal UI over IPC. |
 | `fileshare-server` | Public server: the web app, rendezvous/relay and STUN/TURN. One binary, each part toggled in config. |
 | `apps/desktop` | The GUI: Tauri 2 for desktop and mobile, and the web app. |
-| `formal/` | What's proven, and how (see its README): Kani proofs of the code, and Tamarin and ProVerif models of the protocol. |
+| `formal/` | What's proven of the code, and how (see its README). |
 
 ## Extension rules
 
@@ -89,9 +89,9 @@ Added modules are part of what the user trusts, as far as the user let them
 * With `disk`, `programs` or `administrator`, or trusted fully, it can do
   whatever the user can, and none of the above holds against it.
 
-Much of this is proven (`formal/README.md`). On models of the protocol: 1 and
-2, when the network and every module are hostile. On the code itself: that
-modules can't do or sign more than they're allowed. Tests cover the rest.
+Some of this is proven of the code itself (`formal/README.md`): that modules
+can't do or sign more than they're allowed, and that nobody passes for another
+device without its signature. Tests cover the rest, also with a hostile network.
 
 ## Phones in the background
 
