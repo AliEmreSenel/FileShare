@@ -1041,6 +1041,45 @@ async fn a_shifted_file_is_mostly_copied() {
     assert!(copied > 300_000, "{copied}");
 }
 
+/// What came before from the same device isn't sent again, as long as it's there and the same: also
+/// after a restart. Who never sent it can't tell from that that it's there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_came_before_is_not_sent_again() {
+    let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
+    let a = custom_peer(&net, &disc, "a", |c| c.cut = How::BySize).await;
+    let other = custom_peer(&net, &disc, "other", |c| c.cut = How::BySize).await;
+    let mut b = custom_peer(&net, &disc, "b", |_| {}).await;
+    let mut noise = vec![0; 1 << 20];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    let newer = [&b"a newer one"[..], &noise].concat();
+    let sends = async |from: &Peer, b: &Peer, name: &str, what: &[u8]| {
+        let at = from.dir.join(name);
+        std::fs::write(&at, what).unwrap();
+        let id = offer_and_accept(from, b, &at).await;
+        let done = |t: &TransferSummary| t.status == Status::Completed;
+        let t = wait(&b.node, id, 30, "it arrives", done).await;
+        let at = t.files[0].destination.clone().unwrap();
+        assert_eq!(std::fs::read(&at).unwrap(), what);
+        (at, b.node.transfer_map(&id).unwrap().dedup_bytes as usize)
+    };
+    let (first, copied) = sends(&a, &b, "1", &noise).await;
+    assert_eq!(copied, 0);
+    let (_, copied) = sends(&other, &b, "2", &noise).await;
+    assert_eq!(copied, 0);
+    b.restart(&net, &disc).await;
+    let (second, copied) = sends(&a, &b, "3", &newer).await;
+    assert!(copied > noise.len() / 2, "{copied}");
+    // The last one that had it is something else by now, or gone.
+    std::fs::write(&second, vec![0; newer.len()]).unwrap();
+    let (third, copied) = sends(&a, &b, "4", &newer).await;
+    assert_eq!(copied, 0);
+    for at in [first, second, third] {
+        std::fs::remove_file(at).unwrap();
+    }
+    let (_, copied) = sends(&a, &b, "5", &newer).await;
+    assert_eq!(copied, 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compress_and_dedup_toggles_disable_zstd_and_dedup() {
     let net = MemNetwork::new();
@@ -1217,7 +1256,8 @@ impl Changer for Mask {
 async fn with_changers(strict: bool) -> (Peer, Peer, Arc<Mask>, PathBuf, Vec<u8>) {
     let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
     let a = custom_peer(&net, &disc, "a", |_| {}).await;
-    let b = custom_peer(&net, &disc, "b", |_| {}).await;
+    // It's for a module to say what's there already.
+    let b = custom_peer(&net, &disc, "b", |c| c.dedup = false).await;
     let mask = Arc::new(Mask {
         strict,
         ..Mask::default()

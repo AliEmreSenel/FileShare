@@ -36,7 +36,7 @@ async fn daemon(home: &Path, extra: Vec<Arc<dyn Module>>) -> EmbeddedDaemon {
     std::fs::create_dir_all(home).unwrap();
     let cfg = home.join("daemon.toml");
     let offline = "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n\
-                   [transports]\nrelay = false\n";
+                   [transports]\nrelay = false\n\n[node]\ndedup = false\n";
     std::fs::write(&cfg, offline).unwrap();
     let opts = fileshare_daemon::DaemonOptions {
         config_path: cfg,

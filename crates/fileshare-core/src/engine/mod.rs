@@ -35,6 +35,7 @@ type Locked<T> = Mutex<T>;
 #[cfg(not(all(test, target_os = "linux")))]
 use std::sync::MutexGuard as Guard;
 mod deal;
+mod earlier;
 pub mod events;
 pub(crate) mod fsio;
 pub mod get;
@@ -303,6 +304,7 @@ impl NodeBuilder {
             return Err(Error::Unsupported("no secure suite configured".into()));
         }
         let store = FsStore::open(&self.cfg.state_dir)?;
+        let earlier = earlier::Earlier::open(&self.cfg.state_dir, self.cfg.dedup);
         // Version 0.2 took small files from servers.
         let _ = std::fs::remove_dir_all(self.cfg.state_dir.join("sealed"));
         let (events, _) = broadcast::channel(4096);
@@ -357,6 +359,7 @@ impl NodeBuilder {
             cfg: self.cfg,
             changers: self.changers,
             known: Mutex::default(),
+            earlier,
             transports: self.transports,
             suites: self.suites,
             discovery: RwLock::new(self.discovery),
@@ -411,6 +414,7 @@ struct Inner {
     net: Mutex<NetWatch>,
     networks: watch::Sender<u64>,
     known: Mutex<give::Known>,
+    earlier: earlier::Earlier,
     /// Something may be due before the next tick.
     wake: Notify,
     /// The number of the last [`record`](Node::record).

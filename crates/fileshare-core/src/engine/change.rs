@@ -885,7 +885,10 @@ impl Node {
     }
 
     /// Have these sent after all, unless they're here by now.
-    fn not_here(&self, id: &TransferId, pieces: &[get::Piece]) {
+    pub(super) fn not_here(&self, id: &TransferId, pieces: &[get::Piece]) {
+        if pieces.is_empty() {
+            return;
+        }
         self.with(id, |t| {
             for p in pieces {
                 if t.get.pieces.place(p.at) == Some(Where::Seeking) {

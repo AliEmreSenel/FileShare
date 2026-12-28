@@ -10,8 +10,6 @@ use crate::{datagram::canonical, quic::QuicTransport, stun::NatBehaviour};
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    /// `tunnel` is what older versions say for a VPN's.
-    #[serde(alias = "tunnel")]
     Host,
     ServerReflexive,
     PortMapped,

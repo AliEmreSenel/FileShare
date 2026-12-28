@@ -694,7 +694,7 @@ impl Node {
     ) {
         let mut keepers = self.inner.changers.all();
         keepers.retain(|c| c.does().keep);
-        let all_sent = !self.inner.cfg.dedup;
+        let (all_sent, looks) = (!self.inner.cfg.dedup, self.inner.earlier.is_on());
         let new = self.deals(&id, |t| {
             if t.rec.peer != ctx.peer || t.regions.remove(&of).is_none() {
                 return Vec::new();
@@ -704,15 +704,20 @@ impl Node {
                 t.lost_track(e);
                 Vec::new()
             });
-            if keepers.is_empty() {
-                new.iter()
-                    .for_each(|p| _ = t.get.pieces.put(p.at, Where::Todo));
-                return Vec::new();
-            }
-            new
+            let looks = |p: &Piece| !keepers.is_empty() || looks && p.len >= earlier::LEAST;
+            let (some, not): (Vec<_>, Vec<_>) = new.into_iter().partition(looks);
+            not.iter()
+                .for_each(|p| _ = t.get.pieces.put(p.at, Where::Todo));
+            some
         });
         if let Some(new) = new.filter(|new| !new.is_empty()) {
-            self.seek(id, keepers, new);
+            self.look_earlier(id, ctx.peer, new, move |node, not| {
+                if keepers.is_empty() {
+                    node.not_here(&id, &not);
+                } else if !not.is_empty() {
+                    node.seek(id, keepers, not);
+                }
+            });
         }
         self.settle(&id);
         self.pump_peer(&ctx.peer);
@@ -828,13 +833,19 @@ impl Node {
         if let Some(who) = from {
             self.others_gave(&id, &who, &all);
         }
+        let is = |(w, how): &Wrote| matches!(how, Some(Ok(()))).then_some(w.piece);
+        let new: Vec<_> = all.iter().filter_map(is).collect();
         let done = self.deals(&id, |t| {
-            t.wrote(all, every, from.is_some()).unwrap_or_else(|e| {
+            let done = t.wrote(all, every, from.is_some()).unwrap_or_else(|e| {
                 t.lost_track(e);
                 Outcome::default()
-            })
+            });
+            (t.rec.peer, done)
         });
-        let Some(done) = done else { return };
+        let Some((peer, done)) = done else { return };
+        for piece in &new {
+            self.inner.earlier.note(&peer, piece, id);
+        }
         if let Some(message) = done.said {
             self.emit(Event::Warning {
                 id: Some(id),
