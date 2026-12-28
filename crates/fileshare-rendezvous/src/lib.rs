@@ -9,6 +9,8 @@
 //!   signalling.
 
 mod book;
+#[cfg(not(target_os = "wasi"))]
+mod channels;
 pub mod client;
 pub mod open;
 pub mod pass;

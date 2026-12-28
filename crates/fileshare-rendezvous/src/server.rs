@@ -1,5 +1,6 @@
 //! Transport-agnostic rendezvous, signalling and relay hub, plus the `axum` WebSocket handler mounted at `/v2/ws`.
 
+use crate::channels::{Channel, Channels, End};
 use crate::pass::SignedRelayPass;
 use crate::proto::{
     decode_relay_frame, encode_relay_frame, signed_login, B64Bytes, ClientMsg, Limits, Pulse,
@@ -398,25 +399,6 @@ struct NameplateSlot {
     expires_at: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RelayState {
-    Pending,
-    Active,
-}
-
-struct RelayPair {
-    opener_conn: u64,
-    opener_chan: u32,
-    opener_peer: PeerId,
-    target_conn: u64,
-    target_chan: u32,
-    target_peer: PeerId,
-    state: RelayState,
-    /// What one side has sent before the other one, which pays for it, has said
-    /// anything. None once it has.
-    unasked: Option<usize>,
-}
-
 struct TokenBucket {
     tokens: f64,
     last_refill: Instant,
@@ -483,13 +465,11 @@ impl TokenBucket {
 #[derive(Default)]
 struct HubState {
     next_conn_id: u64,
-    next_relay_id: u64,
     conns: HashMap<u64, ConnHandle>,
     peer_conns: HashMap<PeerId, Vec<u64>>,
     records: HashMap<PeerId, StoredRecord>,
     nameplates: HashMap<String, NameplateSlot>,
-    relays: HashMap<u64, RelayPair>,
-    relay_index: HashMap<(u64, u32), u64>,
+    relays: Channels,
     buckets: HashMap<PeerId, Arc<Mutex<TokenBucket>>>,
     grants: HashMap<PeerId, Grant>,
     usage: HashMap<PeerId, Usage>,
@@ -614,16 +594,16 @@ impl HubState {
     /// last connection may be gone without a word: the oldest channel of
     /// another one makes room. Only if it's then opened.
     fn may_open(&mut self, conn: u64, peer: &PeerId, to: &PeerId) -> bool {
-        let its = |r: &RelayPair| r.opener_peer == *peer;
+        let its = |r: &Channel| r.opener.peer == *peer;
         let max = self.grants.get(peer).map_or(0, |g| g.max_channels);
-        let all = self.relays.values().filter(|r| its(r)).count();
+        let all = self.relays.iter().filter(|(_, r)| its(r)).count();
         let same = self.relays.iter();
-        let same = same.filter(|(_, r)| its(r) && r.target_peer == *to);
+        let same = same.filter(|(_, r)| its(r) && r.target.peer == *to);
         if same.clone().count() < MAX_TO_ONE {
             return all < max;
         }
-        let others = same.filter(|(_, r)| r.opener_conn != conn);
-        let Some(&oldest) = others.map(|(rid, _)| rid).min() else {
+        let others = same.filter(|(_, r)| r.opener.conn != conn);
+        let Some(oldest) = others.map(|(rid, _)| rid).min() else {
             return false;
         };
         if all > max {
@@ -641,8 +621,8 @@ impl HubState {
     fn make_room(&mut self, from: u64, to: &PeerId) -> bool {
         let max = self.grants.get(to).map_or(0, |g| g.max_channels);
         let mut all: HashMap<_, (usize, Reverse<u64>)> = HashMap::new();
-        for (&rid, r) in self.relays.iter().filter(|(_, r)| r.target_peer == *to) {
-            let (count, oldest) = all.entry(self.whose(r.opener_conn)).or_default();
+        for (rid, r) in self.relays.iter().filter(|(_, r)| r.target.peer == *to) {
+            let (count, oldest) = all.entry(self.whose(r.opener.conn)).or_default();
             *count += 1;
             oldest.0 = if *count == 1 { rid } else { rid.min(oldest.0) };
         }
@@ -675,7 +655,7 @@ impl HubState {
             if conn.next_even_chan == 0 {
                 conn.next_even_chan = 2;
             }
-            if c != 0 && c % 2 == 0 && !self.relay_index.contains_key(&(target_conn, c)) {
+            if c != 0 && c % 2 == 0 && self.relays.id(target_conn, c).is_none() {
                 return Some(c);
             }
         }
@@ -685,16 +665,9 @@ impl HubState {
     /// Close a channel and tell both ends, except the one that closed it,
     /// behind what's still on its way to them.
     fn close_relay(&mut self, relay_id: u64, by: Option<u64>, why: Option<Why>) {
-        let Some(pair) = self.relays.remove(&relay_id) else {
-            return;
-        };
-        for (conn, chan) in [
-            (pair.opener_conn, pair.opener_chan),
-            (pair.target_conn, pair.target_chan),
-        ] {
-            self.relay_index.remove(&(conn, chan));
-            if by != Some(conn) {
-                self.send_with_data(conn, closed(chan, why));
+        for end in self.relays.close(relay_id).into_iter().flatten() {
+            if by != Some(end.conn) {
+                self.send_with_data(end.conn, closed(end.chan, why));
             }
         }
     }
@@ -712,9 +685,7 @@ impl HubState {
             }
         }
         self.nameplates.retain(|_, slot| slot.conn_id != conn_id);
-        let its = |p: &RelayPair| p.opener_conn == conn_id || p.target_conn == conn_id;
-        let relays = self.relays.iter().filter(|(_, p)| its(p));
-        for rid in relays.map(|(&rid, _)| rid).collect::<Vec<_>>() {
+        for rid in self.relays.of(conn_id) {
             self.close_relay(rid, Some(conn_id), None);
         }
     }
@@ -1521,7 +1492,7 @@ impl Hub {
             }
             ClientMsg::RelayOpen { to, chan } => {
                 // The one in use stays as it is.
-                if st.relay_index.contains_key(&(conn_id, chan)) {
+                if st.relays.id(conn_id, chan).is_some() {
                     let why = "channel id already in use";
                     return Some(refused(None, "channel_in_use", why));
                 }
@@ -1530,18 +1501,12 @@ impl Hub {
                 Some(closed(chan, Some(why)))
             }
             ClientMsg::RelayAccept { chan } => {
-                let rid = *st.relay_index.get(&(conn_id, chan))?;
-                let pair = st.relays.get_mut(&rid)?;
-                if pair.target_conn != conn_id || pair.state != RelayState::Pending {
-                    return None;
-                }
-                pair.state = RelayState::Active;
-                let (opener, chan) = (pair.opener_conn, pair.opener_chan);
-                st.send_ctl(opener, ServerMsg::RelayReady { chan });
+                let opener = st.relays.accept(conn_id, chan)?;
+                st.send_ctl(opener.conn, ServerMsg::RelayReady { chan: opener.chan });
                 None
             }
             ClientMsg::RelayClose { chan } => {
-                let rid = *st.relay_index.get(&(conn_id, chan))?;
+                let rid = st.relays.id(conn_id, chan)?;
                 st.close_relay(rid, Some(conn_id), None);
                 None
             }
@@ -1649,23 +1614,17 @@ impl Hub {
         let Some(target_chan) = st.alloc_even_chan(target_conn) else {
             return Err(("relay_limit", "target peer has no channel number left"));
         };
-        st.next_relay_id += 1;
-        let rid = st.next_relay_id;
-        st.relays.insert(
-            rid,
-            RelayPair {
-                opener_conn: conn_id,
-                opener_chan: chan,
-                opener_peer: peer,
-                target_conn,
-                target_chan,
-                target_peer: to,
-                state: RelayState::Pending,
-                unasked: Some(0),
-            },
-        );
-        st.relay_index.insert((conn_id, chan), rid);
-        st.relay_index.insert((target_conn, target_chan), rid);
+        let opener = End {
+            conn: conn_id,
+            chan,
+            peer,
+        };
+        let target = End {
+            conn: target_conn,
+            chan: target_chan,
+            peer: to,
+        };
+        st.relays.open(opener, target);
         let incoming = ServerMsg::RelayIncoming {
             from: peer,
             chan: target_chan,
@@ -1687,24 +1646,12 @@ impl Hub {
         let (rid, other_chan, data_tx, bucket) = {
             let now = now_secs();
             let mut st = self.state.lock().unwrap();
-            let Some(&rid) = st.relay_index.get(&(conn_id, chan)) else {
+            let Some((rid, from, to)) = st.relays.between(conn_id, chan) else {
                 return;
             };
-            let Some(pair) = st.relays.get(&rid) else {
-                return;
-            };
-            if pair.state != RelayState::Active {
-                return;
-            }
-            let opener = (pair.opener_peer, pair.opener_conn, pair.opener_chan);
-            let target = (pair.target_peer, pair.target_conn, pair.target_chan);
-            let (from, (to, other_conn, other_chan)) = if pair.opener_conn == conn_id {
-                (opener.0, target)
-            } else {
-                (target.0, opener)
-            };
+            let from = from.peer;
             // A channel that nobody pays for any more is closed.
-            let Some(payer) = st.payer(from, to, self.config.relay.require, now) else {
+            let Some(payer) = st.payer(from, to.peer, self.config.relay.require, now) else {
                 let why = "neither peer is authorized to use this relay any more";
                 return st.close_relay(rid, None, Some(("relay_forbidden", why)));
             };
@@ -1712,7 +1659,7 @@ impl Hub {
                 let why = "relay quota exhausted for this period";
                 return st.close_relay(rid, None, Some(("relay_quota", why)));
             }
-            if let Some(pair) = st.relays.get_mut(&rid) {
+            if let Some(pair) = st.relays.get_mut(rid) {
                 let unasked = pair.unasked.map(|n| n + payload.len());
                 pair.unasked = unasked.filter(|_| payer != from);
                 if pair.unasked > Some(MAX_UNASKED) {
@@ -1720,7 +1667,7 @@ impl Hub {
                     return st.close_relay(rid, None, Some(("relay_limit", why)));
                 }
             }
-            let other = st.conns.get(&other_conn).map(|c| c.data_tx.clone());
+            let other = st.conns.get(&to.conn).map(|c| c.data_tx.clone());
             let bucket = st.buckets.get(&payer).cloned();
             let (Some(data_tx), Some(bucket)) = (other, bucket) else {
                 return;
@@ -1730,7 +1677,7 @@ impl Hub {
             u.day_bytes += payload.len() as u64;
             u.month_bytes += payload.len() as u64;
             st.relayed += payload.len() as u64;
-            (rid, other_chan, data_tx, bucket)
+            (rid, to.chan, data_tx, bucket)
         };
 
         let mut wait = bucket.lock().unwrap().reserve(payload.len());
@@ -1745,7 +1692,7 @@ impl Hub {
                 _ = shut_rx.changed() => return,
             }
             // Its number may mean another channel by now.
-            if !self.state.lock().unwrap().relays.contains_key(&rid) {
+            if !self.state.lock().unwrap().relays.has(rid) {
                 return;
             }
         }
