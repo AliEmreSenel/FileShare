@@ -3,7 +3,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -180,6 +180,15 @@ impl Lease {
             self.gone.notify_one();
         }
         result
+    }
+
+    fn slept(&self, long: Duration) {
+        let earlier = |t: &mut Instant| *t = t.checked_sub(long).unwrap_or_else(Instant::now);
+        earlier(&mut self.expires.lock().expect("TURN lease lock"));
+        let mut permissions = self.permissions.lock().expect("TURN permissions lock");
+        permissions
+            .values_mut()
+            .for_each(|p| earlier(&mut p.valid_until));
     }
 
     fn available(&self) -> bool {
@@ -379,6 +388,7 @@ fn lifetime(msg: &Message<'_>) -> Result<Duration> {
 async fn maintain(lease: &Lease, initial: Duration, mut closed: oneshot::Receiver<()>) {
     let mut refresh = Instant::now() + initial / 2;
     loop {
+        let (at, date) = (Instant::now(), SystemTime::now());
         tokio::select! {
             _ = &mut closed => {
                 let last = lease.control.request(REFRESH, no_longer);
@@ -387,6 +397,13 @@ async fn maintain(lease: &Lease, initial: Duration, mut closed: oneshot::Receive
             }
             _ = lease.gone.notified() => return,
             _ = time::sleep_until(refresh.min(Instant::now() + Duration::from_secs(20))) => {}
+        }
+        // While a computer sleeps this clock stands still, and the server's doesn't.
+        let slept = date.elapsed().unwrap_or_default();
+        let slept = slept.saturating_sub(at.elapsed());
+        if slept > Duration::from_secs(5) {
+            lease.slept(slept);
+            refresh = Instant::now();
         }
         let now = Instant::now();
         if refresh <= now {

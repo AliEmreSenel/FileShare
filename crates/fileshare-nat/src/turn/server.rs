@@ -725,7 +725,23 @@ impl Server {
         Builder::new(Class::Success, msg.method, msg.transaction)
     }
 
+    /// Whether that's this server itself, but no address of another client: what else runs on it
+    /// isn't for them.
+    fn is_ours(&self, client: Client, peer: SocketAddr) -> bool {
+        let config = &self.config;
+        let ours = [
+            client.local_ip,
+            config.relay_advertise_ip,
+            config.relay_bind_ip,
+        ];
+        let given = |a: &Allocation| a.address.port() == peer.port();
+        ours.contains(&peer.ip())
+            && (peer.port() == self.control_port
+                || !config.allow_private_peers && !self.allocations.values().any(given))
+    }
+
     async fn forward_to_peer(&mut self, client: Client, peer: SocketAddr, data: &[u8]) {
+        let ours = self.is_ours(client, peer);
         let Some(a) = self.allocations.get_mut(&client) else {
             return;
         };
@@ -735,9 +751,7 @@ impl Server {
             || peer.is_ipv4() != a.address.is_ipv4()
             || !a.permitted(peer.ip())
             || a.address == peer
-            || (peer.port() == self.control_port
-                && [client.local_ip, a.address.ip(), self.config.relay_bind_ip]
-                    .contains(&peer.ip()))
+            || ours
             || !a
                 .quota
                 .take(self.config.limits.bytes_per_second, data.len() + 64)

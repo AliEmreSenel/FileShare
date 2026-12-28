@@ -13,6 +13,8 @@ use std::{
 /// Connections kept for addresses of others that nobody uses at the moment;
 /// the least recently used is dropped.
 const MAX_IDLE: usize = 16;
+/// But not before that: someone may still be about to use it.
+const NEW: Duration = Duration::from_secs(60);
 pub(crate) const IDLE: Duration = Duration::from_secs(600);
 
 /// A connection to a relay, as far as it matters here.
@@ -153,6 +155,7 @@ impl<C: Conn> Book<C> {
             }
         };
         let e = &mut self.0[at];
+        e.last_used = now;
         if what != Use::Dial {
             e.homes.push((wanted, what));
         }
@@ -211,7 +214,9 @@ impl<C: Conn> Book<C> {
 
     fn make_room(&mut self, now: Instant) {
         self.sweep(now);
-        let idle = |e: &Entry<C>| !e.is_home() && !e.conn.is_busy();
+        let idle = |e: &Entry<C>| {
+            !e.is_home() && !e.conn.is_busy() && now.duration_since(e.last_used) >= NEW
+        };
         while self.0.iter().filter(|e| idle(e)).count() >= MAX_IDLE {
             let all = self.0.iter().enumerate().filter(|(_, e)| idle(e));
             let Some((oldest, _)) = all.min_by_key(|(_, e)| e.last_used) else {
