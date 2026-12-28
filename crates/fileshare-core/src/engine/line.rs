@@ -538,7 +538,9 @@ mod tests {
         discovery::MemDiscovery,
         engine::{
             disk::{self, Hangs},
-            AcceptOptions, NodeBuilder, NodeConfig, Reason, SendOptions, SessCtx, Status, Wait,
+            list::List,
+            AcceptOptions, Ctl, NodeBuilder, NodeConfig, Reason, SendOptions, SessCtx, Status,
+            Wait,
         },
         store::RateLimits,
         transport::MemNetwork,
@@ -926,6 +928,61 @@ mod tests {
             }
         }
         panic!("it took no more than {most}");
+    }
+
+    /// Bob's word that he'd rather have some over another path may come when that one has ended, and
+    /// he waits for them on the first again. He gets them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_is_asked_for_elsewhere_too_late_comes_after_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path()).await;
+        let limit = |upload| RateLimits {
+            upload,
+            ..RateLimits::default()
+        };
+        ann.set_rate_limits(limit(Some(400_000)));
+        let from = dir.path().join("from/file");
+        let id = send(&ann, &bob, &from, &dir.path().join("got")).await;
+        let waits = || {
+            let st = ann.inner.st.lock().unwrap();
+            let s = st.sessions(&bob.peer_id()).first()?;
+            Some(s.asked.waiting(&id, 999).0).filter(|all| !all.is_empty())
+        };
+        assert!(happens(|| waits().is_some()).await);
+        let over = SessCtx {
+            peer: bob.peer_id(),
+            sid: u64::MAX,
+            ctl: Ctl::new().0,
+            asked: Arc::default(),
+            feats: Arc::default(),
+            probe_ack: Arc::default(),
+        };
+        ann.on_get(&over, id, waits().unwrap()).unwrap();
+        ann.set_rate_limits(limit(None));
+        until(&bob, id, |s| *s == Status::Completed).await;
+    }
+
+    /// Without her list Ann can't say what's in her files, however often Bob asks: it's over, and she
+    /// sees why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nothing_comes_without_its_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path()).await;
+        let from = dir.path().join("file");
+        std::fs::write(&from, noise(99)).unwrap();
+        let sent = ann.send(bob.peer_id(), vec![from], SendOptions::default());
+        let id = sent.await.unwrap();
+        until(&bob, id, |s| *s == Status::AwaitingDecision).await;
+        let at = ann.inner.store.list(&id);
+        let damaged = List::open(at.clone(), true).unwrap();
+        ann.with(&id, |t| t.list = Some(damaged)).unwrap();
+        std::fs::write(at, "").unwrap();
+        bob.accept(id, AcceptOptions::default()).unwrap();
+        for node in [&bob, &ann] {
+            until(node, id, |s| s.is_final() && *s != Status::Completed).await;
+        }
+        let why = ann.with(&id, |t| t.rec.why.clone()).flatten();
+        assert!(why.unwrap().starts_with("The list of its files"));
     }
 
     /// A limit counts that's set while what's sent is looked for. But what was cancelled then

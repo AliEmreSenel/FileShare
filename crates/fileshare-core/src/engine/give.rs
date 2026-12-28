@@ -597,15 +597,17 @@ impl Node {
         };
         match data {
             Some(Ok(data)) => ctx.ctl.reply(Msg::List { id, page, data }),
-            // It isn't there any more, so nothing can come of it.
-            Some(Err(e)) => {
-                self.deals(&id, |t| {
-                    t.rec.why = Some(format!("The list of its files can't be read: {e}."));
-                    t.rec.deal.say(rules::Says::Stops);
-                });
-            }
+            Some(Err(e)) => self.no_list(&id, e),
             None => _ = self.gives(ctx, &id),
         }
+    }
+
+    /// It isn't there any more, so nothing can come of it.
+    fn no_list(&self, id: &TransferId, e: Error) {
+        self.deals(id, |t| {
+            t.rec.why = Some(format!("The list of its files can't be read: {e}."));
+            t.rec.deal.say(rules::Says::Stops);
+        });
     }
 
     pub(super) fn on_get_cuts(&self, ctx: &SessCtx, id: TransferId, of: Region) -> Result<()> {
@@ -634,18 +636,28 @@ impl Node {
             }
             None => return Ok(()),
         }
-        let elsewhere: Vec<Arc<Asked>> = {
+        let elsewhere: Vec<_> = {
             let st = self.inner.st.lock().unwrap();
             let others = st.sessions(&ctx.peer).iter().filter(|s| s.id != ctx.sid);
-            others.map(|s| s.asked.clone()).collect()
+            others.map(|s| (s.asked.clone(), s.ctl.clone())).collect()
         };
-        // Over another path it was too slow for them, if only for our limits.
+        // Over another path it was too slow for them, if only for our limits. That's said there: if
+        // this one comes late, that's where they wait for it by now.
         if !elsewhere.is_empty() {
             let these: HashSet<_> = what.iter().copied().collect();
-            let same = |req: &ServeReq| {
-                req.id == id && matches!(&req.what, What::Piece(at) if these.contains(at))
-            };
-            elsewhere.iter().for_each(|other| other.withdraw(same));
+            for (other, ctl) in elsewhere {
+                let gone = other.withdraw(|req| {
+                    req.id == id && matches!(&req.what, What::Piece(at) if these.contains(at))
+                });
+                let gone = gone.into_iter().filter_map(|req| match req.what {
+                    What::Piece(at) => Some(at),
+                    What::Cuts(_) => None,
+                });
+                let (what, not) = (Vec::from_iter(gone), Vec::new());
+                if !what.is_empty() {
+                    ctl.reply(Msg::Without { id, what, not });
+                }
+            }
         }
         let all = what.into_iter().map(|at| (id, What::Piece(at)));
         ctx.asked.add(all)
@@ -697,13 +709,18 @@ impl Node {
                 .list
                 .as_ref()
                 .filter(|_| t.is_moving() && t.sends_to(&peer))?;
-            let files = list.some(of.files.clone(), usize::MAX).ok()?;
+            let files = list.some(of.files.clone(), usize::MAX);
             // If something couldn't be read, it's looked at.
             let common = t.rec.common.filter(|_| t.give.held.is_empty());
-            Some((t.rec.deal.mine.n, t.sources(files), common))
+            Some(files.map(|files| (t.rec.deal.mine.n, t.sources(files), common)))
         });
-        let Some((said, sources, common)) = sources.flatten() else {
-            return Default::default();
+        let (said, sources, common) = match sources.flatten() {
+            Some(Ok(all)) => all,
+            Some(Err(e)) => {
+                self.no_list(&id, e);
+                return Default::default();
+            }
+            None => return Default::default(),
         };
         let (how, seen) = (self.inner.cfg.cut, Mutex::new(Vec::new()));
         let read = || {
@@ -852,16 +869,16 @@ impl Node {
         };
         let alone = !chain.iter().all(|c| c.name() == ZSTD);
         let of = |at: &At| {
-            self.with(&id, |t| {
+            let of = self.with(&id, |t| {
                 let list = t
                     .list
                     .as_ref()
                     .filter(|_| t.is_moving() && t.sends_to(&peer))?;
-                let of = list.at(at.0).ok()?;
-                let fits = at.0 + u64::from(at.1) <= of.bytes().end;
-                fits.then(|| t.sources(vec![of]).pop()).flatten()
-            })
-            .flatten()
+                let of = (at.0 < list.bytes()).then(|| list.at(at.0))?;
+                let fits = |of: &Listed| at.0 + u64::from(at.1) <= of.bytes().end;
+                Some(of.map(|of| fits(&of).then(|| t.sources(vec![of]).pop()).flatten()))
+            });
+            of.flatten()?.map_err(|e| self.no_list(&id, e)).ok()?
         };
         let said = self.with(&id, |t| t.rec.deal.mine.n).unwrap_or(0);
         let Some(source) = of(&first) else {

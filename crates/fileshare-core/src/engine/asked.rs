@@ -50,8 +50,9 @@ struct Queue {
 }
 
 impl Queue {
-    fn retain(&mut self, keep: impl Fn(&ServeReq) -> bool) {
-        self.all.retain(keep);
+    /// Without these. Which that were.
+    fn remove(&mut self, these: impl Fn(&ServeReq) -> bool) -> Vec<ServeReq> {
+        let gone: Vec<_> = self.all.extract_if(|req| these(req)).collect();
         let all = &self.all;
         self.of.retain_mut(|((id, _), its)| {
             let id = *id;
@@ -61,6 +62,7 @@ impl Queue {
             });
             !its.is_empty()
         });
+        gone
     }
 }
 
@@ -93,9 +95,9 @@ impl Asked {
         Ok(())
     }
 
-    /// They would rather have these over another connection.
-    pub fn withdraw(&self, these: impl Fn(&ServeReq) -> bool) {
-        self.0.lock().unwrap().retain(|req| !these(req));
+    /// They would rather have these over another connection. Which of them were waiting here.
+    pub fn withdraw(&self, these: impl Fn(&ServeReq) -> bool) -> Vec<ServeReq> {
+        self.0.lock().unwrap().remove(these)
     }
 
     /// They have these pieces by now.
