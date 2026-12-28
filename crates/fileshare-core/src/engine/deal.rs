@@ -303,7 +303,8 @@ impl Transfer {
                     with: s.with.clone(),
                 }),
             pages: list.pages(),
-            page: list.raw(0).ok().flatten().unwrap_or_default(),
+            // They'd decline one without. The next time, then.
+            page: list.raw(0).ok()??,
         })
     }
 
@@ -780,7 +781,10 @@ impl Node {
         if let Err(e) = list.add(&offer.page) {
             tracing::warn!("an offer that can't be taken: {e}");
             let _ = self.inner.store.delete_transfer(&id);
-            no(Some(End::Declined));
+            // If it's our disk, it can still come the next time they offer it.
+            if !matches!(e, Error::Io(_)) {
+                no(Some(End::Declined));
+            }
             return Ok(());
         }
         let mut rec = Record::new(id, ctx.peer, deal);

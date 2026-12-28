@@ -1055,6 +1055,32 @@ mod tests {
         assert!(why.unwrap().starts_with("The list of its files"));
     }
 
+    /// Only for a while, that's no reason to give up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_waits_for_its_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path()).await;
+        let from = dir.path().join("file");
+        std::fs::write(&from, noise(99)).unwrap();
+        let sent = ann.send(bob.peer_id(), vec![from], SendOptions::default());
+        let id = sent.await.unwrap();
+        until(&bob, id, |s| *s == Status::AwaitingDecision).await;
+        let (at, away) = (ann.inner.store.list(&id), dir.path().join("away"));
+        // Another one, that remembers no page.
+        let list = List::open(at.clone(), true).unwrap();
+        ann.with(&id, |t| t.list = Some(list)).unwrap();
+        std::fs::rename(&at, &away).unwrap();
+        std::fs::create_dir(&at).unwrap();
+        bob.accept(id, AcceptOptions::default()).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!ann.transfer(&id).unwrap().status.is_final());
+        std::fs::remove_dir(&at).unwrap();
+        std::fs::rename(&away, &at).unwrap();
+        for node in [&bob, &ann] {
+            until(node, id, |s| *s == Status::Completed).await;
+        }
+    }
+
     /// A limit counts that's set while what's sent is looked for. But what was cancelled then
     /// stays so.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

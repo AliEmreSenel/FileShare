@@ -16,9 +16,10 @@ use tokio::sync::Notify;
 /// Of one transfer nobody asks for so much at once.
 const MOST: usize = 1 << 14;
 
-/// What some files are made of, or a piece.
+/// A page of the list of its files, what some of them are made of, or a piece.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum What {
+    Page(u64),
     Cuts(Region),
     Piece(At),
 }
@@ -29,13 +30,26 @@ pub(super) struct ServeReq {
     pub what: What,
 }
 
-/// Of which transfer, and whether that's what files are made of: finding that out for some takes
-/// time in which others can be sent.
-pub(super) type Of = (TransferId, bool);
+/// Those of one kind wait for each other. Finding out what some files are made of takes time in
+/// which others can be sent, and more of the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Pages,
+    Cuts,
+    Pieces,
+}
+
+/// Of which transfer.
+pub(super) type Of = (TransferId, Kind);
 
 impl ServeReq {
     pub fn of(&self) -> Of {
-        (self.id, matches!(self.what, What::Cuts(_)))
+        let kind = match self.what {
+            What::Page(_) => Kind::Pages,
+            What::Cuts(_) => Kind::Cuts,
+            What::Piece(_) => Kind::Pieces,
+        };
+        (self.id, kind)
     }
 }
 
@@ -104,7 +118,7 @@ impl Asked {
     pub fn not_these(&self, id: &TransferId, has: &Ranges) {
         self.withdraw(|req| match req.what {
             What::Piece((at, len)) => req.id == *id && has.has_all(at..at + u64::from(len)),
-            What::Cuts(_) => false,
+            _ => false,
         });
     }
 
@@ -142,11 +156,11 @@ impl Asked {
     /// Which pieces of a transfer come next, up to `most`, and how many there are.
     pub fn waiting(&self, id: &TransferId, most: usize) -> (Vec<At>, usize) {
         let q = self.0.lock().unwrap();
-        let its = q.of.iter().find(|(of, _)| *of == (*id, false));
+        let its = q.of.iter().find(|(of, _)| *of == (*id, Kind::Pieces));
         its.map_or_else(Default::default, |(_, all)| {
             let pieces = all.iter().filter_map(|what| match what {
                 What::Piece(at) => Some(*at),
-                What::Cuts(_) => None,
+                _ => None,
             });
             (pieces.take(most).collect(), all.len())
         })
@@ -161,7 +175,7 @@ impl Asked {
             what: What::Piece(*at),
         };
         these.retain(|at| q.all.remove(&of(at)));
-        if let Some(nth) = q.of.iter().position(|(of, _)| *of == (*id, false)) {
+        if let Some(nth) = q.of.iter().position(|(of, _)| *of == (*id, Kind::Pieces)) {
             let its = &mut q.of[nth].1;
             // They're the next ones, but for a few.
             let taken: HashSet<_> = these.iter().map(|at| What::Piece(*at)).collect();
@@ -239,9 +253,14 @@ mod tests {
         let id = TransferId([1; 16]);
         asked.add([(id, What::Cuts(of))]).unwrap();
         asked.add(some(1, 0..1)).unwrap();
-        let busy = |(_, cuts): &Of| if *cuts { second } else { Duration::ZERO };
-        assert_eq!(asked.next(busy).map(|req| req.of()), Ok((id, false)));
-        assert_eq!(asked.next(busy), Err(Some(second)));
+        asked.add([(id, What::Page(1))]).unwrap();
+        let busy = |(_, kind): &Of| match kind {
+            Kind::Cuts => second,
+            _ => Duration::ZERO,
+        };
+        let next = || asked.next(busy).map(|req| req.of().1);
+        assert_eq!([next(), next()], [Ok(Kind::Pieces), Ok(Kind::Pages)]);
+        assert_eq!(next(), Err(Some(second)));
     }
 
     #[test]

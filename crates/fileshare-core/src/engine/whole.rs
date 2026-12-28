@@ -407,7 +407,7 @@ fn valid(all: &Any) -> [bool; 16] {
         new || !(wanted && every) || ready || some_is || !out && asked(false),
         place != Some(Where::Asked) || asks,
         place != Some(Where::Seeking) || jobs.seeks,
-        place != Some(Where::Writing) || jobs.writes,
+        new || place != Some(Where::Writing) || jobs.writes,
         !ready || every && open && its && !placed && !left,
         !(here && some) || placed || left || safe || fresh,
         !(safe && some) || here,

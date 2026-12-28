@@ -386,7 +386,10 @@ impl List {
     }
 
     fn read(page: &[u8]) -> Result<Vec<Entry>> {
-        Ok(postcard::from_bytes(&zstd::bulk::decompress(page, MOST)?)?)
+        let all = zstd::bulk::decompress(page, MOST);
+        Ok(postcard::from_bytes(
+            &all.map_err(|e| Error::malformed(e.to_string()))?,
+        )?)
     }
 
     /// As it goes to the other device.

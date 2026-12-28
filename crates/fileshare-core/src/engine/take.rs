@@ -899,13 +899,7 @@ impl Node {
         }
         let is = |(w, how): &Wrote| matches!(how, Some(Ok(()))).then_some(w.piece);
         let new: Vec<_> = all.iter().filter_map(is).collect();
-        let done = self.deals(&id, |t| {
-            let done = t.wrote(all, every, from.is_some()).unwrap_or_else(|e| {
-                t.lost_track(e);
-                Outcome::default()
-            });
-            (t.rec.peer, done)
-        });
+        let done = self.deals(&id, |t| (t.rec.peer, t.wrote(all, every, from.is_some())));
         let Some((peer, done)) = done else { return };
         for piece in &new {
             self.inner.earlier.note(&peer, piece, id);
@@ -1072,6 +1066,18 @@ impl Transfer {
 
     /// `others`: the sender has nothing to do with it.
     pub(super) fn wrote(
+        &mut self,
+        all: impl IntoIterator<Item = Wrote>,
+        every: u64,
+        others: bool,
+    ) -> Outcome {
+        self.notes(all, every, others).unwrap_or_else(|e| {
+            self.lost_track(e);
+            Outcome::default()
+        })
+    }
+
+    fn notes(
         &mut self,
         all: impl IntoIterator<Item = Wrote>,
         every: u64,
@@ -1392,12 +1398,12 @@ impl Node {
         // A folder that's there already is another one: this one gets another name.
         let known = self.with(&id, |t| t.get.got.tops.clone());
         let (known, mut new) = (known.unwrap_or_default(), BTreeMap::new());
-        let (mut held, mut later) = (Vec::new(), HashSet::new());
+        let (mut held, mut later) = (Vec::new(), Vec::new());
         for of in &all {
             let Some((top, _)) = of.entry.path.split_once('/') else {
                 continue;
             };
-            if known.contains_key(top) || new.contains_key(top) || later.contains(top) {
+            if known.contains_key(top) || new.contains_key(top) || later.iter().any(|l| l == top) {
                 continue;
             }
             let spot = loop {
@@ -1408,20 +1414,18 @@ impl Node {
                 }
             };
             let Some(spot) = spot else {
-                later.insert(top.to_string());
+                later.push(top.to_string());
                 continue;
             };
             let name = spot.path().file_name().unwrap_or_default();
             new.insert(top.to_string(), name.to_string_lossy().into_owned());
             held.push(spot);
         }
-        let top = |of: &Listed| {
-            of.entry
-                .path
-                .split_once('/')
-                .map(|(top, _)| top.to_string())
+        let waits = |of: &Listed| {
+            let top = of.entry.path.split_once('/');
+            top.is_some_and(|(top, _)| later.iter().any(|l| l == top))
         };
-        all.retain(|of| later.is_empty() || top(of).is_none_or(|top| !later.contains(&top)));
+        all.retain(|of| !waits(of));
         let to = self.with(&id, |t| {
             if !new.is_empty() {
                 t.get.got.tops.extend(new);

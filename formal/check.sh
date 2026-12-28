@@ -9,4 +9,8 @@ flags=(-Z unstable-options -Z stubbing --no-memory-safety-checks --no-assertion-
   --output-format terse --harness-timeout 40m -j "${JOBS:-1}")
 for only in "$@"; do flags+=(--harness "$only"); done
 crates=(core daemon nat rendezvous bluetooth)
-cargo kani "${crates[@]/#/-pfileshare-}" --lib "${flags[@]}"
+# A proof that never gets as far as what it's about proves nothing, but Kani lets that pass.
+cargo kani "${crates[@]/#/-pfileshare-}" --lib "${flags[@]}" | awk '
+  { print }
+  / cover properties satisfied/ && $2 != $4 { bad = 1; print "It never gets that far." }
+  END { exit bad }'

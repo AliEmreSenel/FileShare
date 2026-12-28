@@ -589,25 +589,32 @@ impl Node {
         Some(t?.is_moving())
     }
 
-    pub(super) fn on_get_list(&self, ctx: &SessCtx, id: TransferId, page: u64) {
-        let data = {
-            let st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get(&id).filter(|t| t.sends_to(&ctx.peer));
-            t.and_then(|t| t.list.as_ref()?.raw(page).transpose())
+    fn page(&self, peer: &PeerId, id: TransferId, page: u64) -> Result<Vec<Msg>> {
+        let st = self.inner.st.lock().unwrap();
+        let Some(t) = st.transfers.get(&id).filter(|t| t.sends_to(peer)) else {
+            let how = st.how_it_ended(peer, &id);
+            return Ok(vec![Msg::Over { id, how }]);
         };
+        let data = t.list.as_ref().and_then(|list| list.raw(page).transpose());
+        drop(st);
         match data {
-            Some(Ok(data)) => ctx.ctl.reply(Msg::List { id, page, data }),
-            Some(Err(e)) => self.no_list(&id, e),
-            None => _ = self.gives(ctx, &id),
+            Some(Ok(data)) => Ok(vec![Msg::List { id, page, data }]),
+            Some(Err(e)) => self.no_list(&id, e).map(|()| Vec::new()),
+            None => Ok(Vec::new()),
         }
     }
 
-    /// It isn't there any more, so nothing can come of it.
-    fn no_list(&self, id: &TransferId, e: Error) {
+    /// If it's damaged or isn't there any more, nothing can come of it. Any other error may pass.
+    fn no_list(&self, id: &TransferId, e: Error) -> Result<()> {
+        let of_the_system = |e: &io::Error| e.raw_os_error().is_some();
+        if matches!(&e, Error::Io(e) if of_the_system(e) && e.kind() != ErrorKind::NotFound) {
+            return Err(e);
+        }
         self.deals(id, |t| {
             t.rec.why = Some(format!("The list of its files can't be read: {e}."));
             t.rec.deal.say(rules::Says::Stops);
         });
+        Ok(())
     }
 
     pub(super) fn on_get_cuts(&self, ctx: &SessCtx, id: TransferId, of: Region) -> Result<()> {
@@ -651,7 +658,7 @@ impl Node {
                 });
                 let gone = gone.into_iter().filter_map(|req| match req.what {
                     What::Piece(at) => Some(at),
-                    What::Cuts(_) => None,
+                    _ => None,
                 });
                 let (what, not) = (Vec::from_iter(gone), Vec::new());
                 if !what.is_empty() {
@@ -690,20 +697,41 @@ impl Node {
 
     /// What was asked for, and maybe more, as they go out.
     pub(super) async fn serve(&self, peer: PeerId, req: ServeReq, asked: &Asked) -> Served {
-        let id = req.id;
-        match req.what {
-            What::Cuts(of) => {
-                let (cuts, not) = self.cuts(peer, id, &of);
-                let said = vec![Msg::Cuts { id, of, cuts, not }];
-                Served { said, pieces: None }
+        loop {
+            match self.serve_now(peer, &req, asked).await {
+                Ok(served) => return served,
+                // Too many files may be open. They wait for it, and nothing else does.
+                Err(e) => tracing::warn!("a list can't be read right now: {e}"),
             }
-            What::Piece(at) if self.may_ask(&peer, &id) => self.passes_on(peer, id, at, asked),
-            What::Piece(at) => self.pieces(peer, id, at, asked).await,
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 
+    /// An error if the list can't be read right now.
+    async fn serve_now(&self, peer: PeerId, req: &ServeReq, asked: &Asked) -> Result<Served> {
+        let id = req.id;
+        let said = match &req.what {
+            What::Page(page) => self.page(&peer, id, *page)?,
+            What::Cuts(of) => {
+                let (cuts, not) = self.cuts(peer, id, of)?;
+                let of = of.clone();
+                vec![Msg::Cuts { id, of, cuts, not }]
+            }
+            What::Piece(at) if self.may_ask(&peer, &id) => {
+                return Ok(self.passes_on(peer, id, *at, asked));
+            }
+            What::Piece(at) => return self.pieces(peer, id, *at, asked).await,
+        };
+        Ok(Served { said, pieces: None })
+    }
+
     /// What these files are made of. Neither if it doesn't run by now.
-    fn cuts(&self, peer: PeerId, id: TransferId, of: &Region) -> (Vec<(u32, Hash)>, Vec<Not>) {
+    fn cuts(
+        &self,
+        peer: PeerId,
+        id: TransferId,
+        of: &Region,
+    ) -> Result<(Vec<(u32, Hash)>, Vec<Not>)> {
         let sources = self.with(&id, |t| {
             let list = t
                 .list
@@ -716,11 +744,8 @@ impl Node {
         });
         let (said, sources, common) = match sources.flatten() {
             Some(Ok(all)) => all,
-            Some(Err(e)) => {
-                self.no_list(&id, e);
-                return Default::default();
-            }
-            None => return Default::default(),
+            Some(Err(e)) => return self.no_list(&id, e).map(|()| Default::default()),
+            None => return Ok(Default::default()),
         };
         let (how, seen) = (self.inner.cfg.cut, Mutex::new(Vec::new()));
         let read = || {
@@ -753,7 +778,7 @@ impl Node {
                 })
             });
             if let Some(all) = all.as_ref().filter(|_| mine.is_none()) {
-                return (all.clone(), Vec::new());
+                return Ok((all.clone(), Vec::new()));
             }
         }
         let read = mine.unwrap_or_else(|| waiting(read));
@@ -780,7 +805,7 @@ impl Node {
         for (files, why) in self.cannot(&id, bad) {
             note(&mut not, files, (why, said));
         }
-        (cuts, not)
+        Ok((cuts, not))
     }
 
     /// These can't be read right now. What to say of that.
@@ -855,7 +880,13 @@ impl Node {
     }
 
     /// The piece that was asked for, and maybe more with it.
-    async fn pieces(&self, peer: PeerId, id: TransferId, first: At, asked: &Asked) -> Served {
+    async fn pieces(
+        &self,
+        peer: PeerId,
+        id: TransferId,
+        first: At,
+        asked: &Asked,
+    ) -> Result<Served> {
         let mut out = Served::default();
         let mut without = |what: Vec<At>, not| {
             if !what.is_empty() {
@@ -867,7 +898,7 @@ impl Node {
             Err(e) => {
                 self.lacks(&id, e);
                 without(vec![first], Vec::new());
-                return out;
+                return Ok(out);
             }
         };
         let alone = !chain.iter().all(|c| c.name() == ZSTD);
@@ -881,12 +912,15 @@ impl Node {
                 let fits = |of: &Listed| at.0 + u64::from(at.1) <= of.bytes().end;
                 Some(of.map(|of| fits(&of).then(|| t.sources(vec![of]).pop()).flatten()))
             });
-            of.flatten()?.map_err(|e| self.no_list(&id, e)).ok()?
+            match of.flatten() {
+                Some(Err(e)) => self.no_list(&id, e).map(|()| None),
+                of => Ok(of.transpose()?.flatten()),
+            }
         };
         let said = self.with(&id, |t| t.rec.deal.mine.n).unwrap_or(0);
-        let Some(source) = of(&first) else {
+        let Some(source) = of(&first)? else {
             without(vec![first], Vec::new());
-            return out;
+            return Ok(out);
         };
         let mut all = vec![(first, source)];
         if !alone {
@@ -895,7 +929,7 @@ impl Node {
             let which = long(&all[0].1);
             for at in self.together(&peer, &id, first, asked) {
                 match of(&at) {
-                    Some(s) if long(&s) == which => all.push((at, s)),
+                    Ok(Some(s)) if long(&s) == which => all.push((at, s)),
                     _ => _ = asked.add([(id, What::Piece(at))]),
                 }
             }
@@ -934,7 +968,7 @@ impl Node {
         }
         without(lost, left);
         if what.is_empty() {
-            return out;
+            return Ok(out);
         }
         let raw = data.len();
         let packed = match alone {
@@ -961,13 +995,13 @@ impl Node {
                 self.lacks(&id, e);
                 let not = Vec::new();
                 out.said.push(Msg::Without { id, what, not });
-                return out;
+                return Ok(out);
             }
         };
         let wire = data.len() as u64;
         self.deals(&id, |t| {
             for (at, len) in &what {
-                t.give.sent.insert(*at..*at + u64::from(*len));
+                t.give.sent.note(*at..*at + u64::from(*len));
             }
             for (file, seen) in good {
                 t.reads(file);
@@ -981,7 +1015,7 @@ impl Node {
             t.raw_bytes += raw as u64;
         });
         out.pieces = Some((Msg::Pieces { id, what, by, data }, wire));
-        out
+        Ok(out)
     }
 
     /// Small pieces that wait too and may go with this one. They're compressed better together, and

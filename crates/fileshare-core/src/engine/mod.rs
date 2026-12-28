@@ -2406,8 +2406,8 @@ impl Node {
                 let next = match quick < SERVES && since.len() < SERVES_SLOW {
                     true => asked2.next(|of| match since.values().any(|(its, _)| its == of) {
                         true => SLOW,
-                        // What files are made of is next to nothing.
-                        false if of.1 => Duration::ZERO,
+                        // That's next to nothing.
+                        false if of.1 != asked::Kind::Pieces => Duration::ZERO,
                         false => node.upload_wait(remote, &of.0, 0),
                     }),
                     false => Err(Some(SLOW)),
@@ -2617,7 +2617,7 @@ impl Node {
             }
             Msg::Say { id, said, heard } => self.on_say(ctx, id, said, heard),
             Msg::Over { id, how } => self.on_over(ctx, id, how),
-            Msg::GetList { id, page } => self.on_get_list(ctx, id, page),
+            Msg::GetList { id, page } => ctx.asked.add([(id, asked::What::Page(page))])?,
             Msg::List { id, page, data } => self.on_list(ctx, id, page, data),
             Msg::GetCuts { id, of } => self.on_get_cuts(ctx, id, of)?,
             Msg::Cuts { id, of, cuts, not } => self.on_cuts(ctx, id, of, (cuts, not)),
@@ -3357,7 +3357,7 @@ const SAFE_TOGETHER: usize = if cfg!(test) { 2 } else { 4096 };
 /// When to try again to delete what couldn't be.
 const LEFT_AGAIN: Duration = Duration::from_secs(10);
 
-/// What [`Node::apart`] works with. In words it says what\'s done, for tests.
+/// What [`Node::apart`] works with. In words it says what's done, for tests.
 trait Work: std::fmt::Debug + Send + 'static {}
 impl<T: std::fmt::Debug + Send + 'static> Work for T {}
 
@@ -3380,11 +3380,10 @@ struct Held {
 }
 
 impl Held {
-    fn new(node: &Node, peer: PeerId, (id, cuts): asked::Of) -> Self {
-        let size = if cuts {
-            0
-        } else {
-            manifest::MAX_CHUNK_SIZE.into()
+    fn new(node: &Node, peer: PeerId, (id, kind): asked::Of) -> Self {
+        let size = match kind {
+            asked::Kind::Pieces => manifest::MAX_CHUNK_SIZE.into(),
+            _ => 0,
         };
         node.upload_wait(peer, &id, size);
         Self {
