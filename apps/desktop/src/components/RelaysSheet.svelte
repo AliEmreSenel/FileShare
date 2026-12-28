@@ -5,6 +5,7 @@
   import type { RelayInfo, RelayPassInfo } from '../lib/types';
 
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
+  export let onBack: () => void;
   export let onClose: () => void;
 
   let relays: RelayInfo[] = [];
@@ -126,7 +127,7 @@
   }
 </script>
 
-<Sheet title="Relays & Passes" {onClose}>
+<Sheet title="Relays & Passes" {onBack} {onClose}>
   <div class="toolbar">
     <span class="muted">{relays.length} relay{relays.length === 1 ? '' : 's'}</span>
     <button type="button" class="btn" disabled={discovering} onclick={discover}>

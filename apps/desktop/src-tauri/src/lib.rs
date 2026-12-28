@@ -144,15 +144,13 @@ fn focus_main_window(app: &tauri::AppHandle) {
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
+const READY: &str = "Ready";
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn setup_desktop_tray(
     app: &tauri::AppHandle,
-    mode: BackendMode,
 ) -> tauri::Result<tauri::menu::MenuItem<tauri::Wry>> {
-    let mode_label = match mode {
-        BackendMode::Daemon => "Status: Connected to daemon",
-        BackendMode::Embedded => "Status: Embedded mode",
-    };
-    let status_item = MenuItemBuilder::with_id("tray_status", mode_label)
+    let status_item = MenuItemBuilder::with_id("tray_status", READY)
         .enabled(false)
         .build(app)?;
     let send_item = MenuItemBuilder::with_id("tray_send", "Send files…").build(app)?;
@@ -288,13 +286,10 @@ fn spawn_event_stream(
                         if matches!(ev, Event::Missed) {
                             tray_says.clear();
                         }
-                        let base = match service.mode() {
-                            BackendMode::Daemon => "Daemon",
-                            BackendMode::Embedded => "Embedded",
-                        };
                         let text = match background::open() {
-                            0 => format!("Status: {base} · Idle"),
-                            n => format!("Status: {base} · {n} active"),
+                            0 => READY.into(),
+                            1 => "1 transfer".into(),
+                            n => format!("{n} transfers"),
                         };
                         if text != tray_says {
                             let _ = item.set_text(&text);
@@ -353,7 +348,7 @@ fn watch_daemon(
                 return;
             }
             let _ = app.emit(CONNECTION_EVENT, Connection::Lost);
-            set_tray("Status: Reconnecting to fileshared…");
+            set_tray("Reconnecting…");
             // A restart (an update, `systemctl restart`) is back within a
             // few seconds; otherwise it stopped, so start it again.
             let mut back = async |within| {
@@ -366,14 +361,14 @@ fn watch_daemon(
                 // Started isn't running: it may end at once, as before.
                 if !backend::restart_daemon(false) || !back(backend::AUTOSTART_WAIT).await {
                     let _ = app.emit(CONNECTION_EVENT, Connection::Unavailable);
-                    set_tray("Status: fileshared stopped");
+                    set_tray("Not running: open FileShare to start it");
                 }
             }
             if up.wait_for(|u| *u).await.is_err() {
                 return;
             }
             let _ = app.emit(CONNECTION_EVENT, Connection::Back);
-            set_tray("Status: Connected to daemon");
+            set_tray(READY);
         }
     });
 }
@@ -551,7 +546,7 @@ pub fn run() {
             }
 
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
-            let tray_status = match setup_desktop_tray(app.handle(), connected.mode) {
+            let tray_status = match setup_desktop_tray(app.handle()) {
                 Ok(item) => Some(item),
                 Err(e) => {
                     tracing::warn!("desktop tray icon unavailable: {e}");

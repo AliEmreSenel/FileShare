@@ -1022,7 +1022,7 @@
     onClose={() => (sheet = null)}
   />
 {:else if sheet?.kind === 'relays'}
-  <RelaysSheet onNotify={notify} onClose={() => (sheet = null)} />
+  <RelaysSheet onNotify={notify} onBack={() => (sheet = { kind: 'settings' })} onClose={() => (sheet = null)} />
 {:else if sheet?.kind === 'activity'}
   <ActivitySheet onClose={() => (sheet = null)} />
 {:else if sheet?.kind === 'contact'}
