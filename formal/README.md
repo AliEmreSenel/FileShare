@@ -21,19 +21,17 @@ tries every input there is, within the limits given here.
 | As long as something is missing there's a connection to ask for it on, or something is on its way already. One that was given up on is asked only if all were, and none for more than it answers. What's stuck goes to another one that works. | Up to three connections of any speed, with anything on its way. How long a chunk takes counts as any time there is | `fileshare-core`, `engine/paths.rs` |
 | What's asked for, or waits for a slow disk or module, is never more than there's room for, plus one chunk of each transfer. Who has nothing on its way can always ask for something. | Any sizes, and any number of transfers | `fileshare-core`, `engine/line.rs` |
 | Whatever a sender sends, also unasked or longer than asked for: what's kept of it is never more than half as much again, and two messages of each transfer. | Any sizes, and any number of transfers | `fileshare-core`, `engine/line.rs` |
-| Whatever the device's key signs, it's for one purpose and one text: a signature for one is worth nothing for any other, nor for TLS. All signing goes through this. | Any two of the purposes, and 16 bytes of data, which is more than what one start is longer than another | `fileshare-core`, `id.rs` |
-| Who's at the other end is only taken from who signed this very connection: the key it has there, and all that was said on it. | Any 0 to 97 bytes instead of a signature. Nobody can forge one | `fileshare-core`, `crypto.rs` |
-| Nobody gets in at a server without the device's own signature for this server and this time. | A name of 32 letters. Nobody can forge a signature | `fileshare-rendezvous`, `proto.rs` |
 
 ## Someone in between
 
 That nobody on the way can read or change anything, relays included, is what
 [Noise](https://noiseprotocol.org) promises for its pattern XX, which others have
 [analysed](https://noiseexplorer.com/patterns/XX/). FileShare adds its own signatures to it, and what both sides had said before
-it began. That this is put together right is tested with real connections and
-someone in between who changes, repeats, leaves out and makes up what's said
-(`fileshare-netsim`, `malicious.rs`; `crypto.rs`; for groups `fileshare-core`,
-`tests/shares/liars.rs`).
+it began, each for one purpose, one connection or one login (`id.rs`). There's nothing in
+that to prove without the cryptography: it's a check that's made or isn't. So it's tested,
+with real connections and someone in between who changes, repeats, leaves out and makes up
+what's said (`fileshare-netsim`, `malicious.rs`; `crypto.rs`; `fileshare-rendezvous`,
+`proto.rs`; for groups `fileshare-core`, `tests/shares/liars.rs`).
 
 ## Pairing with a code: ProVerif
 
@@ -42,7 +40,7 @@ a pairing code. The checks don't run them.
 
 ## What isn't proven
 
-* That nobody in between can read or change anything: see above.
+* That nobody in between can read or change anything, or pass for another device: see above.
 * WebAssembly's own walls (wasmtime), the system, and the cryptography: Noise as
   the `snow` library has it, Ed25519 signatures, BLAKE3.
 * What modules do to whole files before they're sent and after they're

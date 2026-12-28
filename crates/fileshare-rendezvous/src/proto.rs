@@ -682,34 +682,26 @@ mod tests {
         let bad_np = r#"{"t":"lookup_nameplate","id":1,"nameplate":"../evil"}"#;
         assert!(ClientMsg::decode_json(bad_np, MAX_TEXT_FRAME_BYTES).is_err());
     }
-}
 
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-    use fileshare_core::id::proofs::{ideal, Signed, SIGNED};
-
-    /// Whatever someone sends to log in: it's only taken from who signed this very time at this
-    /// very server, or at one of that name.
-    #[kani::proof]
-    #[kani::unwind(66)]
-    #[kani::stub(fileshare_core::PeerId::verify, ideal)]
-    fn a_login_is_for_one_server_and_once() {
-        let signed: Signed = kani::any();
-        unsafe { SIGNED = Some(signed) };
-        let (nonce, server, peer): ([u8; 32], PeerId, PeerId) =
-            (kani::any(), kani::any(), kani::any());
-        // As long as a key: then they could be taken for each other.
-        let name: [u8; 32] = kani::any();
-        // Only its bytes are looked at.
-        let host = unsafe { std::str::from_utf8_unchecked(&name) };
-        if let Some(what) = signed_login(&nonce, (&server, host), &peer, &[0; 64]) {
-            assert!(signed.by == peer && signed.what == what);
-            assert!(signed.data()[..32] == nonce);
-            let by_key = what == Purpose::LoginByKey;
-            assert!(by_key || what == Purpose::LoginByName);
-            assert!(signed.data()[32..] == if by_key { server.0 } else { name });
-            kani::cover!();
+    #[test]
+    fn a_login_is_for_one_server_and_one_time() {
+        let (me, server, other) = (
+            Identity::generate(),
+            Identity::generate().peer_id(),
+            Identity::generate().peer_id(),
+        );
+        for (what, says) in [
+            (Purpose::LoginByKey, &server.0[..]),
+            (Purpose::LoginByName, b"here"),
+        ] {
+            let sig = me.sign(what, &[&[1; 32], says]);
+            let at =
+                |nonce, server, host, who| signed_login(&[nonce; 32], (server, host), who, &sig);
+            let by = &me.peer_id();
+            assert_eq!(at(1, &server, "here", by), Some(what));
+            assert_eq!(at(2, &server, "here", by), None);
+            assert_eq!(at(1, &other, "there", by), None);
+            assert_eq!(at(1, &server, "here", &other), None);
         }
     }
 }

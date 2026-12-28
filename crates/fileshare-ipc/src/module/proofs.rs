@@ -114,8 +114,7 @@ fn a_module_acts_only_in_its_own_name() {
 }
 
 /// What's signed for a module says which module and what data, in one way
-/// only: so it's never what's signed for another module or for other data. That it's
-/// nothing FileShare signs itself is proven of `Purpose`.
+/// only: so it's never what's signed for another module or for other data.
 #[kani::proof]
 #[kani::unwind(33)]
 fn what_a_module_signs_is_its_own() {

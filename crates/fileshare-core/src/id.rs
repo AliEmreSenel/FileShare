@@ -13,7 +13,6 @@ const B32: data_encoding::Encoding = data_encoding::BASE32_NOPAD;
 /// What a device's key signs something for. That's what the signed text starts with,
 /// so a signature for one is worth nothing for another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Purpose {
     /// Who it is, to who it's connected to.
     Handshake,
@@ -60,7 +59,6 @@ impl Purpose {
 /// Serialises as its base32 string in human-readable formats (JSON, TOML)
 /// and as 32 raw bytes in binary formats (the wire protocol).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct PeerId(pub [u8; 32]);
 
 crate::id::fixed_id_serde!(PeerId, 32);
@@ -291,61 +289,6 @@ impl PeerId {
     }
 }
 
-#[cfg(kani)]
-pub mod proofs {
-    use super::*;
-
-    /// Signatures that nobody can forge: only what's been signed with a key is. That's one thing
-    /// here, whichever it is, as only one signature is ever looked at.
-    #[derive(Clone, Copy, kani::Arbitrary)]
-    pub struct Signed {
-        pub by: PeerId,
-        pub what: Purpose,
-        data: [u8; 64],
-        len: u8,
-    }
-
-    impl Signed {
-        pub fn data(&self) -> &[u8] {
-            &self.data[..usize::from(self.len).min(64)]
-        }
-    }
-
-    pub static mut SIGNED: Option<Signed> = None;
-
-    /// In place of [`PeerId::verify`].
-    pub fn ideal(by: &PeerId, what: Purpose, data: &[&[u8]], _: &[u8; 64]) -> Result<()> {
-        // Nothing else runs here.
-        let Some(is) = (unsafe { SIGNED }) else {
-            return Err(Error::Closed);
-        };
-        let mut rest = is.data();
-        for some in data {
-            match rest.split_at_checked(some.len()) {
-                Some((first, more)) if first == *some => rest = more,
-                _ => return Err(Error::Closed),
-            }
-        }
-        let is = is.by == *by && is.what == what && rest.is_empty();
-        is.then_some(()).ok_or(Error::Closed)
-    }
-
-    /// Two purposes, or other data, are never the same text: more than this is never needed to
-    /// make up for the longest start. And TLS, which has the same key sign for a relay
-    /// (`quic::identity_certificate`), signs what starts with a space or a 0x30.
-    #[kani::proof]
-    #[kani::unwind(50)]
-    fn a_signature_means_one_thing() {
-        let (a, b): (Purpose, Purpose) = (kani::any(), kani::any());
-        let (x, y): ([u8; 16], [u8; 16]) = (kani::any(), kani::any());
-        let (to_x, to_y) = (kani::any_where(|n| *n <= 16), kani::any_where(|n| *n <= 16));
-        let (x, y): (&[u8], &[u8]) = (&x[..to_x], &y[..to_y]);
-        let (one, other) = (a.text(&[x]), b.text(&[y]));
-        assert!(one[0] == b'f');
-        assert!(one != other || a == b && x == y);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +330,28 @@ mod tests {
         assert!(is(&id, Purpose::Record, b"hellp").is_err());
         assert!(is(&id, Purpose::Module, b"hello").is_err());
         assert!(is(&Identity::generate(), Purpose::Record, b"hello").is_err());
+    }
+
+    /// If no start begins with another, no data makes one purpose's text another's. And TLS, which
+    /// has the same key sign for a relay (`quic::identity_certificate`), signs what starts with a
+    /// space or a 0x30.
+    #[test]
+    fn a_signature_is_for_one_purpose() {
+        use Purpose::*;
+        let all = [
+            Handshake,
+            Record,
+            LoginByKey,
+            LoginByName,
+            Pass,
+            PassForAnyone,
+            Relays,
+            Module,
+        ];
+        for a in all {
+            assert!(a.start().starts_with(b"f"));
+            let same = all.iter().filter(|b| b.start().starts_with(a.start()));
+            assert_eq!(same.count(), 1, "{a:?}");
+        }
     }
 }

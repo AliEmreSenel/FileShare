@@ -798,27 +798,17 @@ pub mod noise {
         }
     }
 
-    #[cfg(kani)]
-    mod proofs {
+    #[cfg(test)]
+    mod tests {
         use super::*;
-        use crate::id::proofs::{ideal, Signed, SIGNED};
 
-        /// Whatever someone says who they are: that's only taken from who signed this very
-        /// connection, with the key it has there and all that was said on it.
-        #[kani::proof]
-        #[kani::unwind(98)]
-        #[kani::stub(crate::PeerId::verify, ideal)]
-        fn only_who_signed_this_connection_is_who_they_say() {
-            let signed: Signed = kani::any();
-            unsafe { SIGNED = Some(signed) };
-            let (says, key, said): ([u8; 97], [u8; 32], [u8; 32]) =
-                (kani::any(), kani::any(), kani::any());
-            let len = kani::any_where(|n| *n <= says.len());
-            if let Ok(who) = verify_identity(&says[..len], &key, &said) {
-                assert!(who == signed.by && signed.what == Purpose::Handshake);
-                assert!(signed.data()[..32] == key && signed.data()[32..] == said);
-                kani::cover!();
-            }
+        #[test]
+        fn who_someone_is_counts_for_one_connection() {
+            let me = Identity::generate();
+            let says = identity_payload(&me, &[1; 32], &[2; 32]);
+            let is = |key, said| verify_identity(&says, &[key; 32], &[said; 32]);
+            assert_eq!(is(1, 2).unwrap(), me.peer_id());
+            assert!(is(3, 2).is_err() && is(1, 3).is_err());
         }
     }
 }
