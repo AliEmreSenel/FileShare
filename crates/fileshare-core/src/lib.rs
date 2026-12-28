@@ -40,7 +40,7 @@ pub mod transport;
 pub mod wire;
 
 pub use error::{Error, Result};
-pub use id::{Identity, PeerId};
+pub use id::{Identity, PeerId, Purpose};
 
 /// Protocol version spoken on the wire. Bumped on incompatible changes.
 pub const PROTOCOL_VERSION: u16 = 5;

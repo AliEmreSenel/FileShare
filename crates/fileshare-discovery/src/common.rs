@@ -13,11 +13,10 @@
 use fileshare_core::{
     discovery::{PeerRecord, SignedPeerRecord, CLOCK_SLACK_SECS, MAX_RECORD_BYTES},
     store::now_secs,
-    Error, Identity, PeerId, Result,
+    Error, Identity, PeerId, Purpose, Result,
 };
 use serde::{Deserialize, Serialize};
 
-pub const RELAY_ANNOUNCE_CONTEXT: &[u8] = b"fileshare relay announcement v2\0";
 /// An announcement says no more addresses than this.
 pub const MAX_RELAY_URLS: usize = 8;
 pub const RELAY_ANNOUNCE_TTL_SECS: u64 = 7200;
@@ -72,10 +71,7 @@ impl RelayAnnouncement {
         if bytes.len() > MAX_RELAY_ANNOUNCE_BYTES {
             return Err(Error::malformed("relay announcement too large"));
         }
-        let mut msg = Vec::with_capacity(RELAY_ANNOUNCE_CONTEXT.len() + bytes.len());
-        msg.extend_from_slice(RELAY_ANNOUNCE_CONTEXT);
-        msg.extend_from_slice(&bytes);
-        let sig = identity.sign(&msg).to_vec();
+        let sig = identity.sign(Purpose::Relays, &[&bytes]).to_vec();
         Ok(SignedRelayAnnouncement { bytes, sig })
     }
 }
@@ -91,10 +87,7 @@ impl SignedRelayAnnouncement {
             .try_into()
             .map_err(|_| Error::malformed("relay announcement signature must be 64 bytes"))?;
         let ann: RelayAnnouncement = postcard::from_bytes(&self.bytes)?;
-        let mut msg = Vec::with_capacity(RELAY_ANNOUNCE_CONTEXT.len() + self.bytes.len());
-        msg.extend_from_slice(RELAY_ANNOUNCE_CONTEXT);
-        msg.extend_from_slice(&self.bytes);
-        ann.peer.verify(&msg, &sig)?;
+        ann.peer.verify(Purpose::Relays, &[&self.bytes], &sig)?;
         ann.validate(now)?;
         Ok(ann)
     }

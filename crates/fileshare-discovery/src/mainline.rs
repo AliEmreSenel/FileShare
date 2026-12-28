@@ -424,6 +424,7 @@ async fn get(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::Signer;
     use fileshare_core::{
         discovery::{PeerRecord, CLOCK_SLACK_SECS},
         transport::Address,
@@ -444,9 +445,10 @@ mod tests {
     fn signed_as_others_do() {
         let id = Identity::generate();
         let signer = SigningKey::from_bytes(&id.seed());
+        let mine = ed25519_dalek::SigningKey::from_bytes(&id.seed());
+        let signature = mine.sign(&bep44_signable(7, b"value", PEER_SALT));
         let item = MutableItem::new(signer, b"value", 7, Some(PEER_SALT));
-        let signature = id.sign(&bep44_signable(7, b"value", PEER_SALT));
-        assert_eq!(item.signature(), &signature);
+        assert_eq!(item.signature(), &signature.to_bytes());
     }
 
     #[test]

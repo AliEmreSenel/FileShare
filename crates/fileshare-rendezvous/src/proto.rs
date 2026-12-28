@@ -3,15 +3,9 @@
 
 use crate::pass::{SignedRelayPass, MAX_PASSES_PER_AUTH};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use fileshare_core::id::PeerId;
+use fileshare_core::id::{PeerId, Purpose};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::str::FromStr;
-
-/// Starts the signature of a login at a server known by its name.
-pub const AUTH_CONTEXT: &[u8] = b"fileshare v2 rendezvous auth\0";
-
-/// Starts the signature of a login at a server known by its key.
-pub const KEY_LOGIN_CONTEXT: &[u8] = b"fileshare v2 rendezvous login\0";
 
 /// What a server's challenge says if it takes logins by key.
 pub const LOGIN_BY_KEY: u8 = 2;
@@ -566,22 +560,21 @@ pub fn validate_nameplate(np: &str) -> Result<(), ProtoError> {
     Ok(())
 }
 
-/// What a device signs to log in at a server that it knows by its key.
-///
-/// This and [`auth_signing_input`] say which server is meant, so that a login
-/// is worth nothing at any other. The one it's for could pass it on.
-pub fn key_login_signing_input(nonce: &[u8; 32], server: &PeerId) -> Vec<u8> {
-    [KEY_LOGIN_CONTEXT, nonce, &server.0].concat()
-}
-
-/// What a device signs to log in at a server that it only knows by its name:
-/// `'fileshare v2 rendezvous auth\0' || nonce || host`.
-pub fn auth_signing_input(nonce: &[u8; 32], host: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(AUTH_CONTEXT.len() + 32 + host.len());
-    out.extend_from_slice(AUTH_CONTEXT);
-    out.extend_from_slice(nonce);
-    out.extend_from_slice(host.as_bytes());
-    out
+/// What `peer` signed to log in, if it did: for the server with this key, or for one that it only
+/// knows as `host`. So a login is worth nothing at any other. The one it's for could pass it on.
+pub fn signed_login(
+    nonce: &[u8; 32],
+    (server, host): (&PeerId, &str),
+    peer: &PeerId,
+    sig: &[u8; 64],
+) -> Option<Purpose> {
+    let by_key = (Purpose::LoginByKey, &server.0[..]);
+    let by_name = (Purpose::LoginByName, host.as_bytes());
+    let signed = |(what, server): &(_, &[u8])| peer.verify(*what, &[nonce, server], sig).is_ok();
+    [by_key, by_name]
+        .into_iter()
+        .find(signed)
+        .map(|(what, _)| what)
 }
 
 /// Encode a binary relay frame (`u32be channel | payload`).
@@ -688,5 +681,35 @@ mod tests {
 
         let bad_np = r#"{"t":"lookup_nameplate","id":1,"nameplate":"../evil"}"#;
         assert!(ClientMsg::decode_json(bad_np, MAX_TEXT_FRAME_BYTES).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use fileshare_core::id::proofs::{ideal, Signed, SIGNED};
+
+    /// Whatever someone sends to log in: it's only taken from who signed this very time at this
+    /// very server, or at one of that name.
+    #[kani::proof]
+    #[kani::unwind(66)]
+    #[kani::stub(fileshare_core::PeerId::verify, ideal)]
+    fn a_login_is_for_one_server_and_once() {
+        let signed: Signed = kani::any();
+        unsafe { SIGNED = Some(signed) };
+        let (nonce, server, peer): ([u8; 32], PeerId, PeerId) =
+            (kani::any(), kani::any(), kani::any());
+        // As long as a key: then they could be taken for each other.
+        let name: [u8; 32] = kani::any();
+        // Only its bytes are looked at.
+        let host = unsafe { std::str::from_utf8_unchecked(&name) };
+        if let Some(what) = signed_login(&nonce, (&server, host), &peer, &[0; 64]) {
+            assert!(signed.by == peer && signed.what == what);
+            assert!(signed.data()[..32] == nonce);
+            let by_key = what == Purpose::LoginByKey;
+            assert!(by_key || what == Purpose::LoginByName);
+            assert!(signed.data()[32..] == if by_key { server.0 } else { name });
+            kani::cover!();
+        }
     }
 }

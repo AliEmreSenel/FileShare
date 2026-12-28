@@ -16,13 +16,11 @@
 //! ```
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
-use fileshare_core::{discovery::CLOCK_SLACK_SECS, id::PeerId, Identity};
+use fileshare_core::{discovery::CLOCK_SLACK_SECS, id::PeerId, Identity, Purpose};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
-pub const PASS_CONTEXT: &[u8] = b"fileshare v2 relay pass\0";
 pub const PASS_PREFIX: &str = "fsrp1.";
-pub const PASS_CONTEXT_V2: &[u8] = b"fileshare v2 relay pass v2\0";
 pub const PASS_PREFIX_V2: &str = "fsrp2.";
 /// Upper bound on an encoded pass, to keep `auth` frames small.
 pub const MAX_PASS_BYTES: usize = 512;
@@ -145,19 +143,17 @@ pub enum PassError {
     UntrustedIssuer,
 }
 
-fn signing_input(body: &RelayPassBody) -> Result<Vec<u8>, PassError> {
-    if body.version == 1 {
-        let v1 = WireV1Body::from_body(body)?;
-        let mut v = PASS_CONTEXT.to_vec();
-        v.extend_from_slice(&postcard::to_allocvec(&v1).map_err(|_| PassError::Malformed)?);
-        Ok(v)
-    } else if body.version == 2 {
-        let mut v = PASS_CONTEXT_V2.to_vec();
-        v.extend_from_slice(&postcard::to_allocvec(body).map_err(|_| PassError::Malformed)?);
-        Ok(v)
-    } else {
-        Err(PassError::Version(body.version))
-    }
+/// What's signed of it.
+fn signs(body: &RelayPassBody) -> Result<(Purpose, Vec<u8>), PassError> {
+    let (what, bytes) = match body.version {
+        1 => (
+            Purpose::Pass,
+            postcard::to_allocvec(&WireV1Body::from_body(body)?),
+        ),
+        2 => (Purpose::PassForAnyone, postcard::to_allocvec(body)),
+        v => return Err(PassError::Version(v)),
+    };
+    Ok((what, bytes.map_err(|_| PassError::Malformed)?))
 }
 
 impl RelayPassBody {
@@ -188,8 +184,8 @@ impl RelayPassBody {
         if let Some(l) = &mut self.label {
             truncate_utf8(l, MAX_LABEL_LEN);
         }
-        let input = signing_input(&self)?;
-        let sig = issuer.sign(&input);
+        let (what, bytes) = signs(&self)?;
+        let sig = issuer.sign(what, &[&bytes]);
         Ok(SignedRelayPass { body: self, sig })
     }
 }
@@ -294,10 +290,10 @@ impl SignedRelayPass {
 
     /// Check the signature only.
     pub fn verify_signature(&self) -> Result<(), PassError> {
-        let input = signing_input(&self.body)?;
+        let (what, bytes) = signs(&self.body)?;
         self.body
             .issuer
-            .verify(&input, &self.sig)
+            .verify(what, &[&bytes], &self.sig)
             .map_err(|_| PassError::Signature)
     }
 

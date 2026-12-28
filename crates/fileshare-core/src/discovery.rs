@@ -6,7 +6,7 @@
 //! backend can only withhold or delay them, never forge addresses for a peer.
 //! (Addresses are hints anyway: connections are authenticated end to end.)
 
-use crate::{id::PeerId, retry::Backoff, transport::Address, Error, Identity, Result};
+use crate::{id::PeerId, retry::Backoff, transport::Address, Error, Identity, Purpose, Result};
 use async_trait::async_trait;
 use futures::{
     stream::{self, BoxStream, FuturesUnordered},
@@ -22,7 +22,6 @@ use std::{
     time::Duration,
 };
 
-const RECORD_CONTEXT: &[u8] = b"fileshare v2 peer record\0";
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
 /// There's room for this much in an announcement on the local network.
 const MAX_SENT_BYTES: usize = 6 * 1024;
@@ -110,10 +109,8 @@ impl PeerRecord {
         if bytes.len() > MAX_SENT_BYTES {
             return Err(Error::malformed("peer record too large"));
         }
-        let mut input = RECORD_CONTEXT.to_vec();
-        input.extend_from_slice(&bytes);
         Ok(SignedPeerRecord {
-            sig: id.sign(&input).to_vec(),
+            sig: id.sign(Purpose::Record, &[&bytes]).to_vec(),
             bytes,
         })
     }
@@ -134,9 +131,7 @@ impl SignedPeerRecord {
             .as_slice()
             .try_into()
             .map_err(|_| Error::malformed("bad sig len"))?;
-        let mut input = RECORD_CONTEXT.to_vec();
-        input.extend_from_slice(&self.bytes);
-        r.peer.verify(&input, &sig)?;
+        r.peer.verify(Purpose::Record, &[&self.bytes], &sig)?;
         if r.expires_at.saturating_add(CLOCK_SLACK_SECS) < now {
             return Err(Error::Auth("peer record expired".into()));
         }
@@ -597,7 +592,7 @@ mod tests {
         // As someone would who doesn't check it first.
         let sign = |record: &PeerRecord| {
             let bytes = postcard::to_stdvec(record).unwrap();
-            let sig = id.sign(&[RECORD_CONTEXT, &bytes].concat()).to_vec();
+            let sig = id.sign(Purpose::Record, &[&bytes]).to_vec();
             SignedPeerRecord { bytes, sig }
         };
         for (name, addresses, good) in [(128, 64, true), (129, 1, false), (1, 65, false)] {

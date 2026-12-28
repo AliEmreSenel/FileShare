@@ -263,9 +263,13 @@ mod tests {
         assert_eq!(found.name, mine.hidden.name);
         // Anyone can check what's signed, as with any key.
         let signature = mine.sign(b"hello").unwrap();
-        found.name.verify(b"hello", &signature).unwrap();
-        assert!(found.name.verify(b"hullo", &signature).is_err());
-        assert!(me.peer_id().verify(b"hello", &signature).is_err());
+        // As those who know nothing of FileShare do.
+        let is = |by: &PeerId, what| {
+            let key = VerifyingKey::from_bytes(&by.0).unwrap();
+            key.verify_strict(what, &signature.into()).is_ok()
+        };
+        assert!(is(&found.name, b"hello") && !is(&found.name, b"hullo"));
+        assert!(!is(&me.peer_id(), b"hello"));
 
         let sealed = mine.hidden.seal(b"where I am").unwrap();
         assert_eq!(sealed.len(), 10 + SEALED_BYTES);

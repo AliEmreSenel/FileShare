@@ -292,13 +292,13 @@ async fn get_str(r: &mut Box<dyn AsyncLink>) -> Result<String> {
 #[cfg(feature = "noise")]
 pub mod noise {
     use super::*;
+    use crate::Purpose;
     use snow::{Builder, HandshakeState, StatelessTransportState};
 
     const MAX_NOISE: usize = 65535;
     const TAG: usize = 16;
     /// With its length before it, a whole record is two frames of a relay.
     const MAX_RECORD_PLAIN: usize = MAX_NOISE - 1 - TAG - 1;
-    const IDENTITY_CONTEXT: &[u8] = b"fileshare v2 noise identity\0";
     const CONFIRM: &[u8] = b"fileshare v2 confirm";
 
     /// Noise XX with Ed25519 identity binding: each side signs
@@ -498,10 +498,7 @@ pub mod noise {
     }
 
     fn identity_payload(me: &Identity, static_pub: &[u8], transcript: &[u8]) -> Vec<u8> {
-        let mut msg = IDENTITY_CONTEXT.to_vec();
-        msg.extend_from_slice(static_pub);
-        msg.extend_from_slice(transcript);
-        let sig = me.sign(&msg);
+        let sig = me.sign(Purpose::Handshake, &[static_pub, transcript]);
         let mut out = Vec::with_capacity(96);
         out.extend_from_slice(me.peer_id().as_bytes());
         out.extend_from_slice(&sig);
@@ -514,10 +511,7 @@ pub mod noise {
         }
         let peer = PeerId(payload[..32].try_into().unwrap());
         let sig: [u8; 64] = payload[32..].try_into().unwrap();
-        let mut msg = IDENTITY_CONTEXT.to_vec();
-        msg.extend_from_slice(remote_static);
-        msg.extend_from_slice(transcript);
-        peer.verify(&msg, &sig)?;
+        peer.verify(Purpose::Handshake, &[remote_static, transcript], &sig)?;
         Ok(peer)
     }
 
@@ -800,6 +794,30 @@ pub mod noise {
                 if self.buf[0] == 0 {
                     return Ok(out);
                 }
+            }
+        }
+    }
+
+    #[cfg(kani)]
+    mod proofs {
+        use super::*;
+        use crate::id::proofs::{ideal, Signed, SIGNED};
+
+        /// Whatever someone says who they are: that's only taken from who signed this very
+        /// connection, with the key it has there and all that was said on it.
+        #[kani::proof]
+        #[kani::unwind(98)]
+        #[kani::stub(crate::PeerId::verify, ideal)]
+        fn only_who_signed_this_connection_is_who_they_say() {
+            let signed: Signed = kani::any();
+            unsafe { SIGNED = Some(signed) };
+            let (says, key, said): ([u8; 97], [u8; 32], [u8; 32]) =
+                (kani::any(), kani::any(), kani::any());
+            let len = kani::any_where(|n| *n <= says.len());
+            if let Ok(who) = verify_identity(&says[..len], &key, &said) {
+                assert!(who == signed.by && signed.what == Purpose::Handshake);
+                assert!(signed.data()[..32] == key && signed.data()[32..] == said);
+                kani::cover!();
             }
         }
     }

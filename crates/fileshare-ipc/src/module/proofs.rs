@@ -114,12 +114,11 @@ fn a_module_acts_only_in_its_own_name() {
 }
 
 /// What's signed for a module says which module and what data, in one way
-/// only: so it's never what's signed for another module or for other data. Nor
-/// is it anything FileShare signs itself, which all starts otherwise.
+/// only: so it's never what's signed for another module or for other data. That it's
+/// nothing FileShare signs itself is proven of `Purpose`.
 #[kani::proof]
 #[kani::unwind(33)]
 fn what_a_module_signs_is_its_own() {
-    const START: &[u8] = b"fileshare module\0";
     for len in [2, 3, 31, 32] {
         let (id, data) = (text(len), text(8));
         // Ids have letters, digits and dashes only (`package::id`).
@@ -127,15 +126,10 @@ fn what_a_module_signs_is_its_own() {
             kani::assume(c != 0);
         }
         let all = signed(&id, data.as_bytes());
-        assert_eq!(&all[..START.len()], START);
-        let rest = &all[START.len()..];
-        assert!(rest.iter().position(|b| *b == 0) == Some(len));
-        assert_eq!(&rest[..len], id.as_bytes());
-        assert_eq!(&rest[len + 1..], data.as_bytes());
+        assert!(all.iter().position(|b| *b == 0) == Some(len));
+        assert_eq!(&all[..len], id.as_bytes());
+        assert_eq!(&all[len + 1..], data.as_bytes());
         forget((id, data, all));
-    }
-    for ours in [&b"fileshare v2 "[..], b"fileshare relay "] {
-        assert!(!START.starts_with(ours));
     }
 }
 

@@ -1081,10 +1081,10 @@ pub struct Sign {
     pub data: Vec<u8>,
 }
 
-/// What [`SIGN`] really signs, so that it can't pass for anything FileShare
-/// or another module signs.
+/// What [`SIGN`] really signs, for [`Purpose::Module`](fileshare_core::Purpose), so that it can't
+/// pass for anything another module signs.
 pub fn signed(id: &str, data: &[u8]) -> Vec<u8> {
-    [b"fileshare module\0", id.as_bytes(), b"\0", data].concat()
+    [id.as_bytes(), b"\0", data].concat()
 }
 
 /// Let FileShare take a connection module `id` got from the FileShare at

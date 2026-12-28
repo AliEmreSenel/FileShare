@@ -5,13 +5,11 @@ use fileshare_core::{
     discovery::{Discovery, PeerRecord},
     engine::{AcceptOptions, Event, Node, NodeBuilder, NodeConfig, SendOptions, Status},
     transport::{Address, Transport},
-    Identity,
+    Identity, Purpose,
 };
 use fileshare_rendezvous::{
     client::{ClientConfig, RendezvousClient},
-    proto::{
-        key_login_signing_input, B64Bytes, ClientMsg, Limits, ServerMsg, MAX_TEXT_FRAME_BYTES,
-    },
+    proto::{B64Bytes, ClientMsg, Limits, ServerMsg, MAX_TEXT_FRAME_BYTES},
     server::{axum_handler, Hub, HubConfig},
 };
 use futures::{SinkExt, StreamExt};
@@ -215,8 +213,7 @@ async fn auth_rejection_bad_sig_and_wrong_peer_publish() {
     };
     let claimed_id = Identity::generate();
     let wrong_signer = Identity::generate();
-    let input = key_login_signing_input(&nonce.try_into().unwrap(), &server);
-    let bad_sig = wrong_signer.sign(&input);
+    let bad_sig = wrong_signer.sign(Purpose::LoginByKey, &[&nonce, &server.0]);
     let auth_msg = ClientMsg::Auth {
         peer: claimed_id.peer_id(),
         sig: B64Bytes(bad_sig.to_vec()),

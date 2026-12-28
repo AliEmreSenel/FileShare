@@ -10,11 +10,57 @@ use std::{fmt, str::FromStr};
 
 const B32: data_encoding::Encoding = data_encoding::BASE32_NOPAD;
 
+/// What a device's key signs something for. That's what the signed text starts with,
+/// so a signature for one is worth nothing for another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub enum Purpose {
+    /// Who it is, to who it's connected to.
+    Handshake,
+    /// Where it is, and what it's called.
+    Record,
+    /// To get in at a server known by its key.
+    LoginByKey,
+    /// To get in at a server only known by its name.
+    LoginByName,
+    /// Someone may use a relay.
+    Pass,
+    /// The same, maybe for anyone.
+    PassForAnyone,
+    /// It relays for others.
+    Relays,
+    /// Whatever a module likes, after its ID and a zero.
+    Module,
+}
+
+impl Purpose {
+    const fn start(self) -> &'static [u8] {
+        match self {
+            Self::Handshake => b"fileshare v2 noise identity\0",
+            Self::Record => b"fileshare v2 peer record\0",
+            Self::LoginByKey => b"fileshare v2 rendezvous login\0",
+            Self::LoginByName => b"fileshare v2 rendezvous auth\0",
+            Self::Pass => b"fileshare v2 relay pass\0",
+            Self::PassForAnyone => b"fileshare v2 relay pass v2\0",
+            Self::Relays => b"fileshare relay announcement v2\0",
+            Self::Module => b"fileshare module\0",
+        }
+    }
+
+    /// What's really signed.
+    fn text(self, data: &[&[u8]]) -> Vec<u8> {
+        let mut all = self.start().to_vec();
+        data.iter().for_each(|some| all.extend_from_slice(some));
+        all
+    }
+}
+
 /// A device's public identity: an Ed25519 public key.
 ///
 /// Serialises as its base32 string in human-readable formats (JSON, TOML)
 /// and as 32 raw bytes in binary formats (the wire protocol).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct PeerId(pub [u8; 32]);
 
 crate::id::fixed_id_serde!(PeerId, 32);
@@ -24,10 +70,11 @@ impl PeerId {
         &self.0
     }
 
-    pub fn verify(&self, msg: &[u8], sig: &[u8; 64]) -> Result<()> {
+    /// Whether it's from this device's key, for this purpose and data.
+    pub fn verify(&self, what: Purpose, data: &[&[u8]], sig: &[u8; 64]) -> Result<()> {
         let key = VerifyingKey::from_bytes(&self.0)
             .map_err(|_| Error::Auth("invalid public key".into()))?;
-        key.verify(msg, &Signature::from_bytes(sig))
+        key.verify(&what.text(data), &Signature::from_bytes(sig))
             .map_err(|_| Error::Auth("bad signature".into()))
     }
 
@@ -112,8 +159,10 @@ impl Identity {
         PeerId(self.key.verifying_key().to_bytes())
     }
 
-    pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
-        self.key.sign(msg).to_bytes()
+    /// Sign `data`, one after the other. If that leaves open where one of them ends,
+    /// their lengths have to be fixed.
+    pub fn sign(&self, what: Purpose, data: &[&[u8]]) -> [u8; 64] {
+        self.key.sign(&what.text(data)).to_bytes()
     }
 
     /// Load the identity stored at `path`, creating it if absent.
@@ -242,6 +291,61 @@ impl PeerId {
     }
 }
 
+#[cfg(kani)]
+pub mod proofs {
+    use super::*;
+
+    /// Signatures that nobody can forge: only what's been signed with a key is. That's one thing
+    /// here, whichever it is, as only one signature is ever looked at.
+    #[derive(Clone, Copy, kani::Arbitrary)]
+    pub struct Signed {
+        pub by: PeerId,
+        pub what: Purpose,
+        data: [u8; 64],
+        len: u8,
+    }
+
+    impl Signed {
+        pub fn data(&self) -> &[u8] {
+            &self.data[..usize::from(self.len).min(64)]
+        }
+    }
+
+    pub static mut SIGNED: Option<Signed> = None;
+
+    /// In place of [`PeerId::verify`].
+    pub fn ideal(by: &PeerId, what: Purpose, data: &[&[u8]], _: &[u8; 64]) -> Result<()> {
+        // Nothing else runs here.
+        let Some(is) = (unsafe { SIGNED }) else {
+            return Err(Error::Closed);
+        };
+        let mut rest = is.data();
+        for some in data {
+            match rest.split_at_checked(some.len()) {
+                Some((first, more)) if first == *some => rest = more,
+                _ => return Err(Error::Closed),
+            }
+        }
+        let is = is.by == *by && is.what == what && rest.is_empty();
+        is.then_some(()).ok_or(Error::Closed)
+    }
+
+    /// Two purposes, or other data, are never the same text: more than this is never needed to
+    /// make up for the longest start. And TLS, which has the same key sign for a relay
+    /// (`quic::identity_certificate`), signs what starts with a space or a 0x30.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn a_signature_means_one_thing() {
+        let (a, b): (Purpose, Purpose) = (kani::any(), kani::any());
+        let (x, y): ([u8; 16], [u8; 16]) = (kani::any(), kani::any());
+        let (to_x, to_y) = (kani::any_where(|n| *n <= 16), kani::any_where(|n| *n <= 16));
+        let (x, y): (&[u8], &[u8]) = (&x[..to_x], &y[..to_y]);
+        let (one, other) = (a.text(&[x]), b.text(&[y]));
+        assert!(one[0] == b'f');
+        assert!(one != other || a == b && x == y);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,12 +381,11 @@ mod tests {
     #[test]
     fn signatures_bind_to_key() {
         let id = Identity::generate();
-        let sig = id.sign(b"hello");
-        id.peer_id().verify(b"hello", &sig).unwrap();
-        assert!(id.peer_id().verify(b"hellp", &sig).is_err());
-        assert!(Identity::generate()
-            .peer_id()
-            .verify(b"hello", &sig)
-            .is_err());
+        let sig = id.sign(Purpose::Record, &[b"hello"]);
+        let is = |who: &Identity, what, data: &[u8]| who.peer_id().verify(what, &[data], &sig);
+        is(&id, Purpose::Record, b"hello").unwrap();
+        assert!(is(&id, Purpose::Record, b"hellp").is_err());
+        assert!(is(&id, Purpose::Module, b"hello").is_err());
+        assert!(is(&Identity::generate(), Purpose::Record, b"hello").is_err());
     }
 }

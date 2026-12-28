@@ -647,7 +647,7 @@ mod joined {
 
 #[tokio::test]
 async fn modules_connect_fileshare_devices_and_sign_for_this_one() {
-    use fileshare_core::{engine::Status, transport::Address};
+    use fileshare_core::{engine::Status, transport::Address, Purpose};
     use fileshare_ipc::module::{signed, Sign, SIGN};
     use joined::{Joined, Tube};
     use std::sync::Arc;
@@ -728,8 +728,8 @@ async fn modules_connect_fileshare_devices_and_sign_for_this_one() {
         .call_ext(SIGN, serde_json::to_value(ask).unwrap());
     let sig: Vec<u8> = serde_json::from_value(sig.await.unwrap()).unwrap();
     let sig: [u8; 64] = sig.try_into().unwrap();
-    assert!(peer.verify(&signed("tube", b"me"), &sig).is_ok());
-    assert!(peer.verify(b"me", &sig).is_err());
+    let is = |what: &[u8]| peer.verify(Purpose::Module, &[what], &sig).is_ok();
+    assert!(is(&signed("tube", b"me")) && !is(b"me"));
     daemons.iter().for_each(|d| d.shutdown());
 }
 

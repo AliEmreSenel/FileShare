@@ -2,9 +2,9 @@
 
 use crate::pass::SignedRelayPass;
 use crate::proto::{
-    auth_signing_input, decode_relay_frame, encode_relay_frame, key_login_signing_input, B64Bytes,
-    ClientMsg, Limits, Pulse, RelayAccess, RelayUsage, ServerMsg, TurnCredential, LOGIN_BY_KEY,
-    MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES, READ_BUFFER, SLOWEST,
+    decode_relay_frame, encode_relay_frame, signed_login, B64Bytes, ClientMsg, Limits, Pulse,
+    RelayAccess, RelayUsage, ServerMsg, TurnCredential, LOGIN_BY_KEY, MAX_RELAY_FRAME_BYTES,
+    MAX_TEXT_FRAME_BYTES, READ_BUFFER, SLOWEST,
 };
 pub use crate::proto::{HubFrame, HubTransportError};
 use axum::{
@@ -17,7 +17,7 @@ use axum::{
 };
 use fileshare_core::{
     discovery::SignedPeerRecord, id::PeerId, interface::network, store::write_atomic,
-    transport::Begun, Identity,
+    transport::Begun, Identity, Purpose,
 };
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use std::{
@@ -1304,17 +1304,13 @@ impl Hub {
     ) -> Result<(), String> {
         let sig = sig.try_into();
         let sig: [u8; 64] = sig.map_err(|_| "auth signature must be 64 bytes")?;
-        let by_key = key_login_signing_input(nonce, &self.server_id());
-        if peer.verify(&by_key, &sig).is_ok() {
-            return Ok(());
-        }
-        let by_name = auth_signing_input(nonce, host);
-        match peer.verify(&by_name, &sig) {
-            Ok(()) if self.is_called(host) => Ok(()),
-            Ok(()) => Err(format!(
+        match signed_login(nonce, (&self.server_id(), host), peer, &sig) {
+            Some(Purpose::LoginByKey) => Ok(()),
+            Some(_) if self.is_called(host) => Ok(()),
+            Some(_) => Err(format!(
                 "this server doesn't go by {host:?}, and a client that knows its key has to sign that"
             )),
-            Err(_) => Err("signature verification failed".into()),
+            None => Err("signature verification failed".into()),
         }
     }
 

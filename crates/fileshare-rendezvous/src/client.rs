@@ -8,9 +8,8 @@
 use crate::open::{open, BoxHubStream, Opened, To};
 use crate::pass::{SignedRelayPass, MAX_PASSES_PER_AUTH};
 use crate::proto::{
-    auth_signing_input, decode_relay_frame, encode_relay_frame, key_login_signing_input, B64Bytes,
-    ClientMsg, HubFrame, Limits, RelayUsage, ServerMsg, TurnCredential, LOGIN_BY_KEY,
-    MAX_RELAY_PAYLOAD_BYTES, MAX_TEXT_FRAME_BYTES,
+    decode_relay_frame, encode_relay_frame, B64Bytes, ClientMsg, HubFrame, Limits, RelayUsage,
+    ServerMsg, TurnCredential, LOGIN_BY_KEY, MAX_RELAY_PAYLOAD_BYTES, MAX_TEXT_FRAME_BYTES,
 };
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
@@ -21,7 +20,7 @@ use fileshare_core::{
     retry::Backoff,
     store::now_secs,
     transport::{Address, Link, LinkInfo, Listener, Transport},
-    Error, Identity, Result,
+    Error, Identity, Purpose, Result,
 };
 use futures::{channel::mpsc as fmpsc, Sink, SinkExt, StreamExt};
 use std::{
@@ -650,12 +649,12 @@ impl RendezvousClient {
         let passes = self.passes_for(&limits, &server_peer);
 
         // 2. Send auth
-        let input = if key_known && login >= LOGIN_BY_KEY {
-            key_login_signing_input(&nonce, &server_peer)
+        let (what, server) = if key_known && login >= LOGIN_BY_KEY {
+            (Purpose::LoginByKey, &server_peer.0[..])
         } else {
-            auth_signing_input(&nonce, &self.inner.authority)
+            (Purpose::LoginByName, self.inner.authority.as_bytes())
         };
-        let sig = self.inner.identity.sign(&input);
+        let sig = self.inner.identity.sign(what, &[&nonce, server]);
         let auth_json = ClientMsg::Auth {
             peer: self.inner.identity.peer_id(),
             sig: B64Bytes(sig.to_vec()),

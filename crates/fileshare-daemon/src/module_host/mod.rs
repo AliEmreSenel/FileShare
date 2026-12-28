@@ -23,7 +23,7 @@ use fileshare_core::{
     manifest::{hidden, shown_text, TransferId},
     transport::Address,
     wire::Role,
-    Identity,
+    Identity, Purpose,
 };
 use fileshare_ipc::{
     codes, ledger, methods,
@@ -1467,7 +1467,9 @@ impl MethodHandler for Modules {
             }
             module::SIGN => {
                 let module::Sign { id, data } = params(p)?;
-                let sig = self.identity.sign(&module::signed(&id, &data));
+                let sig = self
+                    .identity
+                    .sign(Purpose::Module, &[&module::signed(&id, &data)]);
                 Ok(serde_json::to_value(sig.to_vec())?)
             }
             module::LINK => {

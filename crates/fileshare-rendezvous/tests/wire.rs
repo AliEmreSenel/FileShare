@@ -7,9 +7,8 @@ use fileshare_core::{
     engine::rules::{End, Said, Says, Waits, Wanted},
     manifest::{chunk_hash, Share, TransferId},
     wire::{Msg, Not, Region, Sharing, Why},
-    Identity,
+    Identity, Purpose,
 };
-use fileshare_rendezvous::proto::auth_signing_input;
 use serde_json::{json, Value};
 
 #[test]
@@ -30,7 +29,7 @@ fn wire() -> Value {
 
     let nonce = [0x33u8; 32];
     let host = "fileshare.example.com:8443";
-    let auth_sig = alice.sign(&auth_signing_input(&nonce, host));
+    let auth_sig = alice.sign(Purpose::LoginByName, &[&nonce, host.as_bytes()]);
 
     let peer_record = PeerRecord {
         peer: alice.peer_id(),
