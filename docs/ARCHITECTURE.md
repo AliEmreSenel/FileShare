@@ -89,8 +89,7 @@ Added modules are part of what the user trusts, as far as the user let them
 * With `disk`, `programs` or `administrator`, or trusted fully, it can do
   whatever the user can, and none of the above holds against it.
 
-That modules can't do or sign more than they're allowed is proven of the code
-itself (`formal/README.md`). Tests cover the rest, also with a hostile network.
+Tests cover all of this, also with a hostile network.
 
 ## Phones in the background
 

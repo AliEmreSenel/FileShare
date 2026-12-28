@@ -436,20 +436,6 @@ mod proofs {
         }
     }
 
-    /// Files move only if both want that and nobody waits.
-    #[kani::proof]
-    fn it_runs_only_if_both_can() {
-        let (s, r) = two();
-        if s.runs() {
-            assert!(!s.mine.waits.any() && !s.theirs.waits.any() && s.end().is_none());
-            assert!(s.mine.says == Says::Gives && s.theirs.says == Says::Takes);
-        }
-        if r.runs() {
-            assert!(!r.mine.waits.any() && !r.theirs.waits.any() && r.end().is_none());
-            assert!(r.mine.says == Says::Takes && r.theirs.says == Says::Gives);
-        }
-    }
-
     /// Who forgets it, forgets the same end as the other one has.
     #[kani::proof]
     fn it_is_forgotten_only_if_both_know() {

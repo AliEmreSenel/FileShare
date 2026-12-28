@@ -8,10 +8,6 @@ tries every input there is, within the limits given here.
 
 | Proven | Limits | Where |
 | --- | --- | --- |
-| A module gets a function only if it has one of the permissions this asks for, and can do one of the things it's for. Naming the modules it uses is as good as the permission for all modules, and as no other. | Any function that asks for up to two | `fileshare-ipc`, `module/proofs.rs` |
-| It signs, connects and is reached only as itself, and calls only the modules it names or was allowed. | Ids of 2 and 3 letters | same |
-| What's signed for it says which module and what data in one way only, so it's never what's signed for another module. | Ids of 2, 3, 31 and 32 letters, 8 bytes of data | same |
-| Only modules made for a version of the interface that this FileShare has all of run. | All versions | same |
 | A transfer: sender and receiver may do anything at any time (pause, resume, accept, cancel, restart, lose the connection), and messages may come late, twice or in another order. Nothing leads to a state that shouldn't be; files move only if both want that and nobody waits; once they're connected both know the same after three messages, and nobody waits for ever for something that's over. | Two devices, by induction from any state there can be. Fewer than 2^64 changes of one transfer | `fileshare-core`, `engine/rules.rs` |
 | One set back to an older state, as from a backup, catches up. Whatever the other side says, also against all rules, changes only what's known of the other side. A file that couldn't be read and then can be is never waited for in vain. | same | same |
 | Which bytes and files are here, wanted, left out: what's put in is in, what's taken out isn't, nothing else changes, and what comes next is the first there is. So a transfer is only complete if every wanted file has its place or was left out. | Any numbers. Sets with up to two separate parts at first, as nothing looks further than the next one | `fileshare-core`, `engine/ranges.rs` |

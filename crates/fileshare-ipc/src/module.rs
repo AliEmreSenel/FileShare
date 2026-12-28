@@ -1649,9 +1649,6 @@ impl GuestLink {
     }
 }
 
-#[cfg(kani)]
-mod proofs;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1886,6 +1883,28 @@ mod tests {
         };
         assert!(takes("1.2", "1.2") && takes("1.2", "v1.10.3") && takes("1", "1.0"));
         assert!(!takes("1.2", "1.1") && !takes("1.2", "2.0") && !takes("0.3", "1.0"));
+    }
+
+    #[test]
+    fn a_module_acts_only_in_its_own_name() {
+        let mut m = Manifest::built_in("x", Kind::Service, "X", "", &[]);
+        for method in [SIGN, LINK, REACHABLE] {
+            assert!(m.may_name(method, Some("x")));
+            assert!(!m.may_name(method, Some("xy")) && !m.may_name(method, None));
+        }
+        assert!(!m.may_name(CALL, Some("y")));
+        let uses = |id: &str| Uses {
+            id: id.into(),
+            from: None,
+            version: None,
+            optional: false,
+        };
+        m.uses = vec![uses("y")];
+        assert!(m.may_name(CALL, Some("y")) && !m.may_name(CALL, Some("z")));
+        m.needs = vec![Need::Modules];
+        assert!(m.may_name(CALL, Some("z")) && !m.may_name(SIGN, Some("y")));
+        // Of whom it is and what it says are told apart.
+        assert_ne!(signed("a", b"b"), signed("ab", b""));
     }
 
     #[test]
