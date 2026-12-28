@@ -259,8 +259,11 @@ impl QuicPath {
 
         let (hub, rx) = Hub::new(socket);
         let socket = QuinnSocket::new(hub.clone(), rx);
+        let mut config = quinn::EndpointConfig::default();
+        // Others use the same socket: what's QUIC has to look like it (see `datagram::kind`).
+        config.grease_quic_bit(false);
         let mut endpoint = Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
+            config,
             Some(server),
             socket.clone(),
             Arc::new(TokioRuntime),
