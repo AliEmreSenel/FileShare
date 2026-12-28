@@ -18,6 +18,7 @@
 //! `docs/PROTOCOL.md`: a receiver-driven pull of individually-verified
 //! pieces, saved progress, and automatic resumption over any path after any
 //! failure.
+#![cfg_attr(kani, feature(allocator_api))]
 #![cfg_attr(kani, recursion_limit = "4096")]
 
 #[cfg(all(test, target_os = "linux"))]

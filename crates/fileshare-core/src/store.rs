@@ -618,3 +618,92 @@ mod tests {
         assert!(!all.join("empty").exists() && at(&cut).exists());
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::engine::crash::{self, disk, files, how, Its, Name, TORN};
+
+    const ROOT: usize = 0;
+    const STATE: usize = 1;
+    const DIR: usize = 2;
+    const AT: usize = 3;
+    const TMP: usize = 4;
+    /// What was at `AT` before that, and may be there again.
+    const OLDER: usize = 5;
+    const NEW: u8 = 9;
+
+    /// Whatever happened to it before, as long as only `write_atomic` wrote there.
+    fn any() {
+        let d = disk();
+        how().called = &[
+            ("/", 9),
+            ("/s", ROOT),
+            ("/s/t", STATE),
+            ("/s/t/r", DIR),
+            ("/s/t/.tmp", DIR),
+        ];
+        how().text = ".tmp";
+        let one = |n: usize| kani::any::<bool>().then_some(n);
+        for n in 0..5 {
+            d.names[n] = Name {
+                now: one(n),
+                kept: one(n),
+            };
+            files()[n] = Its {
+                has: kani::any(),
+                synced: kani::any(),
+                len: 0,
+                tells: false,
+                ours: true,
+            };
+        }
+        files()[OLDER] = files()[AT];
+        files()[OLDER].has = kani::any();
+        d.names[ROOT] = Name {
+            now: Some(ROOT),
+            kept: Some(ROOT),
+        };
+        if kani::any() {
+            d.names[AT].kept = Some(OLDER);
+            // It was renamed, and nobody knows whether that stays.
+            d.names[TMP].kept = one(AT);
+        }
+        kani::assume(valid());
+    }
+
+    fn valid() -> bool {
+        let d = disk();
+        let [_, state, dir, at, tmp, ..] = d.names;
+        let whole =
+            |n: Option<usize>| n.is_none_or(|n| files()[n].synced && files()[n].has != TORN);
+        let stays = |of: Name| of.now.is_some() && of.now == of.kept;
+        // Its folders are there for good before it is. One that's deleted isn't made again.
+        let there = at.now.or(at.kept).is_none() || stays(state) && stays(dir);
+        let below = (at.now.or(tmp.now).is_none() || dir.now.is_some())
+            && (dir.now.is_none() || state.now.is_some());
+        let its = tmp
+            .now
+            .is_none_or(|n| at.now != Some(n) && at.kept != Some(n));
+        whole(at.now) && whole(at.kept) && there && below && its
+    }
+
+    crash::on_disk! {
+    /// Whenever it stops: what's there is what was there before, or the new, and all of it.
+    #[kani::unwind(11)]
+    fn it_is_the_old_or_the_new() {
+        any();
+        let (was, stays) = (disk().has(AT), disk().after(AT));
+        let done = write_atomic(Path::new("/s/t/r"), &[TORN, NEW]).is_ok();
+        assert!(valid());
+        let (is, after) = (disk().has(AT), disk().after(AT));
+        assert!(is == was || is == Some(NEW));
+        assert!(after == was || after == stays || after == Some(NEW));
+        assert!(!done || is == Some(NEW) && after == Some(NEW));
+        kani::cover!(done && was.is_none());
+        kani::cover!(done && was.is_some());
+        kani::cover!(disk().stopped && is == Some(NEW) && after == stays && after != was);
+        kani::cover!(!done && !disk().stopped && is == Some(NEW));
+    }
+    }
+}

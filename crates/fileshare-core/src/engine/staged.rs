@@ -426,3 +426,329 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::engine::activity::ActivityMeter;
+    use crate::engine::crash::{self, disk, files, how, on_disk, Its, Name, TORN};
+    use crate::engine::whole::anything;
+
+    const ROOT: usize = 0;
+    const WITHIN: usize = 1;
+    const DIR: usize = 2;
+    const ONE: usize = 3;
+    const TWO: usize = 4;
+    const NEW: u8 = 9;
+    const NAMES: [&str; 2] = ["/d/.x/0", "/d/.x/10"];
+
+    /// A folder with up to two files that aren't done, in one that may be gone as well.
+    fn any() {
+        let d = disk();
+        how().called = &[
+            ("/", 9),
+            ("/d", ROOT),
+            ("/d/.x", WITHIN),
+            (NAMES[0], DIR),
+            (NAMES[1], DIR),
+        ];
+        let mut there = true;
+        for n in 0..5 {
+            // Nothing is there without its folder.
+            let is = there && (n == ROOT || kani::any());
+            there = if n < ONE { is } else { there };
+            d.names[n] = Name {
+                now: is.then_some(n),
+                kept: (is && (n == ROOT || kani::any())).then_some(n),
+            };
+            files()[n] = Its {
+                has: kani::any(),
+                synced: kani::any(),
+                len: kani::any(),
+                tells: kani::any(),
+                ours: n >= DIR,
+            };
+        }
+    }
+
+    /// Someone has it until the end.
+    fn stays<T>(it: Arc<T>) -> Arc<T> {
+        std::mem::forget(it.clone());
+        it
+    }
+
+    fn staging() -> Arc<Staging> {
+        let it = Staging::default();
+        it.made.store(kani::any(), Ordering::SeqCst);
+        it.there.store(kani::any(), Ordering::SeqCst);
+        it.over.store(kani::any(), Ordering::SeqCst);
+        stays(Arc::new(it))
+    }
+
+    fn away(_: &Drives, _: &Path) -> Option<PathBuf> {
+        kani::any::<bool>().then(PathBuf::new)
+    }
+
+    fn no_volume(_: &Staging, _: &Path) -> Option<Arc<Volume>> {
+        None
+    }
+
+    fn nobody_counts() -> &'static ActivityMeter {
+        Box::leak(Box::new(anything()))
+    }
+
+    fn adds(_: &ActivityMeter, _: Io, _: usize) {}
+
+    on_disk! {
+        /// What's written goes to the file with that name, to where it was meant to go, and
+        /// nowhere else. Its folder is only made if it wasn't there before, and what's over isn't
+        /// begun again.
+        #[kani::unwind(6)]
+        #[kani::stub(Drives::away, away)]
+        #[kani::stub(Staging::volume, no_volume)]
+        #[kani::stub(crate::engine::activity::meter, nobody_counts)]
+        #[kani::stub(ActivityMeter::add, adds)]
+        fn it_is_written_where_it_belongs() {
+            any();
+            let d = disk();
+            let was = d.names;
+            let staging = staging();
+            let begun = staging.made.load(Ordering::SeqCst);
+            let over = staging.over.load(Ordering::SeqCst);
+            let old = kani::any();
+            let it = Staged::new(NAMES[0].into(), old, staging);
+            let at = kani::any();
+            let wrote = it.write(&[NEW], at);
+            let its = d.names[ONE].now;
+            if wrote.is_ok() {
+                assert!(d.wrote == Some((its.unwrap(), at, NEW)) && !over);
+                assert!(!old || its == was[ONE].now);
+            }
+            assert!(d.wrote.is_none() || its.is_some_and(|n| d.wrote.unwrap().0 == n));
+            assert!(d.names[TWO] == was[TWO]);
+            assert!(!begun || was[DIR].now.is_some() || d.names[DIR].now.is_none());
+            assert!(!d.harmed && d.names[WITHIN].now.or(was[WITHIN].now) == d.names[WITHIN].now);
+            kani::cover!(wrote.is_ok() && was[DIR].now.is_none(), "its folder is made");
+            kani::cover!(wrote.is_ok() && old, "it was there");
+            kani::cover!(wrote.is_err() && begun && was[DIR].now.is_none(), "it's gone");
+            kani::cover!(over && was[ONE].now.is_some() && its.is_none(), "it's over");
+            std::mem::forget(it);
+        }
+    }
+    /// In place of [`Staged::opened`]: the file with its name, that's only made if there's none.
+    fn opens(it: &Staged) -> io::Result<File> {
+        let d = disk();
+        let name = d.name(&it.at);
+        crash::asks()?;
+        match d.names[name].now {
+            Some(n) => Ok(crash::file(n)),
+            None if it.old => Err(io::ErrorKind::NotFound.into()),
+            None => Ok(crash::file(d.new_file(name))),
+        }
+    }
+
+    /// It's only asked for here if it is.
+    fn is_open(it: &Staged) -> io::Result<&File> {
+        Ok(it.file.get().unwrap())
+    }
+
+    on_disk! {
+        /// That's all it does with a file.
+        #[kani::unwind(6)]
+        #[kani::stub(Drives::away, away)]
+        fn it_opens_its_own_file() {
+            any();
+            let d = disk();
+            let was = d.names;
+            let it = Staged::new(NAMES[0].into(), kani::any(), staging());
+            let file = it.opened();
+            if let Ok(file) = &file {
+                assert!(d.names[ONE].now == Some(crash::of(file)) && !d.stopped);
+                assert!(was[ONE].now.is_none() || was[ONE] == d.names[ONE]);
+                assert!(was[ONE].now.is_some() || !it.old);
+                assert!(was[TWO] == d.names[TWO]);
+                kani::cover!(was[ONE].now.is_some(), "it's there");
+                kani::cover!(was[ONE].now.is_none(), "it's made");
+            }
+            std::mem::forget((it, file));
+        }
+    }
+
+    fn is_in(of: &Span, file: &File, _: &mut Vec<u8>) -> io::Result<bool> {
+        let n = crash::of(file);
+        assert!(of.at == n as u64);
+        // If it can't be read, that's the same as if it's not there.
+        Ok(files()[n].has == NEW && crash::asks().is_ok())
+    }
+
+    fn one_by_one<T: Sync, R: Send>(_: usize, all: &[T], it: impl Fn(&T) -> R + Sync) -> Vec<R> {
+        all.iter().map(it).collect()
+    }
+
+    fn syncs(_: &Volume) -> bool {
+        crash::sync_everything()
+    }
+
+    fn takes(_: &Volume, _: &File) -> io::Result<()> {
+        crash::asks()
+    }
+
+    fn safe(_: &Volume, _: i64) {}
+
+    /// This one is to be made safe: some of it that was written, or all of it. If some of that is
+    /// lost by now, the disk is yet to say so, or it may have said it to someone else.
+    fn some(name: usize, volume: Option<&Arc<Volume>>, open: bool, some: bool) -> Unsafe {
+        let d = disk();
+        let its = &files()[name];
+        let again: bool = kani::any();
+        kani::assume(its.has == NEW || its.has == TORN && (its.tells || again));
+        kani::assume(volume.is_none() || its.has == NEW || d.tells);
+        // Nobody else deletes what isn't done.
+        kani::assume(d.names[name].now.is_some() || !some && !open);
+        let to = Staged::new(NAMES[name - ONE].into(), kani::any(), staging());
+        if open {
+            _ = to.file.set(crash::file(name));
+        }
+        let piece = Span {
+            at: name as u64,
+            len: 1,
+            hash: [0; 32],
+        };
+        Unsafe {
+            file: name as u64,
+            to: stays(Arc::new(to)),
+            pieces: if some { vec![piece] } else { Vec::new() },
+            again: again.into(),
+            volume: volume.cloned(),
+            whole: kani::any::<bool>().then(|| kani::any()),
+            lost: 0,
+        }
+    }
+
+    /// In place of [`Unsafe::secure`]: what's proven of it.
+    fn secures(it: &Unsafe, already: bool) -> io::Result<Vec<u64>> {
+        crash::asks()?;
+        let d = disk();
+        let (name, some) = (it.file as usize, !it.pieces.is_empty());
+        if already {
+            return Ok(Vec::new());
+        }
+        let Some(n) = d.names[name].now else {
+            kani::assume(!some && it.whole.is_none());
+            return Ok(Vec::new());
+        };
+        files()[n].synced |= kani::any::<bool>();
+        let lost = some && kani::any();
+        kani::assume(is_secure(name, some && !lost, it.whole));
+        Ok(lost.then_some(name as u64).into_iter().collect())
+    }
+
+    /// What's written to it doesn't get lost, and it's all of it if it has to be, and no more.
+    fn is_secure(name: usize, some: bool, whole: Option<u64>) -> bool {
+        let Some(n) = disk().names[name].now else {
+            return !some && whole.is_none();
+        };
+        let its = &files()[n];
+        (!some || its.has == NEW && its.synced) && whole.is_none_or(|size| its.len == size)
+    }
+
+    /// Nor asked for here, where nothing is on a volume that says so.
+    fn are_not(_: &[&Unsafe]) -> bool {
+        panic!()
+    }
+
+    macro_rules! keeps {
+        ($(#[$about:meta])* fn $name:ident() $what:block) => {
+            on_disk! {
+                $(#[$about])*
+                #[kani::unwind(6)]
+                #[kani::stub(Staged::open, is_open)]
+                #[kani::stub(Staged::opened, opens)]
+                #[kani::stub(Staging::volume, no_volume)]
+                #[kani::stub(Span::is_in, is_in)]
+                #[kani::stub(fsio::in_threads, one_by_one)]
+                #[kani::stub(Volume::sync, syncs)]
+                #[kani::stub(Volume::takes, takes)]
+                #[kani::stub(Volume::safe, safe)]
+                fn $name() $what
+            }
+        };
+    }
+
+    /// One file: what isn't said to be lost is on the disk for good.
+    fn what_is_secured_is_not_lost(open: bool, had: bool) {
+        any();
+        let one = some(ONE, None, open, had);
+        let how = one.secure(false);
+        if let Ok(bad) = &how {
+            assert!(is_secure(ONE, had && bad.is_empty(), one.whole));
+            assert!(bad.is_empty() || had);
+            kani::cover!(one.whole.is_some(), "it's safe");
+            kani::cover!(had == !bad.is_empty(), "it was lost, and nobody said so");
+        } else {
+            kani::cover!(!disk().stopped, "it can't be");
+        }
+        std::mem::forget((one, how));
+    }
+
+    keeps! {
+        fn what_is_secured_is_not_lost_if_open() {
+            what_is_secured_is_not_lost(true, true);
+        }
+    }
+
+    keeps! {
+        fn what_is_secured_is_not_lost_if_closed() {
+            what_is_secured_is_not_lost(false, true);
+        }
+    }
+
+    keeps! {
+        fn what_is_secured_is_whole() {
+            what_is_secured_is_not_lost(kani::any(), false);
+        }
+    }
+
+    keeps! {
+        /// It's there after the computer stopped, by its name as well.
+        #[kani::stub(Unsafe::secure, secures)]
+        #[kani::stub(are_safe, are_not)]
+        fn what_is_kept_stays() {
+            any();
+            let had: bool = kani::any();
+            let one = some(ONE, None, false, had);
+            let whole = one.whole;
+            let kept = keep(vec![one]);
+            assert!(kept.len() == 1 && kept[0].file == ONE as u64);
+            if let Ok(bad) = &kept[0].how {
+                let there = had && bad.is_empty();
+                assert!(is_secure(ONE, there, whole));
+                assert!(!(there || whole.is_some()) || disk().after(ONE).is_some());
+                kani::cover!(there && whole.is_some(), "it's safe");
+                kani::cover!(!bad.is_empty(), "it's lost");
+            } else {
+                kani::cover!(!disk().stopped, "it can't be");
+            }
+            std::mem::forget(kept);
+        }
+    }
+
+    keeps! {
+        /// The same if the file system is asked for all of them at once.
+        fn all_that_is_on_it_stays() {
+            any();
+            disk().tells = kani::any();
+            let volume = Arc::new(anything::<Volume>());
+            let all = [some(ONE, Some(&volume), true, true), some(TWO, Some(&volume), false, kani::any())];
+            let safe = are_safe(&[&all[0], &all[1]]);
+            for (one, name) in all.iter().zip([ONE, TWO]) {
+                let had = !one.pieces.is_empty();
+                assert!(!safe || is_secure(name, had, one.whole));
+                assert!(!safe || !had || disk().after(name).is_some());
+            }
+            kani::cover!(safe && !all[1].pieces.is_empty(), "they're safe");
+            kani::cover!(!safe && !disk().stopped, "they're not");
+            std::mem::forget((all, volume));
+        }
+    }
+}

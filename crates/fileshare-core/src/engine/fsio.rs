@@ -2,12 +2,17 @@
 
 #[cfg(all(test, target_os = "linux"))]
 use super::disk;
+#[cfg(kani)]
+use super::small::BTreeMap;
 use crate::{
     manifest::{shorten, MAX_COMPONENT_BYTES},
     Result,
 };
+#[cfg(not(kani))]
+use std::collections::BTreeMap;
 use std::{
-    collections::{btree_map::Entry, BTreeMap, HashSet},
+    collections::HashSet,
+    ffi::OsString,
     fs::File,
     io::{self, Read as _},
     path::{Path, PathBuf},
@@ -97,10 +102,10 @@ pub struct Spot(PathBuf);
 
 /// Those that are held, by what they're called where capitals make no
 /// difference.
-static GIVEN: Mutex<BTreeMap<String, PathBuf>> = Mutex::new(BTreeMap::new());
+static GIVEN: LazyLock<Mutex<BTreeMap<String, OsString>>> = LazyLock::new(Mutex::default);
 
 impl Spot {
-    fn given() -> MutexGuard<'static, BTreeMap<String, PathBuf>> {
+    fn given() -> MutexGuard<'static, BTreeMap<String, OsString>> {
         GIVEN.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -112,17 +117,14 @@ impl Spot {
     /// Nothing for the moment, if another differs only in capitals: whether
     /// that's the same here shows once it's there.
     pub fn at(path: &Path) -> Option<Self> {
-        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-        let nth = |i: u64| match i {
-            0 => path.to_path_buf(),
-            _ => path.with_file_name(shorten(name, &format!(" ({i})"), MAX_COMPONENT_BYTES)),
-        };
-        for at in (0..).map(nth).filter(|at| !taken(at)) {
-            match Self::given().entry(Self::key(&at)) {
-                Entry::Occupied(other) if *other.get() == at => continue,
-                Entry::Occupied(_) => return None,
-                Entry::Vacant(free) => free.insert(at.clone()),
+        for at in (0..).map(|n| nth(path, n)).filter(|at| !taken(at)) {
+            let (key, mut given) = (Self::key(&at), Self::given());
+            match given.get(&key) {
+                Some(other) if other == at.as_os_str() => continue,
+                Some(_) => return None,
+                None => given.insert(key, at.clone().into()),
             };
+            drop(given);
             let spot = Self(at);
             // Whoever had it before may be there by now.
             if !taken(&spot.0) {
@@ -146,11 +148,25 @@ impl Spot {
     pub fn path(&self) -> &Path {
         &self.0
     }
+
+    #[cfg(kani)]
+    pub fn known(at: &str) -> Self {
+        Self(at.into())
+    }
 }
 
 impl Drop for Spot {
     fn drop(&mut self) {
         Self::given().remove(&Self::key(&self.0));
+    }
+}
+
+/// This name, or another one for each number.
+fn nth(path: &Path, n: u64) -> PathBuf {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    match n {
+        0 => path.to_path_buf(),
+        _ => path.with_file_name(shorten(name, &format!(" ({n})"), MAX_COMPONENT_BYTES)),
     }
 }
 
@@ -176,7 +192,7 @@ fn near(from: &Path, to: &Path) -> PathBuf {
 
 /// Only one at a time on each disk: that's what they're best at, and it takes no
 /// more room than it has to.
-struct Turn(Option<u64>);
+pub(super) struct Turn(pub(super) Option<u64>);
 
 impl Turn {
     fn taken() -> MutexGuard<'static, HashSet<Option<u64>>> {
@@ -600,4 +616,146 @@ mod tests {
         assert_eq!(into_container(old, Path::new("/home/user")), None);
         assert_eq!(into_container(Path::new("/home/user/a"), home), None);
     }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::engine::crash::{self, disk, files, how, on_disk, Its, Name, OTHER, TORN};
+
+    const ROOT: usize = 0;
+    const HERE: usize = 1;
+    const THERE: usize = 2;
+    const FROM: usize = 3;
+    const TO: usize = 4;
+    const NEAR: usize = 5;
+    const NEW: u8 = 9;
+
+    /// A file that's all there for good, and any other place, on the same disk or another one.
+    fn any() {
+        let d = disk();
+        how().called = &[
+            ("/", 9),
+            ("/a", ROOT),
+            ("/bb", ROOT),
+            ("/a/0", HERE),
+            ("/bb/to", THERE),
+            ("/bb/.near", THERE),
+        ];
+        how().text = ".near";
+        for n in [ROOT, HERE, THERE, FROM] {
+            d.names[n] = Name {
+                now: Some(n),
+                kept: Some(n),
+            };
+            files()[n] = Its {
+                has: NEW,
+                synced: true,
+                len: 0,
+                tells: false,
+                ours: true,
+            };
+        }
+        // Nobody knows yet whether the new folder stays.
+        d.names[THERE].kept = kani::any::<bool>().then_some(THERE);
+        // What's there is someone else's, but for what was cut short the last time.
+        for n in [TO, NEAR] {
+            let there = kani::any::<bool>().then_some(n);
+            d.names[n] = Name {
+                now: there,
+                kept: there,
+            };
+            files()[n] = Its {
+                has: OTHER,
+                synced: true,
+                len: 0,
+                tells: false,
+                ours: n == NEAR,
+            };
+        }
+        files()[NEAR].has = TORN;
+        how().theirs = kani::any::<bool>().then_some(TO);
+    }
+
+    on_disk! {
+        /// It's all there for good when it's copied, and nothing else has changed.
+        #[kani::unwind(7)]
+        fn it_is_copied_whole() {
+            any();
+            let d = disk();
+            let was = d.names;
+            let went = copy(Path::new("/a/0"), Path::new("/bb/.near"), &|| kani::any());
+            let done = went.is_ok();
+            assert!(went.as_ref().map_or_else(|e| e.kind(), |()| io::ErrorKind::Other) != io::ErrorKind::AlreadyExists);
+            std::mem::forget(went);
+            let near = d.names[NEAR].now.map(|n| files()[n]);
+            assert!(!done || near.is_some_and(|its| its.has == NEW && its.synced && its.ours));
+            assert!(d.names[..TO] == was[..TO] && (d.names[TO] == was[TO] || how().theirs.is_none()));
+            assert!(files()[FROM].has == NEW && files()[FROM].synced && !d.harmed);
+            kani::cover!(done && was[NEAR].now.is_none(), "it's made");
+            kani::cover!(done && was[NEAR].now.is_some(), "it's written over");
+            kani::cover!(!done && !d.stopped && near.is_some(), "it's only a part");
+        }
+    }
+
+    /// In place of [`copy`]: what's proven of it.
+    fn copies(_: &Path, to: &Path, _: &dyn Fn() -> bool) -> io::Result<()> {
+        crash::asks()?;
+        let d = disk();
+        let near = d.name(to);
+        let n = d.names[near].now.unwrap_or_else(|| d.new_file(near));
+        let done: bool = kani::any();
+        files()[n].synced = done || kani::any();
+        files()[n].has = if done || kani::any() { NEW } else { TORN };
+        match done {
+            true => Ok(()),
+            false => crash::asks().and(Err(io::ErrorKind::Interrupted.into())),
+        }
+    }
+
+    /// Whenever it stops: it's in one of the two places, and never a part of it in the last one. What
+    /// someone else has there stays.
+    fn it_is_always_somewhere(across: bool, plain: bool, links: bool) {
+        any();
+        let d = disk();
+        (how().across, how().plain, how().links) = (across, plain, links);
+        if plain && !links {
+            // It's only looked for a moment before.
+            how().theirs = None;
+        }
+        let to = Spot(PathBuf::from("/bb/to"));
+        let went = to.fill(Path::new("/a/0"), &|| kani::any());
+        let done = matches!(went, Ok(Some(_)));
+        kani::cover!(done, "it's there");
+        kani::cover!(
+            matches!(went, Ok(None)) && how().theirs.is_none(),
+            "it's taken"
+        );
+        kani::cover!(went.is_err() && !d.stopped, "it can't be moved");
+        std::mem::forget(went);
+        std::mem::forget(to);
+        assert!(crash::is_somewhere(FROM, TO, NEW, done));
+    }
+
+    macro_rules! always {
+        ($name:ident, $across:expr, $plain:expr, $links:expr) => {
+            on_disk! {
+                #[kani::unwind(7)]
+                #[kani::stub(copy, copies)]
+                fn $name() {
+                    it_is_always_somewhere($across, $plain, $links);
+                }
+            }
+        };
+    }
+    always!(it_is_always_somewhere_on_one_disk, false, false, true);
+    always!(it_is_always_somewhere_on_one_plain_disk, false, true, true);
+    always!(
+        it_is_always_somewhere_on_the_plainest_disk,
+        false,
+        true,
+        false
+    );
+    always!(it_is_always_somewhere_between_disks, true, false, true);
+    always!(it_is_always_somewhere_between_plain_disks, true, true, true);
 }

@@ -34,6 +34,8 @@ use disk::{Guard, Locked};
 type Locked<T> = Mutex<T>;
 #[cfg(not(all(test, target_os = "linux")))]
 use std::sync::MutexGuard as Guard;
+#[cfg(kani)]
+pub(crate) mod crash;
 mod deal;
 mod earlier;
 pub mod events;
@@ -65,6 +67,14 @@ pub use limits::{SharedPolicy, Trust};
 pub use ranges::Ranges;
 #[cfg(kani)]
 use whole::disk::{self as staged, self as volume};
+/// The real ones, which that does without.
+#[cfg(kani)]
+#[path = "."]
+mod real {
+    use super::{activity, fsio, get};
+    mod staged;
+    mod volume;
+}
 
 pub use events::{
     Event, FileCounts, FileSpan, FileSummary, Item, Reason, Shared, Status, TransferMap,
