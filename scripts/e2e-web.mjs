@@ -101,7 +101,7 @@ async function over(way) {
     // With both, the relay connects first, and the direct one joins it.
     if (way === 'both') assert.ok(used.has('webrtc'), JSON.stringify(paths));
     else assert.deepEqual([...used], [way], JSON.stringify(paths));
-    const before = (await native(id)).status;
+    const before = (await native(id)).status.state;
     await page.reload();
     await arrives('big.bin', 30);
     assert.ok(readFileSync(file('big.bin')).equals(big), 'big.bin is the same');

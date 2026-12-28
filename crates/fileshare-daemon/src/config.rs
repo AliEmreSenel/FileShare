@@ -373,9 +373,48 @@ fn put_changes(file: &mut dyn toml_edit::TableLike, before: &toml::Table, after:
     }
 }
 
+/// Older versions wrote all settings into the file as soon as one was changed, so most of what's there
+/// is only what was usual then. What isn't any more goes, once: with `mailbox`, which only they knew.
+fn without_old_defaults(path: &Path, raw: String) -> String {
+    let Ok(mut file) = raw.parse::<toml_edit::DocumentMut>() else {
+        return raw;
+    };
+    if file.remove("mailbox").is_none() {
+        return raw;
+    }
+    for (section, key, old) in [
+        (&["transports"][..], "quic", "false"),
+        (&["transports"], "ice", "false"),
+        (&["discovery"], "mainline", "false"),
+        (&["discovery"], "kad", "false"),
+        (&["discovery"], "nostr", "false"),
+        (&["relay", "policy"], "global_bytes_per_sec", "4194304"),
+    ] {
+        let its = section.iter().try_fold(file.as_item_mut(), |at, part| {
+            at.as_table_like_mut()?.get_mut(part)
+        });
+        let Some(its) = its.and_then(|its| its.as_table_like_mut()) else {
+            continue;
+        };
+        let is = its.get(key).and_then(|it| it.as_value());
+        if is.is_some_and(|it| it.to_string().trim() == old) {
+            its.remove(key);
+        }
+    }
+    let new = file.to_string();
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    if let Err(e) = write_atomic(&path, new.as_bytes()) {
+        tracing::warn!(
+            "{} is still as an older version wrote it: {e}",
+            path.display()
+        );
+    }
+    new
+}
+
 impl DaemonConfig {
     pub fn load_or_default(path: &Path) -> Result<Self> {
-        match std::fs::read_to_string(path) {
+        match std::fs::read_to_string(path).map(|raw| without_old_defaults(path, raw)) {
             Ok(raw) => toml::from_str::<DaemonConfig>(&raw)
                 .map_err(|e| IpcError::Protocol(format!("invalid config {}: {e}", path.display()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -784,6 +823,31 @@ mod tests {
         assert_eq!((limits.upload, limits.download), (Some(5000), Some(6000)));
         set("discovery.bluetooth", false.into());
         assert!(!handler.outstanding());
+    }
+
+    /// Of a file that has all settings, as older versions wrote it.
+    #[test]
+    fn what_was_usual_before_is_no_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.toml");
+        let old =
+            "[node]\nmax_inflight = 5\n\n[transports]\nquic = false\nice = false\ntcp = false\n\n\
+                   [discovery]\nkad = true\nnostr = false\n\n[mailbox]\nenabled = false\n\n\
+                   [relay.policy]\nglobal_bytes_per_sec = 4194304\naccess = \"open\"\n";
+        std::fs::write(&path, old).unwrap();
+        let cfg = DaemonConfig::load_or_default(&path).unwrap();
+        assert!(cfg.transports.quic && cfg.transports.ice && !cfg.transports.tcp);
+        assert!(cfg.discovery.nostr && cfg.discovery.kad && cfg.node.max_inflight == 5);
+        assert_eq!(cfg.relay.policy.len(), 1);
+        // From then on it's what someone chose.
+        let cfg = RwLock::new(cfg);
+        DaemonConfig::change(&cfg, Some(&path), Some("transports.ice"), |c| {
+            c.transports.ice = false;
+            Ok(())
+        })
+        .unwrap();
+        let cfg = DaemonConfig::load_or_default(&path).unwrap();
+        assert!(cfg.transports.quic && !cfg.transports.ice && !cfg.transports.tcp);
     }
 
     /// Changing one setting changes that one.
