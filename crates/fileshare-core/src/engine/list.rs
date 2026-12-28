@@ -70,6 +70,12 @@ pub(super) fn order(a: &str, b: &str) -> Ordering {
     a.split('/').cmp(b.split('/'))
 }
 
+/// Whether that's the order of these two, and the second isn't in the first as if it were a folder.
+fn may_follow(last: &str, path: &str) -> bool {
+    let below = |p: &str| p.starts_with('/');
+    order(last, path) == Ordering::Less && !path.strip_prefix(last).is_some_and(below)
+}
+
 struct Page {
     first: u64,
     start: u64,
@@ -104,16 +110,7 @@ pub(super) mod known {
 
     /// Nothing in here is looked at.
     pub fn any() -> List {
-        List {
-            path: PathBuf::new(),
-            pages: Vec::new(),
-            end: 0,
-            files: 0,
-            bytes: 0,
-            last: String::new(),
-            next: Default::default(),
-            seen: Mutex::default(),
-        }
+        List::empty(PathBuf::new())
     }
 
     pub fn its(index: u64, bytes: Range<u64>) -> Listed {
@@ -215,37 +212,32 @@ pub(super) mod known {
 }
 
 impl List {
+    fn empty(path: PathBuf) -> Self {
+        Self {
+            path,
+            pages: Vec::new(),
+            end: 0,
+            files: 0,
+            bytes: 0,
+            last: String::new(),
+            next: Default::default(),
+            seen: Mutex::default(),
+        }
+    }
+
     /// A new one, in place of what was there.
     pub fn new(path: PathBuf) -> Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         File::create(&path)?;
-        Ok(Self {
-            path,
-            pages: Vec::new(),
-            end: 0,
-            files: 0,
-            bytes: 0,
-            last: String::new(),
-            next: Default::default(),
-            seen: Mutex::default(),
-        })
+        Ok(Self::empty(path))
     }
 
     /// One that was there before. If it wasn't all [saved](Self::save), it ends where it isn't
     /// what it was.
     pub fn open(path: PathBuf, saved: bool) -> Result<Self> {
-        let mut it = Self {
-            path,
-            pages: Vec::new(),
-            end: 0,
-            files: 0,
-            bytes: 0,
-            last: String::new(),
-            next: Default::default(),
-            seen: Mutex::default(),
-        };
+        let mut it = Self::empty(path);
         if !saved {
             let rest = std::fs::read(&it.path)?;
             let mut rest = &rest[..];
@@ -257,11 +249,10 @@ impl List {
             return Ok(it);
         }
         let damaged = || Error::malformed("the list of files is damaged");
-        let mut file = File::open(&it.path)?;
-        let len = file.metadata()?.len();
+        let len = len_of(&it.path)?;
         while it.end < len {
             let mut head = [0; 24];
-            read_at(&mut file, it.end, &mut head).map_err(|_| damaged())?;
+            read_at(&it.path, it.end, &mut head).map_err(|_| damaged())?;
             let [len, files, bytes] = Self::head(&head);
             it.note(usize::try_from(len).map_err(|_| damaged())?, files, bytes);
         }
@@ -327,8 +318,7 @@ impl List {
         if all.is_empty() {
             return Ok(());
         }
-        let page = zstd::bulk::compress(&postcard::to_stdvec(&all)?, 3)?;
-        self.add(&page)
+        self.add(&Self::packed(&all)?)
     }
 
     /// Nothing more comes. It's there after a crash, too.
@@ -341,13 +331,8 @@ impl List {
     pub fn add(&mut self, page: &[u8]) -> Result<()> {
         let (end, last) = (self.end, self.last.clone());
         let head = self.take(page)?;
-        let write = || {
-            let mut file = File::options().append(true).open(&self.path)?;
-            // One that was written in part is written again.
-            file.set_len(end)?;
-            file.write_all(&[head.map(u64::to_le_bytes).as_flattened(), page].concat())
-        };
-        write().map_err(|e| {
+        let page = [head.map(u64::to_le_bytes).as_flattened(), page].concat();
+        append(&self.path, end, &page).map_err(|e| {
             // Whoever adds it once more adds it here.
             let of = self.pages.pop().map_or(0, |p| p.first);
             (self.files, self.bytes, self.end) = (of, self.bytes - head[2], end);
@@ -366,11 +351,7 @@ impl List {
         let mut last = self.last.as_str();
         for e in &all {
             validate_rel_path(&e.path)?;
-            let below = e
-                .path
-                .strip_prefix(last)
-                .is_some_and(|p| p.starts_with('/'));
-            if !last.is_empty() && (below || order(last, &e.path) != Ordering::Less) {
+            if !may_follow(last, &e.path) {
                 return Err(Error::malformed("files in the wrong order"));
             }
             last = &e.path;
@@ -385,6 +366,10 @@ impl List {
         Ok([page.len() as u64, files, bytes])
     }
 
+    fn packed(all: &[Entry]) -> Result<Vec<u8>> {
+        Ok(zstd::bulk::compress(&postcard::to_stdvec(all)?, 3)?)
+    }
+
     fn read(page: &[u8]) -> Result<Vec<Entry>> {
         let all = zstd::bulk::decompress(page, MOST);
         Ok(postcard::from_bytes(
@@ -397,7 +382,7 @@ impl List {
         let page = usize::try_from(n).ok().and_then(|n| self.pages.get(n));
         let Some(page) = page else { return Ok(None) };
         let mut raw = vec![0; page.len];
-        read_at(&mut File::open(&self.path)?, page.at, &mut raw)?;
+        read_at(&self.path, page.at, &mut raw)?;
         Ok(Some(raw))
     }
 
@@ -571,9 +556,21 @@ impl List {
 
 /// Nobody waits long for that: it's next to all else that's saved, and not where the user's files
 /// are.
-fn read_at(file: &mut File, at: u64, to: &mut [u8]) -> io::Result<()> {
+fn read_at(path: &Path, at: u64, to: &mut [u8]) -> io::Result<()> {
+    let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(at))?;
     file.read_exact(to)
+}
+
+fn len_of(path: &Path) -> io::Result<u64> {
+    Ok(std::fs::metadata(path)?.len())
+}
+
+/// What was written in part after the `end` is written over.
+fn append(path: &Path, end: u64, page: &[u8]) -> io::Result<()> {
+    let mut file = File::options().append(true).open(path)?;
+    file.set_len(end)?;
+    file.write_all(page)
 }
 
 #[cfg(test)]
