@@ -4,7 +4,7 @@
 //! Of what was received, only what the disk has for sure is noted as being there.
 
 use crate::{
-    engine::{get::Got, list::Entry, ranges::Ranges, rules::Deal},
+    engine::{fsio, get::Got, list::Entry, ranges::Ranges, rules::Deal},
     id::PeerId,
     manifest::{Share, TransferId},
     transport::Address,
@@ -39,9 +39,11 @@ pub fn now_millis() -> u64 {
 /// other users of the computer see none of it.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    #[cfg(unix)]
-    let new = !dir.is_dir();
     std::fs::create_dir_all(dir)?;
+    if !path.exists() {
+        // The folders it's in may be new as well.
+        fsio::sync_dirs(dir)?;
+    }
     // A browser has a single program, without a number.
     let me = if cfg!(target_os = "wasi") {
         0
@@ -67,13 +69,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
-    #[cfg(unix)]
-    for dir in dir.ancestors().take(if new { usize::MAX } else { 1 }) {
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
-    Ok(())
+    Ok(fsio::sync_dir(dir)?)
 }
 
 /// Saves paths as they are. Most are text; the names of some files aren't.

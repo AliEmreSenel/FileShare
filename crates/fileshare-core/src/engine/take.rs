@@ -1495,7 +1495,7 @@ impl Node {
                 if node.is_shut_down() {
                     return;
                 }
-                let moved = node.move_all(moves, &staging, &dest);
+                let moved = node.move_all(moves, &staging);
                 drop(writing);
                 node.then(
                     ("moved", id, moved, failed),
@@ -1507,10 +1507,10 @@ impl Node {
         );
     }
 
-    fn move_all(&self, moves: Vec<Move>, staging: &staged::Staging, dest: &Path) -> Vec<Moved> {
+    fn move_all(&self, moves: Vec<Move>, staging: &staged::Staging) -> Vec<Moved> {
         let cancelled = || staging.over.load(Ordering::SeqCst);
         let over = || cancelled() || self.is_shut_down();
-        let there = fsio::as_it_waits(&moves, |m| {
+        let mut moved = fsio::as_it_waits(&moves, |m| {
             let mut there = match over() {
                 true => Ok(false),
                 false => match m.to.fill(&m.from, &over) {
@@ -1530,14 +1530,24 @@ impl Node {
             }
             there
         });
-        let moved: Vec<Moved> = moves.into_iter().zip(there).collect();
-        // Before it's said that they're there. A folder may be new too.
-        let within = |at: &&Path| at.starts_with(dest);
-        let dirs = moved.iter();
-        let dirs = dirs.flat_map(|(m, _)| m.to.path().ancestors().skip(1));
-        let dirs = Vec::from_iter(HashSet::<_>::from_iter(dirs.filter(within)));
-        fsio::at_once(&dirs, |dir| fsio::sync_dir(dir));
-        moved
+        // Before it's said that they're there. The folders they're in may be new too.
+        let mut dirs = HashSet::new();
+        for m in &moves {
+            for dir in m.to.path().ancestors().skip(1) {
+                dirs.insert(dir.as_os_str());
+            }
+        }
+        let sync = |dir: &&_| fsio::sync_dir(Path::new(dir));
+        let safe = fsio::at_once(&Vec::from_iter(dirs), sync).into_iter();
+        if let Err(e) = safe.collect::<io::Result<()>>() {
+            // Those that may be back where they were after a crash go there now, and are moved again.
+            let all = moves.iter().zip(&mut moved);
+            for (m, how) in all.filter(|(_, how)| matches!(how, Ok(true))) {
+                let _ = std::fs::rename(m.to.path(), &m.from);
+                *how = Err(e.kind().into());
+            }
+        }
+        moves.into_iter().zip(moved).collect()
     }
 
     fn moved(&self, id: TransferId, moved: Vec<Moved>, mut failed: Vec<(u64, io::Error)>) {

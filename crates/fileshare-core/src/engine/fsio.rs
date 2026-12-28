@@ -232,14 +232,21 @@ fn link_only(from: &Path, to: &Path) -> io::Result<()> {
     use io::ErrorKind::{AlreadyExists, CrossesDevices};
     let linked = std::fs::hard_link(from, to);
     match linked.as_ref().map_err(|e| e.kind()) {
-        // It's there, also if its old name can't be deleted.
-        Ok(()) => _ = std::fs::remove_file(from),
-        Err(AlreadyExists | CrossesDevices) => return linked,
+        Ok(()) => leave(from, to),
+        Err(AlreadyExists | CrossesDevices) => linked,
         // A disk that can do neither, or it's a folder.
-        Err(_) if taken(to) => return Err(AlreadyExists.into()),
-        Err(_) => return std::fs::rename(from, to),
+        Err(_) if taken(to) => Err(AlreadyExists.into()),
+        Err(_) => std::fs::rename(from, to),
     }
-    Ok(())
+}
+
+/// It's in both places. Only in the last one once it stays there after a crash, or else in the first.
+fn leave(from: &Path, to: &Path) -> io::Result<()> {
+    // The folders it's in may be new as well.
+    let safe = to.parent().map_or(Ok(()), sync_dirs);
+    // It's done, also if that can't be deleted.
+    let _ = std::fs::remove_file(if safe.is_ok() { from } else { to });
+    safe
 }
 
 /// Move a file, also to another disk: a folder can be a link to one. It's not
@@ -258,11 +265,7 @@ fn rename(from: &Path, to: &Path, over: &dyn Fn() -> bool) -> io::Result<()> {
         let _ = std::fs::remove_file(&near);
     }
     moved?;
-    // The folders it's in may be new as well.
-    to.ancestors().skip(1).for_each(sync_dir);
-    // It's there, also if this one can't be deleted.
-    let _ = std::fs::remove_file(from);
-    Ok(())
+    leave(from, to)
 }
 
 /// Do `it` with each, many at once: the disk takes hardly longer to make many
@@ -342,16 +345,27 @@ pub fn apply_metadata(path: &Path, mode: Option<u32>, mtime: Option<i64>) {
     }
 }
 
-/// Make a rename or create in `dir` durable (no-op where unsupported).
-pub fn sync_dir(dir: &Path) {
-    #[cfg(all(test, target_os = "linux"))]
-    disk::waits();
-    #[cfg(unix)]
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
+/// Make a rename or create in `dir` durable, if the system can do that.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    use io::ErrorKind::*;
+    // Some systems say that a folder isn't something to be synced.
+    const BAD: Option<i32> = Some(9);
+    if !cfg!(unix) {
+        return Ok(());
     }
-    #[cfg(not(unix))]
-    let _ = dir;
+    let done = File::open(dir).and_then(|dir| dir.sync_all());
+    match done.as_ref().map_err(|e| e.kind()) {
+        // One that's gone, or that nobody can write to, or we can't: then it isn't one we made.
+        Err(NotFound | PermissionDenied | ReadOnlyFilesystem) => Ok(()),
+        Err(InvalidInput | Unsupported) => Ok(()),
+        Err(_) if done.as_ref().is_err_and(|e| e.raw_os_error() == BAD) => Ok(()),
+        _ => done,
+    }
+}
+
+/// The same for all folders this one is in.
+pub fn sync_dirs(dir: &Path) -> io::Result<()> {
+    dir.ancestors().try_for_each(sync_dir)
 }
 
 /// Make all files in `dir` durable, and where they are.
@@ -378,8 +392,7 @@ pub fn sync_all_in(dir: &Path) -> io::Result<()> {
     at_once(&files, sync)
         .into_iter()
         .collect::<io::Result<()>>()?;
-    at_once(&dirs, |dir| sync_dir(dir));
-    Ok(())
+    at_once(&dirs, |dir| sync_dir(dir)).into_iter().collect()
 }
 
 /// Out of disk space or over quota.

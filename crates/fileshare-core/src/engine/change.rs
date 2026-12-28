@@ -1003,7 +1003,7 @@ fn put(new: Vec<PathBuf>, files: &mut [PathBuf], out: &Path, dir: &Path) -> Resu
         place(&left.path(), &dir.join(left.file_name()))?;
     }
     let dirs: BTreeSet<_> = replaced.iter().filter_map(|old| old.parent()).collect();
-    dirs.into_iter().for_each(fsio::sync_dir);
+    dirs.into_iter().try_for_each(fsio::sync_dir)?;
     // Unless the module moved it.
     for old in replaced.iter().filter(|old| old.exists()) {
         std::fs::remove_file(old)?;

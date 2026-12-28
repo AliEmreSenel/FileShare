@@ -362,16 +362,22 @@ pub fn keep(all: Vec<Unsafe>) -> Vec<Kept> {
         let how = of.secure(safe && is_on(of));
         how.map_err(|e| of.to.why(e))
     });
+    // They're only there if their folder says so as well.
+    let dir = all.first().and_then(|of| of.to.at.parent());
+    let named = dir.map_or(Ok(()), fsio::sync_dirs);
     for of in &all {
         let bytes = of.pieces.iter().map(|c| i64::from(c.len)).sum();
         of.volume.iter().for_each(|v| v.safe(bytes));
     }
-    let kept = |(of, how): (Unsafe, _)| Kept {
+    let kept = |(of, how): (Unsafe, io::Result<_>)| Kept {
         file: of.file,
         count: of.pieces.len(),
         to: of.to,
         lost: of.lost,
-        how,
+        how: match &named {
+            Err(e) if how.is_ok() => Err(e.kind().into()),
+            _ => how,
+        },
     };
     all.into_iter().zip(how).map(kept).collect()
 }
@@ -380,6 +386,19 @@ pub fn keep(all: Vec<Unsafe>) -> Vec<Kept> {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    /// Each file has a name of its own, by which it's found again.
+    #[test]
+    fn it_is_found_by_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let ends = (0..=19).map(|n| 10u64.pow(n));
+        let all = BTreeSet::from_iter(ends.flat_map(|n| [n - 1, n]).chain([u64::MAX]));
+        for file in &all {
+            std::fs::write(dir.path().join(part_name(*file)), "").unwrap();
+        }
+        let found = Found::at(&Drives::default(), dir.path(), &Moving::new());
+        assert!(found.parts.into_keys().eq(all));
+    }
 
     /// Its folder is made by who comes first, whoever else looks for it just then.
     #[test]
