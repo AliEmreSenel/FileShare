@@ -142,8 +142,10 @@ export function transferStatus(t: TransferSummary): StatusInfo {
   }
   if (waits.length > 0) return { isTerminal: false, isPaused: true, ...waiting(waits[0], t) };
   if (t.listing) return goes('Preparing', 'accent', lookingText(t));
+  const alone = t.paths.length === 0 && !t.shared?.here && !isForeign(t);
+  if (alone && t.refused) return goes(OFFLINE, 'danger', plain(t.refused));
   if (status.state === 'offered') return goes('Waiting for an answer', 'accent');
-  if (t.paths.length === 0 && !t.shared?.here && !isForeign(t)) {
+  if (alone) {
     return goes(OFFLINE, 'warning', 'Not connected right now. It goes on by itself.');
   }
   return goes('Active', 'accent');

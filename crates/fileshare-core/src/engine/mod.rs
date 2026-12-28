@@ -539,7 +539,7 @@ struct State {
     /// Devices we look for more paths to.
     widening: HashMap<PeerId, AbortHandle>,
     backoff: HashMap<PeerId, (Backoff, Instant)>,
-    /// Why someone doesn't let us through to a device, as the user was told.
+    /// Why someone on the way doesn't let us through to a device.
     refused: HashMap<PeerId, String>,
     /// Those that were told of whose version speaks another protocol.
     others: HashSet<PeerId>,
@@ -1228,10 +1228,18 @@ impl Node {
         }
         let d = self.put_off(&mut st, peer);
         tracing::debug!("reconnect to {peer:?} failed ({e}); retry in {d:?}");
-        if let Error::Refused(why) = e {
-            let told = st.refused.insert(peer, why.clone());
-            drop(st);
-            if told.as_ref() != Some(&why) {
+        let why = match e {
+            Error::Refused(why) => Some(why),
+            _ => None,
+        };
+        let was = match &why {
+            Some(why) => st.refused.insert(peer, why.clone()),
+            None => st.refused.remove(&peer),
+        };
+        drop(st);
+        if was != why {
+            self.emit_person(peer);
+            if let Some(why) = why {
                 self.warn(peer, format!("Not connected yet: {why}"));
             }
         }
@@ -2267,7 +2275,7 @@ impl Node {
             PROBE_PING | self.inner.epoch.elapsed().as_millis() as u64,
         ));
         let sid;
-        let learn;
+        let (learn, refused);
         {
             let mut st = self.inner.st.lock().unwrap();
             if !st.let_in(&remote) {
@@ -2306,7 +2314,7 @@ impl Node {
             // Best kind first: control messages take the first. Of two alike
             // the older one may be dead, and the other side have moved on.
             list.sort_by_key(|s| (Kind::of(&s.info), std::cmp::Reverse(s.id)));
-            st.refused.remove(&remote);
+            refused = st.refused.remove(&remote).is_some();
             let e = st.remember(remote);
             e.last_seen = crate::store::now_secs();
             learn = e.name.is_none() && e.addresses.is_empty();
@@ -2319,6 +2327,9 @@ impl Node {
                 let learn = node.look_up(remote);
                 let _ = tokio::time::timeout(Duration::from_secs(15), learn).await;
             });
+        }
+        if refused {
+            self.emit_person(remote);
         }
         self.emit(Event::SessionUp {
             peer: remote,

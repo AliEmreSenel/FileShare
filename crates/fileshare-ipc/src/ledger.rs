@@ -325,6 +325,7 @@ impl Ledger {
         let address = format!("{}{address}", self.scheme);
         TransferSummary {
             unheard: false,
+            refused: None,
             stranger: false,
             shared: None,
             id,

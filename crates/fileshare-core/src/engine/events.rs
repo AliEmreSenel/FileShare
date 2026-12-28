@@ -198,6 +198,10 @@ pub struct TransferSummary {
     /// be off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unheard: bool,
+    /// Why the other device can't be reached, if someone on the way says so: a relay that takes a
+    /// pass, for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
     /// It's sent to several at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<Shared>,

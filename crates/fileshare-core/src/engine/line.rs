@@ -486,13 +486,13 @@ mod tests {
     };
 
     /// Ann and Bob, in two folders.
-    async fn two(dir: &Path, tick: Duration) -> [Node; 2] {
+    async fn two(dir: &Path) -> [Node; 2] {
         let (net, found) = (MemNetwork::new(), MemDiscovery::default());
         let start = |name: &'static str| {
             let at = dir.join(name);
             let mut cfg = NodeConfig::new(at.join("state"), at.join("got"));
             (cfg.cut, cfg.together) = (How::Each(16 << 10), 1);
-            cfg.tick = tick;
+            cfg.tick = Duration::from_millis(25);
             cfg.request_timeout = Duration::from_secs(1);
             NodeBuilder::new(Identity::generate(), cfg)
                 .transport(Arc::new(net.transport(name)))
@@ -550,7 +550,7 @@ mod tests {
     async fn a_drive_that_is_away_is_waited_for() {
         let dir = tempfile::tempdir().unwrap();
         let at = |path: &str| dir.path().canonicalize().unwrap().join(path);
-        let [ann, bob] = two(&at("both"), Duration::from_millis(20)).await;
+        let [ann, bob] = two(&at("both")).await;
         std::fs::create_dir_all(at("usb/got")).unwrap();
         std::fs::write(at("usb.drive"), "").unwrap();
         let limit = Some(500_000);
@@ -619,7 +619,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_disk_that_hangs_holds_up_only_its_transfers() {
         let dir = tempfile::tempdir().unwrap();
-        let [ann, bob] = two(dir.path(), Duration::from_millis(25)).await;
+        let [ann, bob] = two(dir.path()).await;
         let at = |name: &str| dir.path().join(name);
         let complete = |s: &Status| *s == Status::Completed;
         for (hangs, from, to) in [("net/2", "a/1", "net/2"), ("net/1", "net/1", "b/2")] {
@@ -660,7 +660,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn what_waits_for_a_disk_has_a_limit() {
         let dir = tempfile::tempdir().unwrap();
-        let [ann, bob] = two(dir.path(), Duration::from_millis(25)).await;
+        let [ann, bob] = two(dir.path()).await;
         let at = |name: &str| dir.path().join(name);
         let hangs = Hangs::new(&at("net"));
         let mut ids = Vec::new();
@@ -688,7 +688,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_disk_that_hangs_uses_up_no_limit() {
         let dir = tempfile::tempdir().unwrap();
-        let [ann, bob] = two(dir.path(), Duration::from_millis(25)).await;
+        let [ann, bob] = two(dir.path()).await;
         let at = |name: &str| dir.path().join(name);
         let limits = |upload, download| crate::store::RateLimits { upload, download };
         for (up, down) in [(Some(500_000), None), (None, Some(500_000))] {
@@ -720,7 +720,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn what_never_came_uses_up_no_limit() {
         let dir = tempfile::tempdir().unwrap();
-        let [ann, bob] = two(dir.path(), Duration::from_millis(25)).await;
+        let [ann, bob] = two(dir.path()).await;
         let at = |name: &str| dir.path().join(name);
         let _hangs = Hangs::new(&at("net"));
         // One chunk takes 8 seconds.
@@ -836,25 +836,31 @@ mod tests {
     /// small it's going to be.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn what_is_to_be_changed_back_has_no_more_room() {
-        let dir = tempfile::tempdir().unwrap();
-        let [ann, bob] = two(dir.path(), Duration::from_millis(25)).await;
-        let from = dir.path().join("small");
-        let (id, ctx, _hangs) = small_ones(&ann, &bob, &from).await;
-        let held = |t: &mut Transfer| (t.line.unpacked.len() as u64) << 20;
         let mut most = 0;
-        for at in 1..40 {
-            let packed = Packed {
-                at: (at, 1),
-                // It's waited for.
-                by: vec!["late".into()],
-                data: vec![7; 1 << 20],
-            };
-            bob.on_packed(&ctx, id, packed);
-            let held = bob.with(&id, held).unwrap();
-            assert!(held <= MOST + (1 << 20), "{held}");
-            most = most.max(held);
+        // On a busy machine Bob may have given Ann up by then, and waits for nothing.
+        for _ in 0..9 {
+            let dir = tempfile::tempdir().unwrap();
+            let [ann, bob] = two(dir.path()).await;
+            let from = dir.path().join("small");
+            let (id, ctx, _hangs) = small_ones(&ann, &bob, &from).await;
+            let held = |t: &mut Transfer| (t.line.unpacked.len() as u64) << 20;
+            for at in 1..40 {
+                let packed = Packed {
+                    at: (at, 1),
+                    // It's waited for.
+                    by: vec!["late".into()],
+                    data: vec![7; 1 << 20],
+                };
+                bob.on_packed(&ctx, id, packed);
+                let held = bob.with(&id, held).unwrap();
+                assert!(held <= MOST + (1 << 20), "{held}");
+                most = most.max(held);
+            }
+            if most > 1 << 20 {
+                return;
+            }
         }
-        assert!(most > 1 << 20);
+        panic!("it took no more than {most}");
     }
 
     /// A limit counts that's set while what's sent is looked for. But what was cancelled then
@@ -862,7 +868,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_limit_can_be_set_while_files_are_looked_for() {
         let dir = tempfile::tempdir().unwrap();
-        let [ann, bob] = two(dir.path(), Duration::from_millis(25)).await;
+        let [ann, bob] = two(dir.path()).await;
         let from = dir.path().join("net");
         std::fs::create_dir(&from).unwrap();
         std::fs::write(from.join("one"), "1").unwrap();

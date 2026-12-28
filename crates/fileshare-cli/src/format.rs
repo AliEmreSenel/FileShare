@@ -88,7 +88,9 @@ pub fn transfer_state(t: &TransferSummary) -> String {
             false => "Cancelled by the other side".to_string(),
         },
     };
-    if t.unheard && t.listing.is_none() && !t.status.is_final() {
+    if let Some(why) = &t.refused {
+        s.push_str(&format!(" [not connected: {why}]"));
+    } else if t.unheard && t.listing.is_none() && !t.status.is_final() {
         s.push_str(" [they'll be asked when their device is online]");
     }
     for wait in &t.waits {
@@ -99,8 +101,9 @@ pub fn transfer_state(t: &TransferSummary) -> String {
 
 /// Why it doesn't go on, unless that's only as either side paused it.
 pub fn waits_for(t: &TransferSummary) -> Option<String> {
-    let wait = t.waits.iter().find(|w| w.reason != Reason::Paused)?;
-    Some(wait_text(wait))
+    let wait = t.waits.iter().find(|w| w.reason != Reason::Paused);
+    let refused = || Some(format!("Not connected: {}", t.refused.as_ref()?));
+    wait.map(wait_text).or_else(refused)
 }
 
 /// Why it waits, and what can be done about it here.

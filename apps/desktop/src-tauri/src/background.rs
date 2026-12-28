@@ -236,6 +236,7 @@ mod tests {
     fn summary(id: TransferId, status: Status, done: u64, total: u64) -> TransferSummary {
         TransferSummary {
             unheard: false,
+            refused: None,
             stranger: false,
             shared: None,
             id,

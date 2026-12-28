@@ -2460,6 +2460,7 @@ mod tests {
         let me = Identity::generate().peer_id();
         let t = TransferSummary {
             unheard: false,
+            refused: None,
             stranger: false,
             shared: None,
             as_of: 0,

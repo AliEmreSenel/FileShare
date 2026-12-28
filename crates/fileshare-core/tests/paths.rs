@@ -909,7 +909,7 @@ impl Transport for Gate {
     }
 }
 
-/// Who waits for a device is told what's in the way, once.
+/// Who waits for a device is told what's in the way, once. The transfer says it for as long.
 #[tokio::test]
 async fn a_refusal_is_told() {
     let gate = Arc::new(Gate::default());
@@ -923,14 +923,17 @@ async fn a_refusal_is_told() {
     while gate.0.load(Relaxed) < 5 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let mut told = Vec::new();
+    let (mut told, mut shown) = (Vec::new(), None);
     while let Ok(event) = events.try_recv() {
-        if let Event::Warning { peer, message, .. } = event {
-            told.push((peer, message));
+        match event {
+            Event::Warning { peer, message, .. } => told.push((peer, message)),
+            Event::TransferUpdated { transfer } => shown = transfer.refused,
+            _ => {}
         }
     }
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].0 == Some(friend) && told[0].1.contains("the gate is shut"));
+    assert_eq!(shown.as_deref(), Some("the gate is shut"));
 }
 
 /// It swallows everything, as addresses of a network that's gone do.

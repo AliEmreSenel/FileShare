@@ -24,6 +24,7 @@ for n in a b; do cat > $n/config.toml <<T
 tcp = false
 quic = false
 ice = false
+webrtc = false
 relay = true
 [discovery]
 lan = false
@@ -50,14 +51,14 @@ echo "== large transfer with pause, server crash and receiver crash"
 BID=$(fsh b status | awk '/Peer ID/{print $3}')
 fsh b receive --yes > /dev/null 2>&1 & pids+=($!)
 ID=$(fsh a --json send --no-wait --to "$BID" src/large.bin | grep -oE '[0-9a-f]{32}')
-done_() { fsh b --json show "$ID" 2>/dev/null | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["status"],d["bytes_done"])' || echo "down"; }
+done_() { fsh b --json show "$ID" 2>/dev/null | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["status"]["state"],d["bytes_done"])' || echo "down"; }
 sleep 5; echo "progress: $(done_)"
 fsh b pause "$ID" > /dev/null
 # What was on its way still arrives.
 for _ in $(seq 1 10); do a=$(done_); sleep 1; [ "$a" = "$(done_)" ] && break; done
-sleep 3; b=$(done_); echo "paused: $a -> $b"; [ "$a" = "$b" ]; [ "${b%% *}" = Active ]
+sleep 3; b=$(done_); echo "paused: $a -> $b"; [ "$a" = "$b" ]; [ "${b%% *}" = active ]
 fsh b resume "$ID" > /dev/null; sleep 3
 kill $SRV; sleep 5; echo "server down: $(done_)"; server; sleep 8; echo "server back: $(done_)"
 kill $D_b; sleep 3; daemon b; sleep 6; echo "receiver restarted: $(done_)"
-for _ in $(seq 1 120); do case "$(done_)" in Completed*) break;; esac; sleep 2; done
+for _ in $(seq 1 120); do case "$(done_)" in completed*) break;; esac; sleep 2; done
 echo "final: $(done_)"; cmp src/large.bin b/dl/large.bin; echo "PASS: byte-identical"

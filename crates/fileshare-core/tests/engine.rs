@@ -1146,9 +1146,10 @@ struct Mask {
     lies: bool,
     /// It never answers for chunks of this file, here or there.
     hangs: [Option<&'static str>; 2],
-    /// How often it was told of a transfer, and chunks were changed by it.
+    /// How often it was told of a transfer.
     told: std::sync::atomic::AtomicUsize,
-    packed: std::sync::atomic::AtomicUsize,
+    /// The chunks that were changed by it.
+    packed: std::sync::Mutex<Vec<(TransferId, u64)>>,
     /// How many chunks are to be changed back by it, and wait for ever.
     busy: std::sync::atomic::AtomicUsize,
     kept: std::sync::Mutex<std::collections::HashMap<[u8; 32], Vec<u8>>>,
@@ -1221,7 +1222,7 @@ impl Changer for Mask {
         }
     }
     async fn pack(&self, piece: &Piece, data: &[u8]) -> fileshare_core::Result<Option<Vec<u8>>> {
-        self.packed.fetch_add(1, Ordering::Relaxed);
+        self.packed.lock().unwrap().push((piece.id, piece.index));
         if self.hangs[0] == Some(&*piece.name) {
             std::future::pending::<()>().await;
         }
@@ -1344,7 +1345,7 @@ async fn modules_change_files_before_and_on_the_way_and_spare_chunks() {
     let mut there_now: Vec<_> = there_now.map(|f| f.unwrap().file_name()).collect();
     there_now.sort();
     assert_eq!(there_now, ["got a.txt", "got b.jpg", "note.txt"]);
-    assert!(mask.packed.load(Ordering::Relaxed) > 0);
+    assert!(!mask.packed.lock().unwrap().is_empty());
     // The sender's own file is as it was, and the changed one is gone.
     let own = std::fs::read_to_string(dir.join("a.txt")).unwrap();
     assert!(!own.contains("mask"));
@@ -1426,10 +1427,12 @@ async fn a_module_that_hangs_holds_up_only_its_transfer() {
     }
     assert_eq!(there.told.load(Ordering::Relaxed), 2);
     // Twice as long as it takes until something is asked for again.
-    let packed = || here.packed.load(Ordering::Relaxed);
-    let before = packed();
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(packed(), before);
+    let mut packed = here.packed.lock().unwrap().clone();
+    let all = packed.len();
+    packed.sort_unstable();
+    packed.dedup();
+    assert_eq!(packed.len(), all);
     for id in [slow, stuck] {
         assert_eq!(b.node.transfer(&id).unwrap().status, Status::Active);
     }
@@ -1458,7 +1461,7 @@ async fn a_module_the_other_side_lacks_decides_what_happens() {
     .await;
     let picture = b.dir.join("downloads/changed/b.jpg");
     assert_eq!(std::fs::read(picture).unwrap(), noise);
-    assert_eq!(mask.packed.load(Ordering::Relaxed), 0);
+    assert!(mask.packed.lock().unwrap().is_empty());
 
     // Another isn't.
     let (a, b, _, dir, _) = with_changers(true).await;

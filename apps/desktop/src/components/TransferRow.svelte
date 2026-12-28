@@ -56,6 +56,7 @@
     // How far it is shows beside it.
     if (info.isPaused) return `${say}${info.tone === 'danger' && info.reason ? `: ${info.reason}` : ''}`;
     if (t.listing) return inLine(lookingText(t));
+    if (info.tone === 'danger') return `${active ? `${far} · ` : ''}${say}: ${info.reason}`;
     if (!active) {
       const unheard = cutOff ? "they'll be asked once you're connected" : "they'll be asked when their device is online";
       // It can't send from there otherwise.

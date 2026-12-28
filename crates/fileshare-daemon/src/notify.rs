@@ -1237,6 +1237,7 @@ mod tests {
     fn to_ann() -> TransferSummary {
         TransferSummary {
             unheard: false,
+            refused: None,
             stranger: false,
             shared: None,
             id: TransferId([1; 16]),

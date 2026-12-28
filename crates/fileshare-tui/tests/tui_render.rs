@@ -35,6 +35,7 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
 fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> TransferSummary {
     TransferSummary {
         unheard: false,
+        refused: None,
         stranger: false,
         shared: None,
         as_of: 0,

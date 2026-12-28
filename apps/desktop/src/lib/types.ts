@@ -146,6 +146,8 @@ export interface TransferSummary {
   /** Sending: the other device hasn't said yet that its user is asked. It may
    * be off. */
   unheard?: boolean;
+  /** Why the other device can't be reached, if someone on the way says so. */
+  refused?: string;
   shared?: Shared | null;
 }
 

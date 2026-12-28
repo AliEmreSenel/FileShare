@@ -73,6 +73,8 @@ there, but some can't be had), `changed` (the same, as some were changed since: 
 A file that can't be had right now says why in `waits`, and one that doesn't come at
 all in `failed`. `listing` is there while the sender still looks which files there
 are. `unheard` means that nobody has been asked yet: the other device may be off.
+`refused` says why it can't be reached, if someone on the way does: a relay that takes a
+pass, for one.
 
 `shared` is there if several were sent the same: its `id` is the same for all of
 these transfers. To the receiver it says how many `others` can pass on what they

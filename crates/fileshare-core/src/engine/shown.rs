@@ -514,6 +514,7 @@ impl Node {
             rate_limit: rec.rate_limit,
             listing,
             unheard: t.is_unheard(),
+            refused: st.refused.get(&rec.peer).filter(|_| t.is_open()).cloned(),
             shared: t.sent_together(),
         })
     }
