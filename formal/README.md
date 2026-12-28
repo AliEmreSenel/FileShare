@@ -15,13 +15,15 @@ tries every input there is, within the limits given here.
 | It signs, connects and is reached only as itself, and calls only the modules it names or was allowed. | Ids of 2 and 3 letters | same |
 | What's signed for it says which module and what data in one way only, so it's never what's signed for another module or by FileShare. | Ids of 2, 3, 31 and 32 letters, 8 bytes of data | same |
 | Only modules made for a version of the interface that this FileShare has all of run. | All versions | same |
+| A transfer: sender and receiver may do anything at any time (pause, resume, accept, cancel, restart, lose the connection), and messages may come late, twice or in another order. Nothing leads to a state that shouldn't be; files move only if both want that and nobody waits; once they're connected both know the same after three messages, and nobody waits for ever for something that's over. | Two devices, by induction from any state there can be. Fewer than 2^64 changes of one transfer | `fileshare-core`, `engine/rules.rs` |
+| One set back to an older state, as from a backup, catches up. Whatever the other side says, also against all rules, changes only what's known of the other side. A file that couldn't be read and then can be is never waited for in vain. | same | same |
+| Which bytes and files are here, wanted, left out: what's put in is in, what's taken out isn't, nothing else changes, and what comes next is the first there is. So a transfer is only complete if every wanted file has its place or was left out. | Any numbers. Sets with up to two separate parts at first, as nothing looks further than the next one | `fileshare-core`, `engine/ranges.rs` |
+| Every piece that's known and not here is in one state, and in the list to ask for only if it can be. Of those with the same content one comes, and whoever waits for it gets it too, or one of those that wait comes instead. | Any state of up to two pieces, and one more | `fileshare-core`, `engine/pieces.rs` |
+| Every part of a large file is asked about unless it's here, and none twice. | Files of up to two parts of 16 MiB | `fileshare-core`, `engine/get.rs` |
 | Wherever a file may be cut, its chunks are all of it: none is empty or too long, and only the last is shorter than the shortest. | Files of 12 bytes, 4 places to cut, chunks of 2 to 5 bytes | `fileshare-core`, `cdc.rs` |
-| A list of chunks that's taken is all of its file or goes on, and is never longer than the least length allows. | Files of any size, 3 chunks at a time | same |
-| In chunks of one length, as for older versions, they follow each other without a gap, and end where the file does. | Files of any size, in the usual size of such chunks and the smallest and largest allowed. In chunks of any size: files of up to 64 KiB | `fileshare-core`, `manifest.rs` |
 | As long as something is missing there's a connection to ask for it on, or something is on its way already. One that was given up on is asked only if all were, and none for more than it answers. What's stuck goes to another one that works. | Up to three connections of any speed, with anything on its way. How long a chunk takes counts as any time there is | `fileshare-core`, `engine/paths.rs` |
 | What's asked for, or waits for a slow disk or module, is never more than there's room for, plus one chunk of each transfer. Who has nothing on its way can always ask for something. | Any sizes, and any number of transfers | `fileshare-core`, `engine/line.rs` |
 | Whatever a sender sends, also unasked or longer than asked for: what's kept of it is never more than half as much again, and two messages of each transfer. | Any sizes, and any number of transfers | `fileshare-core`, `engine/line.rs` |
-| What's noted of the chunks that are there is a set: noting one changes that one only, and the next one missing is the first that isn't there. | 65 to 128 chunks | `fileshare-core`, `store.rs` |
 
 ## The protocol: Tamarin
 
@@ -81,4 +83,14 @@ a pairing code. The checks don't run them.
   more than 15 hours. On the same network and at a server the clock is no matter.
 * What happens when the disk loses what it had saved, or when two devices have
   the same key, because someone copied FileShare's folder.
-* That it always finishes with modules: one can always make a transfer fail.
+* That it always finishes with modules: one can always keep a transfer waiting.
+* What the proofs above take for granted: Rust's own maps and sets work, what
+  was synced is on the disk, nobody else writes into the folder for unfinished
+  files, two pieces with the same BLAKE3 hash are the same, and a file that has
+  the same size and time as before has the same content.
+* That what the proven parts decide is done: reading, writing, saving, moving
+  files to their place, and sending. That's tested, also with everything
+  happening at random (`engine/chaos.rs`).
+* That groups are as fast as they can be, and that everybody gets all of it with
+  the sender gone: the others only know what files are made of as far as the
+  sender had said so.

@@ -287,7 +287,7 @@ impl Transfer {
             Some(_) => (u64::MAX, PIECES_OF_ALL),
         };
         while self.regions.len() < REGIONS
-            && self.get.waiting + coming + self.inflight.bytes() + self.line.here() < ahead
+            && self.get.pieces.waiting() + coming + self.inflight.bytes() + self.line.here() < ahead
             && self.get.pieces.len() + self.get.ready.len() < pieces
         {
             let Some(of) = self.get.next_region(list)? else {
@@ -371,13 +371,13 @@ impl Transfer {
         for (at, len) in wanted {
             let first = self.inflight.is_empty();
             let Some(on) = paths::pick(lanes, len.into(), left, first) else {
-                let from = self.get.key(at);
+                let from = self.get.pieces.key(at);
                 if let Some((s, from)) = self.swarm.as_mut().zip(from) {
                     s.not_from(&whose, from);
                 }
                 break;
             };
-            self.get.put(at, Where::Asked);
+            self.get.pieces.put(at, Where::Asked);
             self.ask(now, (whose, &mut lanes[on]), at, len.into());
             asks[on].push((at, len));
             out.bytes += u64::from(len);
@@ -406,14 +406,13 @@ impl Transfer {
             return s.wants(whose, &mut self.get, most, more, now);
         }
         let mut sum = 0;
-        let len = |at: &u64| self.get.pieces.get(at).map_or(0, |(p, _)| p.len);
-        let all = self.get.todo.iter().map(|(_, at)| (*at, len(at)));
+        let all = self.get.pieces.todo((0, 0)).map(|(_, at)| at);
         let some = all.take(most.0).take_while(|(_, len)| {
             let is = sum < most.1;
             sum += u64::from(*len);
             is
         });
-        (some.collect(), self.get.todo.is_empty())
+        (some.collect(), self.get.pieces.waiting() == 0)
     }
 
     fn said(&self, whose: &PeerId, asks: &[Vec<At>], out: &mut Asks) {
@@ -485,8 +484,8 @@ impl Transfer {
     pub fn comes_not(&mut self, sess: u64, at: u64) {
         if self.inflight.get(&at).is_some_and(|c| c.sess == sess) {
             self.inflight.remove(&at);
-            if self.get.place(at) == Some(Where::Asked) {
-                self.get.put(at, Where::Todo);
+            if self.get.pieces.place(at) == Some(Where::Asked) {
+                self.get.pieces.put(at, Where::Todo);
             }
         }
     }
@@ -706,7 +705,8 @@ impl Node {
                 Vec::new()
             });
             if keepers.is_empty() {
-                new.iter().for_each(|p| _ = t.get.put(p.at, Where::Todo));
+                new.iter()
+                    .for_each(|p| _ = t.get.pieces.put(p.at, Where::Todo));
                 return Vec::new();
             }
             new
@@ -853,7 +853,7 @@ impl Node {
     pub(super) fn found(&self, id: &TransferId, at: u64, data: &[u8]) {
         let to = self.with(id, |t| {
             let dir = t.staging_dir().filter(|_| t.folder == Folder::There)?;
-            let ours = t.get.place(at) == Some(Where::Seeking);
+            let ours = t.get.pieces.place(at) == Some(Where::Seeking);
             ours.then(|| t.get.expects(at, data.len() as u32, &dir))
         });
         let mut to = to.flatten().unwrap_or_default();
@@ -915,8 +915,8 @@ impl Transfer {
             let to = dir.iter().flat_map(|dir| self.get.expects(at, len, dir));
             let to: Vec<_> = to.collect();
             // It's something else, or there's no place for it now.
-            if to.is_empty() && self.get.place(at) == Some(Where::Asked) {
-                self.get.put(at, Where::Todo);
+            if to.is_empty() && self.get.pieces.place(at) == Some(Where::Asked) {
+                self.get.pieces.put(at, Where::Todo);
             }
             (at, len, to)
         };

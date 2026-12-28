@@ -1,9 +1,11 @@
 //! What a receiver knows of a transfer: which of its files and bytes it wants, has asked for, has
 //! here, has for sure, and has where they belong. Nothing here waits for a disk or the network.
 
+pub use super::pieces::{Key, Piece, Where};
 use super::{
     list::{List, Listed},
-    ranges::Ranges,
+    pieces::Pieces,
+    ranges::{first_in_none, Ranges},
     rules::Wanted,
     staged::{part_name, Kept, Span, Staged, Staging, Unsafe},
     volume::Volume,
@@ -16,7 +18,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -35,9 +37,6 @@ pub(super) const SAVE_AFTER: Duration = Duration::from_secs(2);
 
 /// Up to which file, why, and what to say of it if it's not up to the sender.
 pub type Lack = (u64, Why, Option<String>);
-
-/// Which piece is next: how soon its file is wanted, and where it is.
-pub type Key = (u8, u64);
 
 /// Which files the user wants, and which of them first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,31 +89,6 @@ pub struct Got {
     pub names: BTreeMap<u64, One>,
     /// The same for what's outermost: a folder that's there already is another one.
     pub tops: BTreeMap<String, String>,
-}
-
-/// Bytes of the tape that are asked for or checked as one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Piece {
-    pub at: u64,
-    pub file: u64,
-    /// Where the file begins.
-    pub start: u64,
-    pub len: u32,
-    pub hash: Hash,
-}
-
-/// Where a piece is that's known and not here yet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Where {
-    /// It can be asked for.
-    Todo,
-    /// Someone here may have it.
-    #[default]
-    Seeking,
-    Asked,
-    Writing,
-    /// The same as another one that's known, and comes with it.
-    Twin,
 }
 
 /// A file that some of is here, and isn't in its place.
@@ -185,15 +159,9 @@ pub struct Get {
     /// Files that can't be had right now.
     pub held: BTreeMap<u64, Lack>,
     holds: Ranges,
-    /// Pieces that are known and not here. Those to ask for, in order, and how many bytes that is.
-    pub pieces: BTreeMap<u64, (Piece, Where)>,
-    pub todo: BTreeSet<Key>,
-    pub waiting: u64,
-    /// The first that came to those since this was last looked at, and whether it was all new.
-    pub again: Option<(Key, bool)>,
-    /// The first of the pieces with each content, and those that are the same. Unless all are to be
-    /// sent.
-    same: HashMap<Hash, (u64, Vec<u64>)>,
+    /// Pieces that are known and not here.
+    pub pieces: Pieces,
+    /// Also those that are the same as others.
     pub all_sent: bool,
     pub open: BTreeMap<u64, Open>,
     /// Files that are all here.
@@ -250,11 +218,7 @@ impl Get {
         for files in not {
             self.unseek_all(files, list)?;
         }
-        let all = std::mem::take(&mut self.todo);
-        let again = all.iter().filter_map(|(_, at)| self.pieces.get(at));
-        let again = again.map(|(p, _)| (self.got.choice.rank(p.file), p.at));
-        self.todo = again.collect();
-        self.again = Some(Default::default());
+        self.pieces.sort(|file| self.got.choice.rank(file));
         Ok(())
     }
 
@@ -269,59 +233,22 @@ impl Get {
     }
 
     fn none_but(&self, held: Option<&Ranges>, files: u64) -> bool {
-        let Got {
-            choice,
-            placed,
-            left,
-            ..
-        } = &self.got;
-        let done = [&choice.skip, placed, left];
-        let mut at = 0;
-        while at < files {
-            let next = done.into_iter().chain(held);
-            let next = next.fold(at, |at, set| set.next_missing(at));
-            if next == at {
-                return false;
-            }
-            at = next;
-        }
-        true
+        let Got { placed, left, .. } = &self.got;
+        let done = [&self.got.choice.skip, placed, left];
+        let done: Vec<_> = done.into_iter().chain(held).collect();
+        first_in_none(&done, None, files).is_none()
     }
 
     /// Those that follow each other, are wanted next and that nothing is asked of yet.
     fn next_files(&self, rank: u8, files: u64) -> Option<Range<u64>> {
+        let Got { placed, left, .. } = &self.got;
         let Choice { skip, high, low } = &self.got.choice;
-        let not = [
-            &self.sought,
-            &self.got.placed,
-            &self.got.left,
-            &self.holds,
-            skip,
-        ];
-        let mut at = 0;
-        loop {
-            let next = not.iter().fold(at, |at, set| set.next_missing(at));
-            let next = match rank {
-                0 => high.next(next)?.start,
-                1 => low.next_missing(high.next_missing(next)),
-                _ => low.next(next)?.start,
-            };
-            if next == at {
-                break;
-            }
-            at = next;
+        let not = [&self.sought, placed, left, &self.holds, skip, high, low];
+        match rank {
+            0 => first_in_none(&not[..5], Some(high), files),
+            1 => first_in_none(&not, None, files),
+            _ => first_in_none(&not[..5], Some(low), files),
         }
-        if at >= files {
-            return None;
-        }
-        let first = |set: &Ranges| set.next(at).map_or(files, |r| r.start);
-        let end = not.into_iter().map(first).min().unwrap_or(files);
-        let end = end.min(match rank {
-            0 => high.next_missing(at),
-            1 => first(high).min(first(low)),
-            _ => low.next_missing(at),
-        });
-        Some(at..end.min(files))
     }
 
     /// What to ask the sender about next. It counts as asked for from now on.
@@ -351,21 +278,9 @@ impl Get {
     }
 
     fn next_window(&mut self, of: &Listed) -> Option<Range<u64>> {
-        let bytes = of.bytes();
         let sought = self.windows.entry(of.index).or_default();
-        let next = loop {
-            let at = sought.next_missing(bytes.start);
-            if at >= bytes.end {
-                break None;
-            }
-            let at = at - (at - bytes.start) % WINDOW;
-            let window = at..bytes.end.min(at + WINDOW);
-            sought.insert(window.clone());
-            if !self.here.has_all(window.clone()) {
-                break Some(window);
-            }
-        };
-        if sought.has_all(bytes) {
+        let next = next_window(sought, &self.here, of.bytes());
+        if sought.has_all(of.bytes()) {
             self.sought.insert(of.index..of.index + 1);
             self.windows.remove(&of.index);
         }
@@ -375,13 +290,9 @@ impl Get {
     /// What this byte is asked about with, if it's asked again.
     fn around(at: u64, of: &Listed) -> Region {
         let files = of.index..of.index + 1;
-        let bytes = of.bytes();
-        let from = at - (at - bytes.start) % WINDOW;
-        let window = from..bytes.end.min(from + WINDOW);
-        let bytes = if of.entry.size > WINDOW {
-            window
-        } else {
-            bytes
+        let bytes = match of.entry.size > WINDOW {
+            true => window(at, &of.bytes()),
+            false => of.bytes(),
         };
         Region { files, bytes }
     }
@@ -389,7 +300,7 @@ impl Get {
     /// Nothing is known of these any more: it has to be asked for again.
     pub fn unseek(&mut self, region: &Region, list: &List) -> Result<()> {
         let Region { files, bytes } = region;
-        self.forget_all(bytes.clone());
+        self.pieces.forget_all(bytes.clone());
         if files.end - files.start == 1 {
             let of = list.get(files.start)?;
             if of.entry.size > WINDOW {
@@ -405,7 +316,7 @@ impl Get {
 
     /// The same for all there is of some files.
     pub fn unseek_all(&mut self, files: Range<u64>, list: &List) -> Result<()> {
-        self.forget_all(list.span(files.clone())?);
+        self.pieces.forget_all(list.span(files.clone())?);
         self.windows.retain(|f, _| !files.contains(f));
         self.sought.remove(files);
         Ok(())
@@ -503,13 +414,14 @@ impl Get {
             let end = bytes.end.min(region.bytes.end);
             let out = [&self.got.choice.skip, &self.got.left, &self.holds];
             let wanted = !out.iter().any(|set| set.has(of.index));
+            let rank = self.got.choice.rank(of.index);
             while at < end {
                 let (len, hash) = cuts.next().ok_or_else(wrong)?;
                 let next = at + u64::from(len);
                 if next > end {
                     return Err(wrong());
                 }
-                if wanted && !self.here.has_all(at..next) && !self.pieces.contains_key(&at) {
+                if wanted && !self.here.has_all(at..next) && self.pieces.place(at).is_none() {
                     let (file, start) = (of.index, of.start);
                     let piece = Piece {
                         at,
@@ -518,7 +430,8 @@ impl Get {
                         len,
                         hash,
                     };
-                    new.extend(self.add(piece).then_some(piece));
+                    let is_new = self.pieces.add(piece, rank, !self.all_sent);
+                    new.extend(is_new.then_some(piece));
                 }
                 at = next;
             }
@@ -530,22 +443,6 @@ impl Get {
             None => Ok(new),
             Some(_) => Err(wrong()),
         }
-    }
-
-    /// Whether it isn't the same as one that comes anyway.
-    fn add(&mut self, piece: Piece) -> bool {
-        let mut first = true;
-        if !self.all_sent {
-            let same = self.same.entry(piece.hash);
-            same.and_modify(|(_, twins)| {
-                twins.push(piece.at);
-                first = false;
-            })
-            .or_insert_with(|| (piece.at, Vec::new()));
-        }
-        let place = if first { Where::Seeking } else { Where::Twin };
-        self.pieces.insert(piece.at, (piece, place));
-        first
     }
 
     /// If all of it is here, it's ready to be put in its place.
@@ -567,82 +464,15 @@ impl Get {
         whole
     }
 
-    /// Move a piece to another state. None if it isn't known any more.
-    pub fn put(&mut self, at: u64, to: Where) -> Option<Piece> {
-        let (piece, place) = self.pieces.get_mut(&at)?;
-        let (piece, was) = (*piece, std::mem::replace(place, to));
-        let todo = (self.got.choice.rank(piece.file), at);
-        if was == Where::Todo {
-            self.todo.remove(&todo);
-            self.waiting -= u64::from(piece.len);
-        }
-        if to == Where::Todo {
-            self.todo.insert(todo);
-            self.waiting += u64::from(piece.len);
-            let new = was == Where::Seeking;
-            let (first, some) = self.again.unwrap_or((todo, new));
-            self.again = Some((first.min(todo), some || new));
-        }
-        Some(piece)
-    }
-
-    /// Where it is among those to ask for.
-    pub fn key(&self, at: u64) -> Option<Key> {
-        let (piece, _) = self.pieces.get(&at)?;
-        Some((self.got.choice.rank(piece.file), at))
-    }
-
-    pub fn place(&self, at: u64) -> Option<Where> {
-        self.pieces.get(&at).map(|(_, place)| *place)
-    }
-
-    /// It isn't wanted any more, or is here. One that's the same takes its place.
-    pub fn forget(&mut self, at: u64) {
-        self.put(at, Where::Twin);
-        let Some((piece, _)) = self.pieces.remove(&at) else {
-            return;
-        };
-        let Some((first, twins)) = self.same.get_mut(&piece.hash) else {
-            return;
-        };
-        if *first != at {
-            return twins.retain(|twin| *twin != at);
-        }
-        match twins.pop() {
-            Some(next) => {
-                *first = next;
-                self.put(next, Where::Todo);
-            }
-            None => _ = self.same.remove(&piece.hash),
-        }
-    }
-
-    fn forget_all(&mut self, bytes: Range<u64>) {
-        let known: Vec<_> = self.pieces.range(bytes).map(|(at, _)| *at).collect();
-        known.into_iter().for_each(|at| self.forget(at));
-    }
-
     /// Where to write a piece that's here now, if it's wanted, and those that are the same.
     pub fn expects(&mut self, at: u64, len: u32, folder: &Path) -> Vec<Write> {
-        let fits = |(p, place): &&(Piece, Where)| p.len == len && *place != Where::Writing;
-        let Some((piece, _)) = self.pieces.get(&at).filter(fits).copied() else {
-            return Vec::new();
-        };
-        let same = self.same.get_mut(&piece.hash);
-        let twins = same.filter(|(first, _)| *first == at);
-        let mut all = twins.map_or_else(Vec::new, |(_, twins)| std::mem::take(twins));
-        all.insert(0, at);
-        let write = |of: u64| {
-            let piece = self.put(of, Where::Writing)?;
+        let write = |piece: Piece| {
             let open = self.open.entry(piece.file).or_default();
             let to = open.staged(piece.file, folder, &self.staging);
-            Some(Write {
-                piece,
-                to,
-                copied: of != at,
-            })
+            let copied = piece.at != at;
+            Write { piece, to, copied }
         };
-        all.into_iter().filter_map(write).collect()
+        self.pieces.comes(at, len).into_iter().map(write).collect()
     }
 
     /// It's written. None if it wasn't wanted any more.
@@ -657,7 +487,7 @@ impl Get {
         // Somewhere else by now: it was started over.
         let same = |o: &&mut Open| o.handle.as_ref().is_some_and(|h| Arc::ptr_eq(h, &w.to));
         let open = self.open.get_mut(&file).filter(same);
-        let known = self.pieces.get(&at) == Some(&(w.piece, Where::Writing));
+        let known = self.pieces.is_written(&w.piece);
         let Some(open) = open.filter(|_| known) else {
             return Ok(None);
         };
@@ -670,7 +500,7 @@ impl Get {
         open.came += u64::from(len);
         open.since.get_or_insert_with(Instant::now);
         self.here.insert(at..at + u64::from(len));
-        self.forget(at);
+        self.pieces.forget(at);
         let of = list.get(file)?;
         self.whole(&of);
         Ok(Some(of))
@@ -678,8 +508,8 @@ impl Get {
 
     /// It couldn't be written, or read here: it has to come once more.
     pub fn not_written(&mut self, at: u64) {
-        if self.place(at) == Some(Where::Writing) {
-            self.put(at, Where::Todo);
+        if self.pieces.place(at) == Some(Where::Writing) {
+            self.pieces.put(at, Where::Todo);
         }
     }
 
@@ -880,6 +710,27 @@ impl Get {
     }
 }
 
+/// Which part of a large file this byte is in.
+fn window(at: u64, file: &Range<u64>) -> Range<u64> {
+    let from = at - (at - file.start) % WINDOW;
+    from..file.end.min(from + WINDOW)
+}
+
+/// The next part of a large file that isn't `sought` yet, and not all here. It is from now on.
+fn next_window(sought: &mut Ranges, here: &Ranges, file: Range<u64>) -> Option<Range<u64>> {
+    loop {
+        let at = sought.next_missing(file.start);
+        if at >= file.end {
+            return None;
+        }
+        let window = window(at, &file);
+        sought.insert(window.clone());
+        if !here.has_all(window.clone()) {
+            return Some(window);
+        }
+    }
+}
+
 /// What came of making some of it safe.
 #[derive(Default)]
 pub struct Secured {
@@ -923,6 +774,41 @@ mod tests {
         assert_eq!(choice.of(8..9), Some(FilePriority::Low));
         for mixed in [0..4, 4..6, 6..9, 0..9] {
             assert_eq!(choice.of(mixed), None);
+        }
+    }
+}
+
+/// What's proven of the above: see `formal/README.md`.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Of a large file every part is asked about, but for those that are here, and none twice:
+    /// whichever byte is looked at, and wherever it's cut off.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn no_part_of_a_file_is_passed_over() {
+        // Files of up to two parts, wherever they begin.
+        let up_to = |most: u64| kani::any_where(move |n| *n <= most);
+        let start = up_to(WINDOW);
+        let file = start..start + 1 + up_to(2 * WINDOW - 1);
+        let here = Ranges::from(up_to(4 * WINDOW)..up_to(4 * WINDOW));
+        let mut sought = Ranges::default();
+        if kani::any() {
+            let at = kani::any_where(|at| file.contains(at));
+            sought.insert(window(at, &file));
+        }
+        let was = sought.clone();
+        let at = kani::any_where(|at| file.contains(at));
+        match next_window(&mut sought, &here, file.clone()) {
+            Some(new) => {
+                assert!(file.start <= new.start && new.start < new.end && new.end <= file.end);
+                assert_eq!((new.start - file.start) % WINDOW, 0);
+                assert!(new.end - new.start == WINDOW || new.end == file.end);
+                assert!(!new.contains(&at) || !was.has(at) && sought.has(at));
+                assert!(new.contains(&at) || sought.has(at) == was.has(at) || here.has(at));
+            }
+            None => assert!(was.has(at) || here.has(at)),
         }
     }
 }

@@ -254,8 +254,8 @@ impl Transfer {
         self.line.unpacking = 0;
         for (at, len) in self.line.unpacked.drain() {
             self.line.here -= len;
-            if self.get.place(at) == Some(Where::Asked) {
-                self.get.put(at, Where::Todo);
+            if self.get.pieces.place(at) == Some(Where::Asked) {
+                self.get.pieces.put(at, Where::Todo);
             }
         }
         for came in std::mem::take(&mut self.line.waits) {
@@ -580,7 +580,11 @@ mod tests {
                 t.keeping || t.line.count() > 0 || !t.inflight.is_empty() || !is_safe
             };
             let busy = || bob.with(&id, has_some) == Some(true);
-            assert!(happens(|| !busy() && !used()).await);
+            for _ in 0..2 {
+                assert!(happens(|| !busy() && !used()).await);
+                // One more may have been sent before they heard that it's paused.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
             let had = done();
             std::fs::rename(at("usb"), at("away")).unwrap();
             let waits = || bob.transfer(&id).unwrap().waits_for(Reason::Place);

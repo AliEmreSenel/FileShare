@@ -412,8 +412,8 @@ impl Transfer {
         let get = &mut self.get;
         self.inflight.gives_up(|at, of| {
             let gone = is(of.sess);
-            if gone && get.place(*at) == Some(get::Where::Asked) {
-                get.put(*at, get::Where::Todo);
+            if gone && get.pieces.place(*at) == Some(get::Where::Asked) {
+                get.pieces.put(*at, get::Where::Todo);
             }
             gone
         });

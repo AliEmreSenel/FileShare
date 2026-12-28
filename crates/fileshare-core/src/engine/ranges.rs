@@ -1,8 +1,12 @@
 //! Sets of numbers that mostly follow each other: which bytes of a transfer are here, which of its
 //! files are done. However many those are, they take no more room than there are gaps between them.
 
+#[cfg(kani)]
+use super::small::BTreeMap;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, ops::Range};
+#[cfg(not(kani))]
+use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// Of what someone else says, no more separate parts are noted. Who says something else each time
 /// isn't worth more memory, and what isn't noted is only asked for or shown a little worse.
@@ -164,6 +168,26 @@ impl Ranges {
     }
 }
 
+/// The first of the numbers before `end` that are in none of these sets, and those that follow it. If
+/// it's to be `of` one, only those.
+pub fn first_in_none(not: &[&Ranges], of: Option<&Ranges>, end: u64) -> Option<Range<u64>> {
+    let mut at = 0;
+    let of_it = loop {
+        let next = not.iter().fold(at, |at, set| set.next_missing(at));
+        let of_it = match of {
+            Some(of) => of.next(next)?,
+            None => next..end,
+        };
+        if of_it.start == at {
+            break of_it;
+        }
+        at = of_it.start;
+    };
+    let first = |set: &&Ranges| set.next(at).map_or(end, |r| r.start);
+    let to = not.iter().map(first).fold(end.min(of_it.end), u64::min);
+    (at < to).then_some(at..to)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +236,157 @@ mod tests {
             let saved: Vec<_> = some.clone().into();
             assert_eq!(Ranges::from(saved), some);
         }
+    }
+}
+
+/// What's proven of the above: see `formal/README.md`.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Any set of two parts, one or none. What's done with one never looks further than the next, but
+    /// where a range covers several.
+    fn some(most: u64) -> Ranges {
+        let (first, second) = (any(most), any(most));
+        kani::assume(first.start < first.end && first.end < second.start);
+        kani::assume(second.start < second.end);
+        let one = |r: Range<u64>| kani::any::<bool>().then_some((r.start, r.end));
+        let (first, second) = (one(first), one(second));
+        let long = |r: Option<(u64, u64)>| r.map_or(0, |(from, to)| to - from);
+        Ranges {
+            count: long(first) + long(second),
+            all: BTreeMap::of([first, second, None]),
+        }
+    }
+
+    fn any(most: u64) -> Range<u64> {
+        let to = |most: u64| kani::any_where(|n| *n <= most);
+        to(most)..to(most)
+    }
+
+    /// None is empty or touches the next.
+    fn are_apart(it: &Ranges) {
+        let mut last = None;
+        for (from, to) in &it.all {
+            assert!(from < to && last.is_none_or(|end| end < from));
+            last = Some(to);
+        }
+    }
+
+    /// Sums are hard to prove things about: small ones have to do.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn they_are_counted() {
+        let (mut it, r) = (some(63), any(63));
+        match kani::any() {
+            true => it.insert(r),
+            false => it.remove(r),
+        }
+        let all = it.all.iter().map(|(from, to)| to - from);
+        assert_eq!(it.count, all.sum::<u64>());
+    }
+
+    /// Whatever number is looked at, before and after: that's enough for all of them.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn what_is_put_in_is_in_it_and_nothing_else() {
+        let (mut it, r, at) = (some(u64::MAX), any(u64::MAX), kani::any());
+        let was = it.has(at);
+        it.insert(r.clone());
+        assert_eq!(it.has(at), was || r.contains(&at));
+        are_apart(&it);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn what_is_taken_out_is_not_and_everything_else_is() {
+        let (mut it, r, at) = (some(u64::MAX), any(u64::MAX), kani::any());
+        let was = it.has(at);
+        it.remove(r.clone());
+        assert_eq!(it.has(at), was && !r.contains(&at));
+        are_apart(&it);
+    }
+
+    /// What's found is the first there is.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn nothing_is_passed_over() {
+        let (it, from, at): (_, u64, u64) = (some(u64::MAX), kani::any(), kani::any());
+        let missing = it.next_missing(from);
+        assert!(missing >= from && !it.has(missing));
+        assert!(!(from..missing).contains(&at) || it.has(at));
+        match it.next(from) {
+            Some(r) => {
+                assert!(from <= r.start && r.start < r.end && !it.has(r.end));
+                assert!(!(from..r.start).contains(&at) || !it.has(at));
+                assert!(!r.contains(&at) || it.has(at));
+            }
+            None => assert!(at < from || !it.has(at)),
+        }
+        let r = any(u64::MAX);
+        if it.has_all(r.clone()) {
+            assert!(!r.contains(&at) || it.has(at));
+        } else {
+            assert!(r.contains(&it.next_missing(r.start)));
+        }
+    }
+
+    /// Those of a range that are in it and those that aren't are together all of it, each once.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn what_is_in_it_and_what_is_not_are_all() {
+        let (it, r, at) = (some(u64::MAX), any(u64::MAX), kani::any());
+        let is_in = |all: &mut dyn Iterator<Item = Range<u64>>| {
+            let (mut times, mut last) = (0, r.start);
+            for part in all {
+                assert!(last <= part.start && part.start < part.end && part.end <= r.end);
+                times += u32::from(part.contains(&at));
+                last = part.end;
+            }
+            times
+        };
+        let wanted = r.contains(&at);
+        let has = is_in(&mut it.within(r.clone()));
+        assert_eq!(has, u32::from(wanted && it.has(at)));
+        let not = is_in(&mut it.missing(r.clone()));
+        assert_eq!(not, u32::from(wanted && !it.has(at)));
+    }
+
+    /// One part, or none.
+    fn one() -> Ranges {
+        let r = any(u64::MAX);
+        let all = (r.start < r.end).then_some((r.start, r.end));
+        Ranges {
+            count: r.end.saturating_sub(r.start),
+            all: BTreeMap::of([all, None, None]),
+        }
+    }
+
+    /// None that should be found is passed over, and all that's found should be: whichever number is
+    /// looked at.
+    fn the_first_is_found(of: Option<&Ranges>) {
+        let (a, b, end) = (one(), one(), kani::any());
+        let at: u64 = kani::any();
+        let is = at < end && !a.has(at) && !b.has(at) && of.is_none_or(|of| of.has(at));
+        match first_in_none(&[&a, &b], of, end) {
+            Some(r) => {
+                assert!(r.start < r.end && r.end <= end);
+                assert!(!is || at >= r.start);
+                assert!(!r.contains(&at) || is);
+            }
+            None => assert!(!is),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn the_first_in_no_set_is_found() {
+        the_first_is_found(None);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn the_first_of_one_in_no_other_is_found() {
+        the_first_is_found(Some(&one()));
     }
 }

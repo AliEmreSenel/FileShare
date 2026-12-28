@@ -589,7 +589,7 @@ impl Node {
         let Some(t) = t.filter(|t| t.rec.peer == ctx.peer && t.takes()) else {
             return;
         };
-        if t.get.place(at) != Some(Where::Asked) || t.line.unpacked.contains_key(&at) {
+        if t.get.pieces.place(at) != Some(Where::Asked) || t.line.unpacked.contains_key(&at) {
             return;
         }
         // It takes up as much as it is now, or will be.
@@ -599,7 +599,7 @@ impl Node {
         t.inflight.remove(&at);
         t.stalls = false;
         if !stays {
-            t.get.put(at, Where::Todo);
+            t.get.pieces.put(at, Where::Todo);
             return;
         }
         if let Some(goes) = t.line.unpack(packed, size) {
@@ -627,8 +627,8 @@ impl Node {
                 Err(e) => {
                     let waits = self.with(&id, |t| {
                         let waits = t.line.is_unpacked(&at, &goes);
-                        if waits && t.get.place(at) == Some(Where::Asked) {
-                            t.get.put(at, Where::Todo);
+                        if waits && t.get.pieces.place(at) == Some(Where::Asked) {
+                            t.get.pieces.put(at, Where::Todo);
                         }
                         waits
                     });
@@ -888,8 +888,8 @@ impl Node {
     fn not_here(&self, id: &TransferId, pieces: &[get::Piece]) {
         self.with(id, |t| {
             for p in pieces {
-                if t.get.place(p.at) == Some(Where::Seeking) {
-                    t.get.put(p.at, Where::Todo);
+                if t.get.pieces.place(p.at) == Some(Where::Seeking) {
+                    t.get.pieces.put(p.at, Where::Todo);
                 }
             }
         });

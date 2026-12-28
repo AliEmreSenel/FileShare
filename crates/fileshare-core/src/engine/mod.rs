@@ -44,10 +44,13 @@ mod line;
 pub mod list;
 mod names;
 mod paths;
+mod pieces;
 pub mod ranges;
 pub mod rules;
 mod shares;
 mod shown;
+#[cfg(kani)]
+mod small;
 mod staged;
 mod take;
 mod volume;

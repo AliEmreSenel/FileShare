@@ -255,10 +255,9 @@ impl Choice<'_> {
             if out.len() >= count || sum >= bytes {
                 break;
             }
-            let Some(&(first, at)) = get.todo.range(*from..).next() else {
+            let Some(((first, _), (at, len))) = get.pieces.todo(*from).next() else {
                 return (out, true);
             };
-            let len = get.pieces.get(&at).map_or(0, |(p, _)| p.len);
             let whole = at..at + u64::from(len);
             *from = match self.next(at) {
                 None => (first + 1, 0),
@@ -363,7 +362,7 @@ impl Swarm {
         more: bool,
         now: Instant,
     ) -> (Vec<At>, bool) {
-        if let Some((again, new)) = get.again.take() {
+        if let Some((again, new)) = get.pieces.again.take() {
             let others = self.others.values_mut().map(|o| {
                 o.dry = None;
                 &mut o.far
@@ -706,12 +705,9 @@ impl State {
         let mut wanted = false;
         for r in new {
             let r = r.start..r.end.min(end);
-            let todo = |first: u8| {
-                t.get
-                    .todo
-                    .range((first, r.start)..(first, r.end.max(r.start)))
-            };
-            wanted |= (0..3).any(|first| todo(first).next().is_some());
+            let next = |rank: u8| t.get.pieces.todo((rank, r.start)).next();
+            let todo = |rank: u8| next(rank).is_some_and(|(key, _)| key < (rank, r.end));
+            wanted |= (0..3).any(todo);
             o.has(r);
         }
         if wanted {
@@ -1280,8 +1276,8 @@ mod tests {
                 len: LEN,
                 hash: [0; 32],
             };
-            get.pieces.insert(at, (piece, Where::Seeking));
-            get.put(at, Where::Todo);
+            get.pieces.add(piece, 1, false);
+            get.pieces.put(at, Where::Todo);
         }
         (get, Swarm::new(&rec, with[1]).unwrap())
     }
@@ -1315,12 +1311,13 @@ mod tests {
                 o.asked(some(4).iter());
             }
             for at in some(4).iter().flat_map(|r| r.step_by(LEN as usize)) {
-                get.put(at, Where::Asked);
+                get.pieces.put(at, Where::Asked);
             }
             let who = with[[0, 2][nth % 2]];
             let sender = who == with[0];
             let turn = s.turn();
-            let (mut left, mut round) = (get.todo.clone(), 0);
+            let todo = get.pieces.todo(Key::default()).map(|(key, _)| key);
+            let (mut left, mut round) = (BTreeSet::from_iter(todo), 0);
             let others = &s.others;
             let have = Vec::from_iter(others.values().map(|o| o.has.clone()));
             let soon = Vec::from_iter(others.values().map(|o| o.soon[0].clone()));
@@ -1348,14 +1345,17 @@ mod tests {
                         round += 1;
                     }
                     assert!(left.remove(&(1, at)), "{at} once more");
-                    get.put(at, Where::Asked);
+                    get.pieces.put(at, Where::Asked);
                 }
             }
             let last = LAST[usize::from(!sender)];
             assert!(!left.iter().any(|(_, at)| fits(last, *at)));
             // What comes back is asked for again.
-            if let Some(at) = get.pieces.keys().copied().find(|at| fits(last, *at)) {
-                get.put(at, Where::Todo);
+            if let Some(at) = (0..40 * PART)
+                .step_by(LEN as usize)
+                .find(|at| fits(last, *at))
+            {
+                get.pieces.put(at, Where::Todo);
                 let (some, _) = s.wants(&who, &mut get, (3, u64::MAX), false, now);
                 assert_eq!(some, [(at, LEN)]);
             }
@@ -1384,7 +1384,7 @@ mod tests {
             let (some, _) = s.wants(who, &mut get, (4, u64::MAX), false, Instant::now());
             came += some.len();
             some.iter()
-                .for_each(|(at, _)| _ = get.put(*at, Where::Asked));
+                .for_each(|(at, _)| _ = get.pieces.put(*at, Where::Asked));
         }
         let took = start.elapsed();
         assert!(came > 10_000 && took.as_secs() < 5, "{came} in {took:?}");
