@@ -16,9 +16,14 @@ export const networks = (p: Person) => [...new Set((p.ways ?? [p]).map(network))
 /** Whether it has to be said which one is meant. */
 export const hasSeveral = (p: Person) => new Set((p.ways ?? []).map(network)).size > 1;
 
-/** One way to reach someone, where it's shown next to the others. */
-export function wayLabel(way: Person, all: Person[] = []) {
-  const label = (w: Person) => [network(w), w.module ? w.module.detail : w.name].filter(Boolean).join(' · ');
+/** One way to reach someone, where it's shown next to the others: its network
+ * only if they aren't all of one. */
+export function wayLabel(way: Person, all: Person[]) {
+  const one = all.every((w) => network(w) === network(way));
+  const label = (w: Person) => {
+    const its = w.module ? w.module.detail : w.name;
+    return [(!one || !its) && network(w), its].filter(Boolean).join(' · ');
+  };
   const same = all.filter((w) => label(w) === label(way)).length > 1;
   return same ? `${label(way)} (${way.module ? way.way : way.way.slice(0, 6)})` : label(way);
 }

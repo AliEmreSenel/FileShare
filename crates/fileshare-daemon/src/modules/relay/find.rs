@@ -1,5 +1,6 @@
-//! Finding peer relays in the public directory: with `find_relays`, the daemon
-//! lists relays in the DHT directory, reads each one's challenge, and keeps up
+//! Finding peer relays in the public directory: while none of the servers and
+//! relays in the settings can be reached (or always, with `find_relays`), the
+//! daemon lists relays in the DHT directory, reads each one's challenge, and keeps up
 //! to `max_relays` that accept it (open, or trusting an issuer of one of our
 //! passes). Their addresses, pinned to their keys, go into our peer record.
 //!
@@ -39,6 +40,8 @@ const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// While there are too few, more are looked for every so often: at first, and
 /// after a while.
 const FIND_AFTER: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(30 * 60)];
+/// How long the servers in the settings have before others are looked for.
+const SERVER_WAIT: Duration = Duration::from_secs(20);
 /// How often they have to show that they do relay.
 const TRY_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How long a relay may take to let us in, and to carry something.
@@ -365,26 +368,38 @@ pub async fn find(
     status: ServeStatus,
     mut shut: watch::Receiver<bool>,
 ) {
-    if !cfg.read().unwrap().relay.find_relays {
-        return;
-    }
+    // Whether they'd be of use: who runs one sees who uses it.
+    let needed = |cfg: &DaemonConfig| {
+        let works = |c: &RendezvousClient| c.is_connected() && super::is_chosen(cfg, c.url());
+        let works = pool.home_clients().iter().any(works);
+        cfg.relay.find_relays || cfg.transports.relay && !works
+    };
+    // What else starts gets a moment, and a server a few more.
+    let patience = || {
+        let cfg = cfg.read().unwrap();
+        let (servers, relays) = (&cfg.discovery.rendezvous_servers, &cfg.relay.use_relays);
+        let alone = !cfg.discovery.rendezvous || servers.is_empty();
+        match cfg.relay.find_relays || alone && relays.is_empty() {
+            true => Duration::from_secs(1),
+            false => SERVER_WAIT,
+        }
+    };
     let mut networks = node.networks();
     let mut using: Vec<InUse> = Vec::new();
     let mut searches = Backoff::new(FIND_AFTER[0], FIND_AFTER[1]);
-    // Give what else starts a moment.
-    let mut search_at = Instant::now() + Duration::from_secs(1);
+    let mut search_at = Some(Instant::now() + patience());
     loop {
         let mut next = Instant::now() + CHECK_EVERY;
         // In the past if there were enough of them by then.
-        if search_at > Instant::now() {
-            next = next.min(search_at);
+        if let Some(at) = search_at.filter(|at| *at > Instant::now()) {
+            next = next.min(at);
         }
         tokio::select! {
             _ = shut.changed() => return,
             _ = tokio::time::sleep_until(next) => {}
             Ok(()) = networks.changed() => {
                 searches.reset();
-                search_at = Instant::now();
+                search_at = Some(Instant::now() + patience());
             }
         }
         let cfg = cfg.read().unwrap().clone();
@@ -398,12 +413,16 @@ pub async fn find(
         let mut changed = drop_relays(gone, &pool, &node);
         if using.iter().filter(|r| r.works()).count() < worked {
             searches.reset();
-            search_at = Instant::now();
+            search_at = Some(Instant::now());
         }
+        search_at = match needed(&cfg) {
+            true => search_at.or_else(|| Some(Instant::now() + patience())),
+            false => None,
+        };
         let too_few = |using: &[InUse], near| {
             using.iter().filter(|r| r.works() && r.near == near).count() < max
         };
-        if too_few(&using, false) && Instant::now() >= search_at {
+        if too_few(&using, false) && search_at.is_some_and(|at| at <= Instant::now()) {
             let mut found =
                 std::pin::pin!(relays(&cfg, &identity, Some(&node), lan.as_ref(), &status));
             let passes = super::parse_passes(&cfg.relay.passes, identity.peer_id());
@@ -449,7 +468,7 @@ pub async fn find(
                     }
                 }
             }
-            search_at = Instant::now() + searches.next_delay();
+            search_at = Some(Instant::now() + searches.next_delay());
         }
         status.update(|s| s.using = using.iter().map(|u| u.url.clone()).collect());
         if changed {

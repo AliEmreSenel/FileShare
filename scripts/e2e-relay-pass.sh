@@ -15,6 +15,8 @@ head -c 2000000 /dev/urandom > src/f.bin
 for n in a b c; do cat > $n/config.toml <<T
 [transports]
 tcp = false
+quic = false
+ice = false
 relay = true
 [discovery]
 lan = false

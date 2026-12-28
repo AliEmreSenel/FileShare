@@ -240,6 +240,32 @@ pub async fn call(
     state.0.call(&name, args).await
 }
 
+/// Whether the app starts with the computer, without a window: `on` changes that.
+/// Phones have nothing like it.
+#[tauri::command]
+pub async fn start_at_login(
+    app: tauri::AppHandle,
+    on: Option<bool>,
+) -> Result<Option<bool>, String> {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        let at_login = app.autolaunch();
+        let changed = match on {
+            Some(true) => at_login.enable(),
+            Some(false) => at_login.disable(),
+            None => Ok(()),
+        };
+        let is = changed.and_then(|()| at_login.is_enabled());
+        is.map(Some).map_err(|e| e.to_string())
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = (app, on);
+        Ok(None)
+    }
+}
+
 /// Open a received file with its usual app.
 #[tauri::command]
 pub async fn open_path(state: State<'_, AppState>, id: String, path: String) -> Result<(), String> {

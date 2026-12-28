@@ -119,8 +119,8 @@ groups = true         # sending to several people at once
 
 [transports]
 tcp = true            # direct connections
-quic = false          # opt-in: QUIC, faster over long distances
-ice = false           # opt-in, with quic: hole punching signalled via the rendezvous server
+quic = true           # the same over UDP, faster over long distances
+ice = true            # through home routers, agreed on through the rendezvous server; needs quic
 relay = true          # fall back to the server's relay
 webrtc = true         # direct connections with browsers
 
@@ -140,7 +140,7 @@ receive = false       # take files sent with "Send via Bluetooth" (asks first)
 [relay]
 passes = []           # relay passes issued to this device (fsh relay pass add)
 use_relays = []       # peer relays to stay reachable through: "ws://host:port/v2/ws#<relay id>"
-find_relays = false   # look for relays that accept us in the public DHT directory
+find_relays = false   # use other people's relays always, not only while no server can be reached
 serve = "off"         # "auto": relay for others once reachable; "on": always
 listen = "0.0.0.0:7480"
 advertise = true      # list our relay in the public directory when serving

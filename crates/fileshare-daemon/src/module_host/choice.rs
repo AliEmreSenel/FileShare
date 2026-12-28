@@ -31,13 +31,17 @@ pub struct Choice {
     /// One that changes files does so with all of them, not only with what
     /// it's picked for.
     pub always: bool,
+    /// Newer versions that want no more are installed. Else the user is only
+    /// told of them.
+    pub update: bool,
     /// The link it came from, to look for newer versions,
     pub from: Option<String>,
     /// what that said of the version it had (its `ETag`),
     pub tag: Option<String>,
     /// and when it was last asked, in seconds since 1970.
     pub checked: u64,
-    /// There's this version, which wants more than the one that's here.
+    /// There's this version, which wants more than the one that's here, or
+    /// isn't to be installed by itself.
     pub newer: Option<String>,
     /// What the user allowed one they added, as in [`wants`].
     pub allowed: BTreeSet<String>,
@@ -49,6 +53,7 @@ impl Default for Choice {
             trusted: false,
             folders: Vec::new(),
             always: true,
+            update: false,
             from: None,
             tag: None,
             checked: 0,

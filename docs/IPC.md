@@ -105,6 +105,8 @@ what `send` takes: a peer id, or a module's `to`.
 | `people.join` | `{ways: [way]}` | `true`; they're one person, with everything that leads to the same as any of them, and reached the first way. With one of someone's ways it's the one to use from now on |
 | `people.split` | `{way}` | `true`; it's a person of its own, whatever a module says, and isn't sure for the other one's sake |
 | `people.accept` | `{way, accept}` | `true`; take their files without asking, or ask. It's for the person, with all ways to them |
+| `people.block` | `{way, blocked}` | `true`; nothing comes from there any more, or it does again. Whoever's blocked isn't in `people.list`. It's for this way alone |
+| `people.blocked` | – | `[{to, name?}]`: all that are blocked |
 
 Someone `accepts` who was said so of, unless it's switched off for any way to
 them. A way is `sure` that's a verified
@@ -169,15 +171,15 @@ only where the module can `pause`; speed limits and choosing files don't.
 
 | method | params | result |
 | --- | --- | --- |
-| `module.list` | – | `[{id, type, name, version, description, homepage?, interface, capabilities, needs, uses, service?, built_in, on, view, helper, trusted, folders, always, from, newer}]`: all there are, by type. `view` is what it shows now. `helper` is its part outside FileShare: `null`, or `{says, script, installed, busy, note}`. What follows that is what the user chose, which FileShare's own parts don't have; `from` is the link it came from, and `newer` a version there that wants more than this one |
+| `module.list` | – | `[{id, type, name, version, description, homepage?, interface, capabilities, needs, uses, service?, built_in, on, view, helper, trusted, folders, always, from, newer}]`: all there are, by type. `view` is what it shows now. `helper` is its part outside FileShare: `null`, or `{says, script, installed, busy, note}`. What follows that is what the user chose, which FileShare's own parts don't have; `from` is the link it came from, and `newer` a version there that wasn't installed by itself |
 | `module.interface` | – | `{version, types, capabilities, needs, functions}`: the interface between FileShare and its modules |
 | `module.act` | `{id, action, on?, text?}` | `null`; use one of its actions |
 | `module.call` | `{id, method, params?}` | whatever the module's own method answers. If it's starting, this waits |
-| `module.choose` | `{id, trusted?, folders?: [abs path], always?}` | `null`; what the user lets it do: anything at all, use these folders, change all files and not only when picked. The first two restart it |
+| `module.choose` | `{id, trusted?, folders?: [abs path], always?, update?}` | `null`; what the user lets it do: anything at all, use these folders, change all files and not only when picked, update by itself. The first two restart it |
 | `module.helper` | `{id, on}` | `null` at once; sets its helper up or removes it. That waits for the user's password: see `helper` in `module.list` |
 | `module.fetch` | `{from}` | `{token, from, installed?, asks, with}` and what its `module.json` says: gets a package, without running anything of it. `asks` is what the user has to allow it, as sentences: what it wants, unless they allowed it before for one from the same place, and that it takes the place of another. `with` has the same for each module it needs that isn't there |
 | `module.can_add` | – | `false` in the App Store's version, which has no `module.fetch`, `module.install`, `module.update` or `module.remove` |
 | `module.install` | `{token}` | `null`; installs what was fetched, or replaces the versions there are. An error if what the user was shown isn't true any more |
-| `module.update` | `{id}` | `null`; looks for a newer version of one that came from the internet, and installs it if it wants no more. FileShare does this daily, and hourly for one it can't run |
+| `module.update` | `{id}` | `null`; looks for a newer version of one that came from the internet, and installs it if it wants no more. FileShare looks daily, and hourly for one it can't run, but only installs it if the module is to `update` by itself |
 | `module.remove` | `{id, leave_helper?}` | `{removed}`; removes it, its data and its helper. `false` if the helper is still being removed: the module goes after it |
 | `module.sign`, `module.link`, `module.reachable` | | for modules, see `MODULES.md` |

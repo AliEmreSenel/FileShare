@@ -42,6 +42,7 @@ for direct in true false; do
 [transports]
 tcp = false
 quic = $direct
+ice = false
 webrtc = false
 relay = true
 [discovery]

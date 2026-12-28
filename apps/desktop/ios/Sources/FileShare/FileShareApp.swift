@@ -1,6 +1,5 @@
 import BackgroundTasks
 import Intents
-import Network
 import Tauri
 import TauriPluginDialog
 import TauriPluginNotification
@@ -23,13 +22,6 @@ func fileshare_background_progress(_ done: UnsafeMutablePointer<UInt64>?, _ tota
 // moved.
 @_silgen_name("fileshare_background_quiet")
 func fileshare_background_quiet() -> UInt32
-
-// Defined in the Rust library (background.rs): 1 metered, 0 not, -1 unknown.
-@_silgen_name("fileshare_set_network_metered")
-func fileshare_set_network_metered(_ state: Int32)
-
-@_silgen_name("fileshare_set_unmetered")
-func fileshare_set_unmetered(_ names: UnsafePointer<CChar>)
 
 // Defined in the Rust library (offer_notice.rs): a button (`accept`,
 // `decline`) or tap on a notification, and the ID of what it's about.
@@ -132,40 +124,6 @@ enum DocumentPicker {
             }
             let data = (try? JSONSerialization.data(withJSONObject: picked)) ?? Data("[]".utf8)
             reply.send(String(decoding: data, as: UTF8.self))
-        }
-    }
-}
-
-/// Tells the daemon whether the network is metered (cellular, a personal
-/// hotspot, Low Data Mode), so transfers can wait for Wi-Fi, and which of
-/// the networks next to it aren't.
-enum NetworkCost {
-    static let monitor = NWPathMonitor()
-    static let queue = DispatchQueue(label: "io.fileshare.network-cost")
-    /// One for each type: the one above sees only what the system prefers.
-    static let each = [NWInterface.InterfaceType.wifi, .wiredEthernet, .cellular, .other]
-        .map { (type: $0, monitor: NWPathMonitor(requiredInterfaceType: $0)) }
-    /// The interfaces that aren't metered, by type. Only used on `queue`.
-    nonisolated(unsafe) static var free: [NWInterface.InterfaceType: [String]] = [:]
-
-    static func install() {
-        monitor.pathUpdateHandler = { path in
-            let state: Int32
-            if path.status != .satisfied {
-                state = -1
-            } else {
-                state = (path.isExpensive || path.isConstrained) ? 1 : 0
-            }
-            fileshare_set_network_metered(state)
-        }
-        monitor.start(queue: queue)
-        for (type, monitor) in each {
-            monitor.pathUpdateHandler = { path in
-                let isFree = path.status == .satisfied && !path.isExpensive && !path.isConstrained
-                free[type] = isFree ? path.availableInterfaces.map(\.name) : []
-                fileshare_set_unmetered(free.values.joined().joined(separator: ","))
-            }
-            monitor.start(queue: queue)
         }
     }
 }
@@ -756,7 +714,6 @@ enum FileShareMain {
     static func main() {
         ShareInbox.install()
         DocumentPicker.install()
-        NetworkCost.install()
         BackgroundTime.install()
         PageCheck.install()
         OfferNotifications.install()

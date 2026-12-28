@@ -6,6 +6,7 @@ import { parseScanned, type Scanned } from './qr';
 import type {
   ActivitySnapshot,
   AppConfig,
+  Blocked,
   Module,
   ModuleOffer,
   ModuleWords,
@@ -90,7 +91,6 @@ export const api = {
   addPeer: (peer: string, addresses: string[], name?: string | null) =>
     call<void>('add_peer', { peer, addresses, name: name ?? null }),
   removePeer: (peer: string) => call<void>('remove_peer', { peer }),
-  blockPeer: (peer: string, blocked: boolean) => call<void>('block_peer', { peer, blocked }),
   /** Withdraw a pairing code nobody used. */
   revokeCode: (code: string) => call<void>('revoke_code', { code }),
   /** Open a received file with its usual app. */
@@ -101,6 +101,7 @@ export const api = {
   freeSpace: host.freeSpace,
   revealPath: host.revealPath,
   restartApp: host.restart,
+  startAtLogin: host.startAtLogin,
   takePendingDeepLinks: host.takeLinks,
   takePendingShare: host.takeShared,
   peerSas: (peer: string) => call<string>('peer_sas', { peer }),
@@ -126,6 +127,9 @@ export const api = {
   peopleJoin: (ways: string[]) => callExt<true>('people.join', { ways }),
   /** This one is someone else. */
   peopleSplit: (way: string) => callExt<true>('people.split', { way }),
+  /** Take nothing that comes this way, or do again. */
+  peopleBlock: (way: string, blocked: boolean) => callExt<true>('people.block', { way, blocked }),
+  peopleBlocked: () => callExt<Blocked[]>('people.blocked'),
   /** Take their files without asking, or not. */
   peopleAccept: (way: string, accept: boolean) => callExt<true>('people.accept', { way, accept }),
   groupsList: () => callExt<Group[]>('groups.list'),
@@ -177,7 +181,6 @@ export { baseName } from './format';
 export const {
   mayNotify,
   askToNotify,
-  isMac,
   isMobile,
   canPickFolder,
   pickFilesOrFolders,

@@ -45,7 +45,7 @@ const empty = scenario === 'empty';
 const data: Record<string, unknown> = {
   get_status: {
     peer_id: 'me', fingerprint: 'q7x2-91af', name: 'Ali’s iPhone', listen: [], discovery: [],
-    version: '0.2.0', mode: 'embedded', download_dir: '/Users/ali/Documents', state_dir: '/x',
+    version: '0.3.0', mode: 'embedded', download_dir: '/Users/ali/Documents', state_dir: '/x',
     servers: { set: 1, connected: scenario === 'alone' ? 0 : 1 }, restart: scenario === 'alone',
   },
   list_peers: empty ? [] : [
@@ -54,6 +54,7 @@ const data: Record<string, unknown> = {
     { peer: 'p3', name: 'Jonas', handle: null, verified: false, auto_accept: false, dest_dir: null, addresses: [], last_seen: now },
   ],
   free_space: 12_300_000_000,
+  start_at_login: false,
   list_nearby_peers: empty ? [] : [
     { peer: 'p2', seq: 1, expires_at: now + 99, name: 'Work laptop', handle: null, addresses: [] },
     { peer: 'p9', seq: 1, expires_at: now + 99, name: 'Living room PC', handle: null, addresses: [] },
@@ -86,10 +87,10 @@ const data: Record<string, unknown> = {
       peer_name: i % 2 ? 'Maya' : 'Work laptop', files: [file(0, `Scan ${i + 1}.pdf`, 900_000, 900_000)] })),
   ],
   get_config: {
-    node: { display_name: 'Ali’s iPhone', download_dir: null, max_inflight: 0, max_sessions_per_peer: 1 },
-    transports: { tcp: true, tcp_bind: '', quic: true, quic_bind: '', relay: true, webrtc: true },
-    discovery: { lan: true, rendezvous: true, rendezvous_servers: ['wss://fs.myc.li'], mainline: true, kad: false, nostr: true, nostr_relays: [] },
-    relay: { serve: 'off' },
+    node: { display_name: 'Ali’s iPhone', download_dir: null, max_inflight: 0, max_sessions_per_peer: 1, compress: true, groups: true, pause_on_metered: true, metered: 'auto', upload_limit: null, download_limit: null },
+    transports: { tcp: true, tcp_bind: '', quic: true, quic_bind: '', relay: true, webrtc: true, stun_servers: ['fs.myc.li:3478', 'stun.l.google.com:19302', 'stun.cloudflare.com:3478'] },
+    discovery: { discoverable: false, lan: true, rendezvous: true, rendezvous_servers: ['wss://fs.myc.li'], mainline: true, kad: true, nostr: true, nostr_relays: [] },
+    relay: { serve: 'off', policy: { access: 'pass' } },
     gui: { notify_offers: true, notify_completions: true },
   },
   create_code: { code: '42-orbit-maple', qr_uri: 'fileshare://x', qr_svg: '<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="#000"/></svg>' },
@@ -100,6 +101,7 @@ const data: Record<string, unknown> = {
   'plugin:dialog|open': ['/Users/ali/Pictures/Holiday/IMG_2041.jpg', 'file:///private/var/mobile/tmp/My%20Notes.txt'],
 };
 
+const blocked: { to: string; name: string | null }[] = [];
 const who = { people: empty ? [] : [['p1', 'p2']], accept: ['p1', 'p2'] };
 
 let groups: Group[] = empty ? [] : [
@@ -158,9 +160,10 @@ const modules = [
     from: 'https://github.com/someone/metadata', newer: '1.2.0',
     helper: { says: 'Reads raw photos with a program of its own.', script: '/home/ali/.local/share/fileshare/modules/metadata/setup.sh', installed: true, busy: false, note: null },
   }, {}),
-  module({ id: 'zstd', type: 'change', name: 'Compression', description: 'Sends less of files that get smaller by it, with zstd.', capabilities: ['pack'], built_in: true }, {}),
-  module({ id: 'tcp', type: 'transport', name: 'TCP', description: 'Direct connections.', capabilities: ['connect'], built_in: true }, {}),
-  module({ id: 'nostr', type: 'discovery', name: 'Nostr', description: 'Finds devices through Nostr relays.', capabilities: ['discover'], built_in: true, on: false }, {}),
+  module({ id: 'zstd', type: 'change', name: 'Compression', description: 'Sends less of files that get smaller by it, with zstd.', capabilities: ['pack'], built_in: true, setting: 'node.compress' }, {}),
+  module({ id: 'tcp', type: 'transport', name: 'TCP', description: 'Direct connections.', capabilities: ['connect'], built_in: true, setting: 'transports.tcp' }, {}),
+  module({ id: 'nostr', type: 'discovery', name: 'Nostr', description: 'Finds devices through Nostr relays.', capabilities: ['discover'], built_in: true, setting: 'discovery.nostr' }, {}),
+  module({ id: 'groups', type: 'service', name: 'Groups', description: 'Send to several people at once.', capabilities: ['methods'], built_in: true, setting: 'node.groups' }, {}),
 ];
 const says = (name: string, says: string) => ({ name, says });
 
@@ -187,8 +190,15 @@ let cb = 0;
         }));
       }
       if (method.startsWith('people.')) {
-        const { ways, way } = args?.params as { ways?: string[]; way?: string };
+        const { ways, way } = (args?.params ?? {}) as { ways?: string[]; way?: string };
         const own = ways ?? [way!];
+        if (method === 'people.blocked') return [...blocked];
+        if (method === 'people.block') {
+          const { blocked: on } = args!.params as { blocked: boolean };
+          if (on) blocked.push({ to: way!, name: way!.includes('://') ? 'Deniz' : null });
+          else blocked.splice(blocked.findIndex((b) => b.to === way), 1);
+          return true;
+        }
         const others = who.people.map((p) => p.filter((w) => !own.includes(w))).filter((p) => p.length > 0);
         if (method !== 'people.accept') who.people = [own, ...others];
         else {
@@ -285,6 +295,14 @@ let cb = 0;
     const one = (data.list_transfers as ReturnType<typeof transfer>[]).find((t) => t.id === args?.id);
     if (cmd === 'browse_transfer') return browse(one!, args!.folder, args!.from, args!.most);
     if (cmd === 'cancel_transfer') one!.status = { state: 'cancelled', by_local: true, reason: '' } as never;
+    if (cmd === 'set_config') {
+      const { key, value } = args as { key: string; value: unknown };
+      const [section, name] = key.split('.');
+      (data.get_config as Record<string, Record<string, unknown>>)[section][name] = value;
+      for (const m of modules) if (m.setting === key) m.on = !!value;
+      return structuredClone(data.get_config);
+    }
+    if (cmd === 'start_at_login') return (data.start_at_login = args?.on ?? data.start_at_login);
     if (cmd in data) return structuredClone(data[cmd]);
     return null;
   },

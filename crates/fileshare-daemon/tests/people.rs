@@ -120,6 +120,8 @@ impl Device {
             rendezvous_servers = [{server:?}]
             [transports]
             webrtc = false
+            quic = false
+            ice = false
             tcp_bind = \"127.0.0.1:0\"
             [node]
             display_name = {:?}",

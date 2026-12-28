@@ -5,12 +5,12 @@
 //! enough that the router forwards the port. The default policy relays only
 //! for peers holding a pass this device issued, at a modest bandwidth cap.
 
-use super::{find::ServeStatus, norm_relay_key};
+use super::{find::ServeStatus, is_chosen};
 use crate::{
     config::{DaemonConfig, RelayServe},
     modules::discovery::LanHandle,
 };
-use fileshare_core::{id::PeerId, retry::Backoff, Identity};
+use fileshare_core::{engine::Node, id::PeerId, retry::Backoff, Identity};
 use fileshare_rendezvous::{
     pool::RelayPool,
     proto::{Limits, RelayAccess},
@@ -46,13 +46,6 @@ fn hub_config(cfg: &DaemonConfig, me: &Identity) -> Result<HubConfig, String> {
         dir: Some(cfg.resolve_dirs().0),
         ..HubConfig::default()
     })
-}
-
-/// Whether that server is from the settings.
-fn is_chosen(cfg: &DaemonConfig, url: &str) -> bool {
-    let (servers, relays) = (&cfg.discovery.rendezvous_servers, &cfg.relay.use_relays);
-    let mut all = servers.iter().chain(relays);
-    all.any(|known| norm_relay_key(known) == norm_relay_key(url))
 }
 
 /// Where most of those who tried it reached this relay.
@@ -190,7 +183,7 @@ impl Serving {
     /// Find out where others reach it, and say so, again and again.
     pub async fn advertise(
         self,
-        mut networks: watch::Receiver<u64>,
+        node: Node,
         pool: Option<RelayPool>,
         lan: Option<LanHandle>,
         mut shut: watch::Receiver<bool>,
@@ -202,6 +195,7 @@ impl Serving {
             policy_access,
             status,
         } = self;
+        let mut networks = node.networks();
         let port = local.map(|a| a.port()).unwrap_or(0);
         #[cfg(not(feature = "discovery-lan"))]
         let _ = &lan;
@@ -253,7 +247,9 @@ impl Serving {
                 reachable = Some(true);
                 public_url.get_or_insert(format!("wss://{at}/v2/ws"));
             }
-            let advertise = cfg.relay.serve == RelayServe::On || reachable == Some(true);
+            // Nobody's sent here while that costs the user.
+            let advertise = !node.is_metered()
+                && (cfg.relay.serve == RelayServe::On || reachable == Some(true));
             #[allow(unused_mut)]
             let mut advertised = false;
             if advertise && cfg.relay.advertise {

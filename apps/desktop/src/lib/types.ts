@@ -250,8 +250,11 @@ export interface AppConfig {
     quic_bind: string;
     relay: boolean;
     webrtc: boolean;
+    stun_servers: string[];
   };
   discovery: {
+    /** People nearby who aren't contacts see this device. */
+    discoverable: boolean;
     lan: boolean;
     rendezvous: boolean;
     rendezvous_servers: string[];
@@ -262,11 +265,18 @@ export interface AppConfig {
   };
   relay?: {
     serve: 'off' | 'auto' | 'on';
+    policy: { access?: 'pass' | 'open' | 'allowlist'; [key: string]: unknown };
   };
   gui?: {
     notify_offers: boolean;
     notify_completions: boolean;
   };
+}
+
+/** Someone, or one way to them, that nothing is taken from (`people.blocked`). */
+export interface Blocked {
+  to: string;
+  name: string | null;
 }
 
 /** One of the modules FileShare is made of, or an added one, and what it shows
@@ -288,6 +298,8 @@ export interface Module {
   /** Part of FileShare: it can't be removed. */
   built_in: boolean;
   on: boolean;
+  /** What switches it on and off, if anything does. */
+  setting?: string | null;
   /** It may do whatever a module can. This and what follows is the user's
    * choice, and not there for FileShare's own parts. */
   trusted?: boolean;
@@ -297,7 +309,9 @@ export interface Module {
   always?: boolean;
   /** Where it came from, if that's on the internet. */
   from?: string | null;
-  /** A version that wants more than this one. */
+  /** Install newer versions that want no more. */
+  update?: boolean;
+  /** A version that isn't installed by itself. */
   newer?: string | null;
   helper: ModuleHelper | null;
   view: {

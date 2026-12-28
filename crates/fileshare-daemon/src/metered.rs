@@ -5,9 +5,9 @@
 //! - Linux: NetworkManager's own verdict (it also guesses phone hotspots).
 //! - Android: `ConnectivityManager` (NetworkBridge.kt).
 //! - Windows: the cost of a connection's profile.
-//! - iOS: the app reports `NWPath.isExpensive || isConstrained` through
-//!   [`set_platform_metered`] and [`set_unmetered`].
-//! - Elsewhere (macOS): unknown; `node.metered = "always"` forces it.
+//! - macOS, iOS: what Network.framework calls expensive (mobile data, a
+//!   phone's hotspot) or constrained (Low Data Mode).
+//! - Elsewhere: unknown; `node.metered = "always"` forces it.
 //!
 //! The same is asked of each network next to that one ([`interfaces`]). One
 //! the system says nothing about isn't metered, except on phones, where
@@ -16,10 +16,6 @@
 
 use fileshare_core::interface::Interface;
 use serde::{Deserialize, Serialize};
-use std::sync::{
-    atomic::{AtomicU8, Ordering},
-    Mutex,
-};
 
 /// What the user said about the network (`node.metered`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,53 +30,18 @@ pub enum MeteredMode {
     Never,
 }
 
-const UNKNOWN: u8 = 0;
-const NO: u8 = 1;
-const YES: u8 = 2;
-
-static PLATFORM: AtomicU8 = AtomicU8::new(UNKNOWN);
-
-/// For platforms where the app, not the daemon, can see the network (iOS).
-pub fn set_platform_metered(metered: Option<bool>) {
-    let v = match metered {
-        None => UNKNOWN,
-        Some(false) => NO,
-        Some(true) => YES,
-    };
-    PLATFORM.store(v, Ordering::Relaxed);
-}
-
-/// The interfaces that aren't metered, on iOS.
-static UNMETERED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// Like [`set_platform_metered`], for each network: the names of the
-/// interfaces of those that aren't.
-pub fn set_unmetered(names: Vec<String>) {
-    *UNMETERED.lock().unwrap() = names;
-}
-
 /// The effective answer for `mode`; an unknown network counts as unmetered.
+/// Blocking (D-Bus, JNI): call from a blocking task.
 pub fn is_metered(mode: MeteredMode) -> bool {
     match mode {
         MeteredMode::Always => true,
         MeteredMode::Never => false,
-        MeteredMode::Auto => detect().unwrap_or(false),
+        MeteredMode::Auto => os::detect().unwrap_or(false),
     }
-}
-
-/// The system's view, if it has one. Blocking (D-Bus, JNI): call from a
-/// blocking task.
-pub fn detect() -> Option<bool> {
-    match PLATFORM.load(Ordering::Relaxed) {
-        NO => return Some(false),
-        YES => return Some(true),
-        _ => {}
-    }
-    os::detect()
 }
 
 /// The networks a transfer can use side by side, and which are metered.
-/// Blocking, like [`detect`].
+/// Blocking, like [`is_metered`].
 pub fn interfaces() -> Vec<Interface> {
     let mut all = fileshare_core::interface::interfaces();
     if all.len() > 1 {
@@ -272,7 +233,119 @@ mod os {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+#[cfg(target_vendor = "apple")]
+mod os {
+    use block2::{Block, RcBlock};
+    use dispatch2::DispatchQueue;
+    use fileshare_core::interface::Interface;
+    use std::{
+        collections::HashMap,
+        ffi::{c_char, c_void, CStr},
+        sync::{Condvar, Mutex, Once},
+        time::Duration,
+    };
+
+    type Object = *mut c_void;
+
+    // <Network/path_monitor.h>, <Network/path.h>, <Network/interface.h>
+    #[link(name = "Network", kind = "framework")]
+    extern "C" {
+        fn nw_path_monitor_create() -> Object;
+        fn nw_path_monitor_create_with_type(kind: u32) -> Object;
+        fn nw_path_monitor_set_queue(monitor: Object, queue: &DispatchQueue);
+        fn nw_path_monitor_set_update_handler(monitor: Object, heard: &Block<dyn Fn(Object)>);
+        fn nw_path_monitor_start(monitor: Object);
+        fn nw_path_get_status(path: Object) -> u32;
+        fn nw_path_is_expensive(path: Object) -> bool;
+        fn nw_path_is_constrained(path: Object) -> bool;
+        fn nw_path_enumerate_interfaces(path: Object, each: &Block<dyn Fn(Object) -> u8>);
+        fn nw_interface_get_name(interface: Object) -> *const c_char;
+    }
+
+    const SATISFIED: u32 = 1;
+    /// Other, Wi-Fi, mobile data and cable. What's asked without any of these
+    /// is only about the network the system prefers.
+    const KINDS: [u32; 4] = [0, 1, 2, 3];
+
+    /// Whether it's metered, if there's one, and its interfaces.
+    type Network = (Option<bool>, Vec<String>);
+    static HEARD: Mutex<Option<HashMap<Option<u32>, Network>>> = Mutex::new(None);
+    static FIRST: Condvar = Condvar::new();
+
+    /// The system says so whenever something changes, from now on.
+    fn listen() {
+        let queue = DispatchQueue::new("io.fileshare.network-cost", None);
+        for kind in std::iter::once(None).chain(KINDS.map(Some)) {
+            let heard = RcBlock::new(move |path: Object| {
+                // SAFETY: it's a path until this returns.
+                let network = unsafe { read(path) };
+                let mut all = HEARD.lock().unwrap();
+                all.get_or_insert_default().insert(kind, network);
+                FIRST.notify_all();
+            });
+            // SAFETY: as those functions are described. The monitor keeps the
+            // queue and the block, and is never let go of.
+            unsafe {
+                let monitor = match kind {
+                    None => nw_path_monitor_create(),
+                    Some(kind) => nw_path_monitor_create_with_type(kind),
+                };
+                nw_path_monitor_set_queue(monitor, &queue);
+                nw_path_monitor_set_update_handler(monitor, &heard);
+                nw_path_monitor_start(monitor);
+            }
+        }
+    }
+
+    unsafe fn read(path: Object) -> Network {
+        let there = nw_path_get_status(path) == SATISFIED;
+        let metered = nw_path_is_expensive(path) || nw_path_is_constrained(path);
+        let names = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let all = names.clone();
+        let each = RcBlock::new(move |interface: Object| {
+            let name = CStr::from_ptr(nw_interface_get_name(interface));
+            all.borrow_mut().push(name.to_string_lossy().into_owned());
+            1 // On to the next one.
+        });
+        nw_path_enumerate_interfaces(path, &each);
+        (there.then_some(metered), names.take())
+    }
+
+    pub fn detect() -> Option<bool> {
+        static LISTEN: Once = Once::new();
+        LISTEN.call_once(listen);
+        let all = HEARD.lock().unwrap();
+        let none = |all: &mut Option<HashMap<_, Network>>| {
+            !all.as_ref().is_some_and(|all| all.contains_key(&None))
+        };
+        let wait = FIRST.wait_timeout_while(all, Duration::from_secs(1), none);
+        wait.unwrap().0.as_ref()?.get(&None)?.0
+    }
+
+    pub fn ask_about(all: &mut [Interface]) {
+        let heard = HEARD.lock().unwrap();
+        let heard = heard.iter().flatten().filter(|(kind, _)| kind.is_some());
+        let heard: Vec<_> = heard.map(|(_, network)| network).collect();
+        let named = |metered| {
+            let those = heard.iter().filter(move |n| n.0 == Some(metered));
+            those.flat_map(|n| n.1.iter().map(String::as_str))
+        };
+        if cfg!(target_os = "ios") {
+            super::only_free(all, named(false));
+        } else {
+            for i in all {
+                i.metered = named(true).any(|name| name == i.name);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    windows,
+    target_vendor = "apple"
+)))]
 mod os {
     use fileshare_core::interface::Interface;
 
@@ -280,17 +353,11 @@ mod os {
         None
     }
 
-    pub fn ask_about(_all: &mut [Interface]) {
-        #[cfg(target_os = "ios")]
-        super::only_free(
-            _all,
-            super::UNMETERED.lock().unwrap().iter().map(String::as_str),
-        );
-    }
+    pub fn ask_about(_: &mut [Interface]) {}
 }
 
 /// All but the interfaces with these names are metered.
-#[cfg(any(target_os = "android", target_os = "ios", test))]
+#[cfg(any(target_os = "android", target_vendor = "apple", test))]
 fn only_free<'a>(all: &mut [Interface], names: impl Iterator<Item = &'a str>) {
     let names: Vec<&str> = names.collect();
     for i in all {
@@ -301,18 +368,6 @@ fn only_free<'a>(all: &mut [Interface], names: impl Iterator<Item = &'a str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn modes_and_platform_override() {
-        assert!(is_metered(MeteredMode::Always));
-        assert!(!is_metered(MeteredMode::Never));
-        set_platform_metered(Some(true));
-        assert_eq!(detect(), Some(true));
-        assert!(is_metered(MeteredMode::Auto));
-        set_platform_metered(Some(false));
-        assert!(!is_metered(MeteredMode::Auto));
-        set_platform_metered(None);
-    }
 
     /// On phones, what the system says nothing about may be mobile data.
     #[test]
@@ -332,12 +387,13 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod live {
-    /// Prints what NetworkManager says here (no assertion: CI has no NM).
+    /// Prints what the system says here (no assertion: CI has no
+    /// NetworkManager).
     #[test]
-    fn ask_network_manager() {
-        eprintln!("NetworkManager metered verdict: {:?}", super::os::detect());
+    fn ask_the_system() {
+        eprintln!("metered: {:?}", super::os::detect());
         eprintln!("networks: {:#?}", super::interfaces());
     }
 }

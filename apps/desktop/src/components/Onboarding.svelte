@@ -2,10 +2,12 @@
   import { onDestroy, onMount, tick } from 'svelte';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
-  import { api, askToNotify, baseName, isMobile, isWeb, mayNotify, pickDestinationFolder } from '../lib/api';
+  import { api, askToNotify, baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
   import { steady } from '../lib/page';
-  import { onboardingSteps, serverState, type ServerState, type Step } from '../lib/onboarding';
-  import type { GuiStatus, RelayInfo } from '../lib/types';
+  import Toggle from './Toggle.svelte';
+  import { serverState, type ServerState, type Step } from '../lib/onboarding';
+  import { passesOn, passOn } from '../lib/relay';
+  import type { AppConfig, GuiStatus, RelayInfo } from '../lib/types';
 
   export let status: GuiStatus | null;
   export let onStatusChanged: () => Promise<void>;
@@ -13,7 +15,7 @@
   /** Setup is over; `add` opens the Add sheet on the given page. */
   export let onFinish: (add: 'mycode' | 'enter' | 'nearby' | null) => void;
 
-  let steps: Step[] = [];
+  export let steps: Step[];
   export let index = 0;
   $: step = steps[index];
 
@@ -23,15 +25,6 @@
     if (box && !box.contains(document.activeElement)) box.querySelector<HTMLElement>('h1')?.focus();
   };
   $: void (step, tick().then(hold));
-
-  onMount(async () => {
-    const notifications = (await mayNotify().catch(() => 'no')) === 'ask';
-    steps = onboardingSteps({
-      web: isWeb,
-      mobile: isMobile,
-      notifications,
-    });
-  });
 
   /** On from `from`, unless that's over already. */
   function next(from = step) {
@@ -69,6 +62,22 @@
       await onStatusChanged();
     } catch (e) {
       onNotify('error', `Could not change the folder: ${String(e)}`);
+    }
+  }
+
+  // What this computer does while the app is closed.
+  let cfg: AppConfig | null = null;
+  let atLogin: boolean | null = null;
+  onMount(() => {
+    if (!steps.includes('computer')) return;
+    api.getConfig().then((is) => (cfg = is), () => {});
+    api.startAtLogin().then((is) => (atLogin = is), () => {});
+  });
+  async function change(how: () => Promise<unknown>) {
+    try {
+      await how();
+    } catch (e) {
+      onNotify('error', String(e));
     }
   }
 
@@ -156,6 +165,27 @@
         </button>
       </div>
       <button type="button" class="btn primary block" onclick={() => next()}>Continue</button>
+    {:else if step === 'computer'}
+      <div class="hero"><Icon name="plug" size={34} /></div>
+      <h1 tabindex="-1">In the background</h1>
+      <p class="lead">What this computer may do while you aren't looking at FileShare. You can change it in Settings.</p>
+      <div class="group">
+        {#if atLogin !== null}
+          <Toggle title="Start at login" on={atLogin} onSet={(on) => change(async () => (atLogin = await api.startAtLogin(on)))}>
+            So that files arrive without opening FileShare first.
+          </Toggle>
+        {/if}
+        {#if cfg?.relay}
+          <Toggle
+            title="Pass on other people's transfers"
+            on={passesOn(cfg) !== ''}
+            onSet={(on) => change(async () => (cfg = await passOn(cfg!, on ? 'open' : '')))}
+          >
+            When they can't connect directly. They're encrypted, take at most 2 MB/s, and never mobile data.
+          </Toggle>
+        {/if}
+      </div>
+      <button type="button" class="btn primary block" onclick={() => next()}>{steps.length > 1 ? 'Continue' : 'Done'}</button>
     {:else if step === 'connection'}
       <div class="hero"><Icon name="wifi" size={34} /></div>
       <h1 tabindex="-1">Checking your connection</h1>
@@ -184,7 +214,7 @@
           </span>
           <span class="cell-main">
             <span class="cell-title">Local network</span>
-            <span class="cell-sub">{lan ? 'Finds devices with FileShare on this network.' : 'Off. Turn it on in Settings → Advanced.'}</span>
+            <span class="cell-sub">{lan ? 'Finds devices with FileShare on this network.' : 'Off. Turn it on in Settings, under Modules.'}</span>
           </span>
         </div>
         {#if !isMobile && status}

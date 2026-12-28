@@ -62,6 +62,7 @@ core-foundation-sys = "0.8"
 jni = "0.21"
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 
 [dev-dependencies]

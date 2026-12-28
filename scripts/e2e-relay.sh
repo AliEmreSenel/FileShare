@@ -22,6 +22,8 @@ T
 for n in a b; do cat > $n/config.toml <<T
 [transports]
 tcp = false
+quic = false
+ice = false
 relay = true
 [discovery]
 lan = false

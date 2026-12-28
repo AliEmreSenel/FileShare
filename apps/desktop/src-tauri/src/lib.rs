@@ -87,6 +87,9 @@ fn handle_incoming_urls(app: &tauri::AppHandle, service: &BackendService, urls: 
     focus_main_window(app);
 }
 
+/// Started with the computer: only the tray icon shows.
+const HIDDEN: &str = "--hidden";
+
 /// What came while FileShare was still starting. A Mac hands over the files the
 /// app is opened with before anything of it runs.
 static EARLY: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -376,9 +379,10 @@ fn watch_daemon(
 }
 
 /// When the app runs the daemon itself, closing the window must not stop
-/// transfers: hide it to the tray instead. Quit from the tray menu.
+/// transfers, and one that starts with the computer is meant to stay: hide it to
+/// the tray instead. Quit from the tray menu.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn close_to_tray(app: &tauri::AppHandle) {
+fn close_to_tray(app: &tauri::AppHandle, mode: BackendMode) {
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
@@ -387,6 +391,10 @@ fn close_to_tray(app: &tauri::AppHandle) {
     let app = app.clone();
     win.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            use tauri_plugin_autostart::ManagerExt;
+            if mode == BackendMode::Daemon && !app.autolaunch().is_enabled().unwrap_or(false) {
+                return;
+            }
             api.prevent_close();
             let _ = w.hide();
             if !told.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -444,6 +452,14 @@ pub fn run() {
 
     // For lib/api.ts. A browser's name says less, and not always the truth.
     let os = format!("window.__FILESHARE_OS__ = {:?};", std::env::consts::OS);
+    #[allow(unused_mut)]
+    let mut context = tauri::generate_context!();
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if std::env::args().any(|a| a == HIDDEN) {
+        for window in &mut context.config_mut().app.windows {
+            window.visible = false;
+        }
+    }
     let mut builder = tauri::Builder::default()
         .append_invoke_initialization_script(os)
         .plugin(tauri_plugin_dialog::init())
@@ -453,9 +469,13 @@ pub fn run() {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            // The first argument is the executable.
-            incoming_urls(app, args.into_iter().skip(1).collect());
+            if !args.iter().any(|a| a == HIDDEN) {
+                // The first argument is the executable.
+                incoming_urls(app, args.into_iter().skip(1).collect());
+            }
         }));
+        let at_login = tauri_plugin_autostart::Builder::new().arg(HIDDEN);
+        builder = builder.plugin(at_login.build());
     }
 
     builder
@@ -542,8 +562,9 @@ pub fn run() {
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             {
                 // Without a tray icon a hidden window could never be quit.
-                if connected.mode == BackendMode::Embedded && tray_status.is_some() {
-                    close_to_tray(app.handle());
+                match tray_status.is_some() {
+                    true => close_to_tray(app.handle(), connected.mode),
+                    false => focus_main_window(app.handle()),
                 }
                 watch_daemon(app.handle().clone(), service.clone(), tray_status.clone());
             }
@@ -573,8 +594,9 @@ pub fn run() {
             commands::pick_in_place,
             commands::take_dropped,
             commands::claim_picked,
+            commands::start_at_login,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building FileShare")
         .run(|app, event| {
             // macOS: files dropped on the dock icon or opened with FileShare.

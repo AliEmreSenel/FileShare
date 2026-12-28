@@ -1,17 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { ONBOARDED_KEY, onboardingSteps, serverState, SERVER_WAIT_MS, shouldOnboard } from './onboarding';
+import { allSteps, ONBOARDED, ONBOARDED_KEY, onboardingSteps, serverState, SERVER_WAIT_MS } from './onboarding';
 import type { RelayInfo } from './types';
-
-function memory(initial: Record<string, string> = {}) {
-  const data = { ...initial };
-  return {
-    data,
-    getItem: (k: string) => data[k] ?? null,
-    setItem: (k: string, v: string) => {
-      data[k] = v;
-    },
-  };
-}
 
 function relay(over: Partial<RelayInfo>): RelayInfo {
   return {
@@ -27,46 +16,27 @@ function relay(over: Partial<RelayInfo>): RelayInfo {
   };
 }
 
-describe('shouldOnboard', () => {
-  it('shows on a fresh install', () => {
-    expect(shouldOnboard(memory(), { contacts: 0, transfers: 0 })).toBe(true);
-  });
-
-  it('never shows once done', () => {
-    expect(shouldOnboard(memory({ [ONBOARDED_KEY]: '1' }), { contacts: 0, transfers: 0 })).toBe(false);
-  });
-
-  it('marks people who already use the app as done', () => {
-    const s = memory();
-    expect(shouldOnboard(s, { contacts: 2, transfers: 0 })).toBe(false);
-    expect(s.data[ONBOARDED_KEY]).toBe('1');
-    expect(shouldOnboard(s, { contacts: 0, transfers: 0 })).toBe(false);
-    expect(shouldOnboard(memory(), { contacts: 0, transfers: 1 })).toBe(false);
-  });
-});
+const computer = { web: false, mobile: false, notifications: true };
+const phone = { web: false, mobile: true, notifications: true };
 
 describe('onboardingSteps', () => {
   it('asks a computer everything', () => {
-    expect(onboardingSteps({ web: false, mobile: false, notifications: true })).toEqual([
-      'welcome',
-      'files',
-      'connection',
-      'notifications',
-      'people',
-    ]);
+    expect(allSteps(computer)).toEqual(['welcome', 'files', 'computer', 'connection', 'notifications', 'people']);
   });
 
-  it('skips the download folder on phones and the connection check in browsers', () => {
-    expect(onboardingSteps({ web: false, mobile: true, notifications: true })).toEqual([
-      'welcome',
-      'connection',
-      'notifications',
-      'people',
-    ]);
-    expect(onboardingSteps({ web: true, mobile: false, notifications: false })).toEqual([
-      'welcome',
-      'people',
-    ]);
+  it('asks phones and browsers only what they can choose', () => {
+    expect(allSteps(phone)).toEqual(['welcome', 'connection', 'notifications', 'people']);
+    expect(allSteps({ web: true, mobile: false, notifications: false })).toEqual(['welcome', 'people']);
+  });
+
+  it('asks everything once, and those who had it before what is new', () => {
+    const asks = (done: string | null, contacts: number, env = computer) =>
+      onboardingSteps({ getItem: (key) => (key === ONBOARDED_KEY ? done : null) }, { contacts, transfers: 0 }, env);
+    expect(asks(null, 0)).toEqual(allSteps(computer));
+    expect(asks(null, 2)).toEqual(['computer']);
+    expect(asks('1', 0)).toEqual(['computer']);
+    expect(asks('1', 0, phone)).toEqual([]);
+    expect(asks(ONBOARDED, 0)).toEqual([]);
   });
 });
 

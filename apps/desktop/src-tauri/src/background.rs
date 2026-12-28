@@ -224,34 +224,6 @@ pub extern "system" fn Java_io_fileshare_desktop_BackgroundBridge_waitingForWifi
     tracker().lock().unwrap().for_wifi.len() as i32
 }
 
-/// Called by the iOS shell when the network path changes: 1 metered
-/// (`NWPath.isExpensive` or `isConstrained`), 0 not, -1 unknown/offline.
-/// The daemon's watcher picks it up within a few seconds.
-#[cfg(target_os = "ios")]
-#[no_mangle]
-pub extern "C" fn fileshare_set_network_metered(state: i32) {
-    fileshare_daemon::metered::set_platform_metered(match state {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    });
-}
-
-/// Called by the iOS shell with the interfaces of the networks that aren't
-/// metered, separated by commas, whenever they change.
-///
-/// # Safety
-/// `names` is null or a C string, valid during the call.
-#[cfg(target_os = "ios")]
-#[no_mangle]
-pub unsafe extern "C" fn fileshare_set_unmetered(names: *const std::ffi::c_char) {
-    if names.is_null() {
-        return;
-    }
-    let names = std::ffi::CStr::from_ptr(names).to_string_lossy();
-    fileshare_daemon::metered::set_unmetered(names.split(',').map(Into::into).collect());
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -52,8 +52,8 @@ The built-in ones are in `crates/fileshare-daemon/src/modules/`, listed in
 | --- | --- | --- | --- | --- | --- |
 | `bluetooth` | Bluetooth | transfer | send, receive, connect, discover | `bluetooth.receive`, `discovery.bluetooth` | yes, but receiving |
 | `tcp` | TCP | transport | connect | `transports.tcp` | yes |
-| `quic` | QUIC | transport | connect | `transports.quic` | no |
-| `ice` | ICE, through home routers; needs QUIC | transport | connect | `transports.ice` | no |
+| `quic` | QUIC | transport | connect | `transports.quic` | yes |
+| `ice` | ICE, through home routers; needs QUIC | transport | connect | `transports.ice` | yes |
 | `webrtc` | WebRTC, for browsers | transport | connect | `transports.webrtc` | yes |
 | `rendezvous` | Rendezvous servers | discovery | discover, connect | `discovery.rendezvous` | yes |
 | `lan` | Local network | discovery | discover | `discovery.lan` | yes |
@@ -86,7 +86,8 @@ fsh module folders ID [FOLDER...]  # which it may use
 fsh module trust ID on|off         # let it do anything
 fsh module always ID on|off        # change all files, or only when picked
 fsh module helper ID on|off        # set up or remove its part outside FileShare
-fsh module update [ID]             # look for a newer version now
+fsh module update [ID]             # look for a newer version now, and install it
+fsh module update-by-itself ID on  # from now on without being asked
 fsh module remove ID
 fsh send FILE --to ID://...
 fsh send FILE --to SOMEONE --with ID --without ID
@@ -100,9 +101,10 @@ you trust as you'd trust any program you install. What newer versions want is
 allowed then too.
 
 **Newer versions** of modules that came from the internet are looked for once
-a day, unless the network is metered or `modules.update` is off. One that
-wants no more than the one that's here is installed; else the module's
-settings say so. A module that's transferring files isn't replaced.
+a day, unless the network is metered or `modules.update` is off. The
+module's settings say when there's one. It's only installed without asking if
+you let that module update by itself, and it wants no more than the one that's
+here. A module that's transferring files isn't replaced.
 
 **What you allowed counts for that maker's module.** Permissions, trust and
 folders belong to a module from one place. If one with the same id comes from

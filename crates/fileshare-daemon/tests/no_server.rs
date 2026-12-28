@@ -61,6 +61,7 @@ async fn devices_and_relays_are_found_by_themselves() {
     let tmp = tempfile::tempdir().unwrap();
     let relay = "[transports]
         tcp = false
+        quic = false
         webrtc = false
         [relay]
         serve = \"on\"
@@ -69,8 +70,7 @@ async fn devices_and_relays_are_found_by_themselves() {
         access = \"open\"";
     let alone = "[transports]
         tcp = false
-        [relay]
-        find_relays = true";
+        quic = false";
     let relay = device(tmp.path(), "relay", dht(0), relay).await;
     let from = device(tmp.path(), "from", dht(1), alone).await;
     let to = device(tmp.path(), "to", dht(2), alone).await;

@@ -19,7 +19,7 @@
   import ActivitySheet from './components/ActivitySheet.svelte';
   import ToastStack from './components/ToastStack.svelte';
   import Onboarding from './components/Onboarding.svelte';
-  import { ONBOARDED_KEY, shouldOnboard } from './lib/onboarding';
+  import { allSteps, ONBOARDED, ONBOARDED_KEY, onboardingSteps, type Step } from './lib/onboarding';
   import ModuleActions from './components/ModuleActions.svelte';
   import { again, slowed, Transfers } from './lib/live';
   import { backCloses, steady } from './lib/page';
@@ -30,6 +30,8 @@
     api,
     baseName,
     canPickFolder,
+    isMobile,
+    isWeb,
     listenBackendEvents,
     listenConnection,
     listenDeepLinks,
@@ -37,6 +39,7 @@
     listenDragDrop,
     listenTraySend,
     listenOpenOffer,
+    mayNotify,
     pickFilesOrFolders,
   } from './lib/api';
   import type {
@@ -103,9 +106,10 @@
     | { kind: 'cancel'; id: string }
     | null = null;
 
-  let onboarding = false;
+  /** The pages of the setup that are shown now. */
+  let onboarding: Step[] = [];
   /** What's wrong is more important. */
-  $: setup = onboarding && !connection;
+  $: setup = onboarding.length > 0 && !connection;
   $: trouble = !connection ? null : typeof connection === 'object' ? connection.stopped : TROUBLE[connection];
   const TROUBLE = {
     lost: "Lost the connection to FileShare's background service. Reconnecting…",
@@ -136,13 +140,19 @@
     }
   }
 
+  const setupFor = async () => ({
+    web: isWeb,
+    mobile: isMobile,
+    notifications: (await mayNotify().catch(() => 'no')) === 'ask',
+  });
+
   function finishOnboarding(add: 'mycode' | 'enter' | 'nearby' | null) {
     try {
-      localStorage.setItem(ONBOARDED_KEY, '1');
+      localStorage.setItem(ONBOARDED_KEY, ONBOARDED);
     } catch {
       // Private browsing: it shows again next time, nothing worse.
     }
-    onboarding = false;
+    onboarding = [];
     step = 0;
     if (add) sheet = { kind: 'add', start: add };
   }
@@ -551,7 +561,7 @@
   /** What they offer is declined with that. */
   async function block(peer: string, name: string) {
     await act(async () => {
-      await api.blockPeer(peer, true);
+      await api.peopleBlock(peer, true);
       sheet = null;
       notify('info', `Blocked ${name}. Unblock in Settings.`);
     });
@@ -645,13 +655,13 @@
     const before = sheet?.kind === 'send' ? sheet : unsent;
     const all = { ...before, paths: [...new Set([...(before?.paths ?? []), ...paths])], to: to ?? before?.to ?? null };
     // First the setup, the incoming offer, or whom to add or to make a group of.
-    if (onboarding || away || sheet?.kind === 'offer' || unfinished()) unsent = all;
+    if (onboarding.length > 0 || away || sheet?.kind === 'offer' || unfinished()) unsent = all;
     else sheet = { ...all, kind: 'send' };
   }
 
   /** What to send, once nothing else is open. */
   let unsent: Unsent | null = null;
-  $: if (sheet === null && !onboarding && !away && unsent) {
+  $: if (sheet === null && onboarding.length === 0 && !away && unsent) {
     sheet = { ...unsent, kind: 'send' };
     unsent = null;
   }
@@ -675,9 +685,10 @@
     unsubs.push(await listenBackendEvents(onEvent));
     await loadAll();
     try {
-      onboarding = !!status && shouldOnboard(localStorage, { contacts: people.length, transfers: held.all.length });
+      const used = { contacts: people.length, transfers: held.all.length };
+      if (status) onboarding = onboardingSteps(localStorage, used, await setupFor());
     } catch {
-      onboarding = false;
+      // Without a place to note that it was shown it would be every time.
     }
 
     unsubs.push(await listenDeepLinks(openLinks));
@@ -971,7 +982,7 @@
     self={status?.peer_id ?? null}
     onAdded={loadPeers}
     start={sheet.start ?? 'menu'}
-    onGroup={people.length > 0 ? () => (sheet = { kind: 'group', to: null }) : null}
+    onGroup={people.length > 0 && $modules.some((m) => m.id === 'groups' && m.on) ? () => (sheet = { kind: 'group', to: null }) : null}
     onNotify={notify}
     onClose={() => (sheet = null)}
   />
@@ -1005,7 +1016,7 @@
     onOpenRelays={() => (sheet = { kind: 'relays' })}
     onRunSetup={() => {
       sheet = null;
-      onboarding = true;
+      void setupFor().then((env) => (onboarding = allSteps(env)));
     }}
     onNotify={notify}
     onClose={() => (sheet = null)}
@@ -1065,6 +1076,7 @@
 
 {#if setup}
   <Onboarding
+    steps={onboarding}
     bind:index={step}
     {status}
     onStatusChanged={async () => {

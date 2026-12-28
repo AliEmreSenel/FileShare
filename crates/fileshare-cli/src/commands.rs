@@ -452,6 +452,9 @@ pub enum ModuleSub {
     /// Whether a module that changes files does so with all you send and
     /// receive, or only when it's picked (`fsh send --with`).
     Always { id: String, on: Switch },
+    /// Whether newer versions of a module are installed by themselves, if they
+    /// want no more than the one that's here.
+    UpdateByItself { id: String, on: Switch },
     /// Set up a module's helper, the part of it that runs outside FileShare
     /// as administrator, or remove it.
     Helper { id: String, on: Switch },
@@ -1146,6 +1149,10 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
         }
         ModuleSub::Always { id, on } => {
             let what = serde_json::json!({ "id": id, "always": on == Switch::On });
+            call("module.choose", what).await?;
+        }
+        ModuleSub::UpdateByItself { id, on } => {
+            let what = serde_json::json!({ "id": id, "update": on == Switch::On });
             call("module.choose", what).await?;
         }
         ModuleSub::Helper { id, on } => {

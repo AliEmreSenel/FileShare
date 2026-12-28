@@ -36,8 +36,8 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-/// Serving as a relay for others (`relay.serve`), using other people's
-/// (`relay.find_relays`), and `relay.*`.
+/// Serving as a relay for others (`relay.serve`), using other people's, and
+/// `relay.*`.
 pub struct Relay;
 
 #[async_trait]
@@ -70,7 +70,7 @@ impl Module for Relay {
         #[cfg(not(target_os = "wasi"))]
         if let Some(serving) = serving {
             let (pool, lan) = (pool.clone(), lan.clone());
-            setup.run(move |node, shut| serving.advertise(node.networks(), pool, lan, shut));
+            setup.run(move |node, shut| serving.advertise(node, pool, lan, shut));
         }
         let methods = RelayMethods {
             cfg: cfg.clone(),
@@ -135,6 +135,13 @@ fn norm_relay_key(raw: &str) -> String {
     let there = fileshare_rendezvous::pool::only_host(base);
     let there = there.unwrap_or_else(|_| base.into());
     there.trim_end_matches("/v2/ws").to_string()
+}
+
+/// Whether that server is from the settings.
+fn is_chosen(cfg: &DaemonConfig, url: &str) -> bool {
+    let (servers, relays) = (&cfg.discovery.rendezvous_servers, &cfg.relay.use_relays);
+    let mut all = servers.iter().chain(relays);
+    all.any(|known| norm_relay_key(known) == norm_relay_key(url))
 }
 
 /// Take the entries for a relay out of `relay.use_relays`.

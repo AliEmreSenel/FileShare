@@ -47,8 +47,9 @@ describe('people', () => {
 
   it('tells the ways to someone apart, and which one has their name', () => {
     const other = device('k3', 'sftic4');
-    expect(wayLabel(phone, [phone, tablet])).toBe('FileShare · sftic4');
-    expect(wayLabel(phone, [phone, other])).toBe('FileShare · sftic4 (k1)');
+    expect(wayLabel(phone, [phone, ann])).toBe('FileShare · sftic4');
+    expect(wayLabel(phone, [phone, tablet])).toBe('sftic4');
+    expect(wayLabel(phone, [phone, other])).toBe('sftic4 (k1)');
     expect(nameOf([ann, phone, tablet])).toBe('k2');
     expect(nameOf([other, phone])).toBe('k1');
     expect(nameOf([ann])).toBeNull();

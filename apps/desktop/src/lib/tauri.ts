@@ -112,7 +112,6 @@ async function listenDragDrop(cb: (p: DragDrop) => void): Promise<Unlisten> {
 
 export const host: Host = {
   call: (name, args = {}) => invoke('call', { name, args }),
-  isMac: os === 'macos',
   isMobile: isIOS || os === 'android',
   // Android's file dialog can't pick a folder.
   canPickFolder: os !== 'android',
@@ -121,6 +120,7 @@ export const host: Host = {
   openPath: (id, path) => invoke('open_path', { id, path }),
   freeSpace: (path) => invoke('free_space', { path }),
   revealPath: (id, path) => invoke('reveal_path', { id, path }),
+  startAtLogin: (on) => invoke('start_at_login', { on }),
   restart: () => invoke('restart_app'),
   takeLinks: () => invoke('take_pending_deep_links'),
   takeShared: () => invoke('take_pending_share'),

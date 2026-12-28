@@ -157,7 +157,6 @@ calls! {
     update_peer(input: UpdatePeerInput);
     add_peer(peer: String, addresses: Vec<String>, name: Option<String>);
     remove_peer(peer: String);
-    block_peer(peer: String, blocked: bool);
     revoke_code(code: String);
     received_path(id: String, path: String);
     peer_sas(peer: String);
@@ -508,20 +507,11 @@ impl App {
     }
 
     /// Forget a contact, with its name, trust and settings. It shows up again
-    /// as a new device if it gets in touch; [`Self::block_peer`] stops that.
+    /// as a new device if it gets in touch; blocking it stops that.
     pub async fn remove_peer(&self, peer: String) -> Result<(), String> {
         let peer_id = parse_peer_id(&peer)?;
         self.backend
             .peers_remove(peer_id)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    /// Block or unblock a device: a blocked one can't connect or send.
-    pub async fn block_peer(&self, peer: String, blocked: bool) -> Result<(), String> {
-        let peer_id = parse_peer_id(&peer)?;
-        self.backend
-            .peers_block(peer_id, blocked)
             .await
             .map_err(|e| e.to_string())
     }
@@ -1011,16 +1001,6 @@ mod tests {
             "gone from the daemon too"
         );
         assert!(alice_svc.list_peers().await.unwrap().is_empty());
-
-        // Blocking keeps a device listed, blocked and untrusted.
-        alice_svc
-            .block_peer(bob_status.node.peer_id.to_string(), true)
-            .await
-            .unwrap();
-        let peers = alice_svc.list_peers().await.unwrap();
-        assert!(
-            peers.len() == 1 && peers[0].blocked && !peers[0].verified && !peers[0].auto_accept
-        );
 
         // Settings update works in embedded mode and updates live Node.
         let updated_cfg = alice_svc

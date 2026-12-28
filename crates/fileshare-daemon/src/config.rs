@@ -50,8 +50,7 @@ pub struct BluetoothSection {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModulesSection {
-    /// Look for newer versions once a day. Those that want nothing more than
-    /// the ones they replace are installed.
+    /// Look for newer versions once a day.
     pub update: bool,
 }
 
@@ -71,10 +70,12 @@ pub struct RelaySection {
     /// Peer relays to stay reachable through, as
     /// `ws://host:port[/v2/ws]#<relay id>` (the id pins the relay's key).
     pub use_relays: Vec<String>,
-    /// Look for relays that accept this device (open ones, or ones trusting an
-    /// issuer of our passes): in the public DHT directory, on the local
-    /// network, among those of verified contacts, and with `discovery.nostr`
-    /// on Nostr. That needs no rendezvous server.
+    /// Use other people's relays that accept this device (open ones, or ones
+    /// trusting an issuer of our passes) all the time, not only while none of
+    /// the servers and relays in these settings can be reached: whoever runs
+    /// one sees which devices use it. They're looked for in the public DHT
+    /// directory, on the local network, among those of verified contacts, and
+    /// on Nostr.
     pub find_relays: bool,
     /// Most relays to use from the directory.
     pub max_relays: usize,
@@ -114,7 +115,7 @@ impl Default for RelaySection {
             "trusted_issuers".into(),
             toml::Value::Array(vec!["self".into()]),
         );
-        policy.insert("global_bytes_per_sec".into(), toml::Value::Integer(4 << 20));
+        policy.insert("global_bytes_per_sec".into(), toml::Value::Integer(2 << 20));
         Self {
             passes: Vec::new(),
             use_relays: Vec::new(),
@@ -203,7 +204,7 @@ pub struct TransportsSection {
     pub quic_bind: String,
     pub relay: bool,
     /// NAT traversal (STUN + hole punching + optional TURN) over QUIC,
-    /// signalled through the configured rendezvous servers. Needs `quic`.
+    /// signalled through the rendezvous servers in use. Needs `quic`.
     pub ice: bool,
     /// `host:port` STUN servers used by ICE (UDP).
     pub stun_servers: Vec<String>,
@@ -229,10 +230,10 @@ impl Default for TransportsSection {
         Self {
             tcp: true,
             tcp_bind: "0.0.0.0:0".to_string(),
-            quic: false,
+            quic: true,
             quic_bind: "0.0.0.0:0".to_string(),
             relay: true,
-            ice: false,
+            ice: true,
             stun_servers: vec![
                 DEFAULT_STUN_SERVER.to_string(),
                 "stun.l.google.com:19302".to_string(),
@@ -642,7 +643,7 @@ mod tests {
         let cfg_path = dir.path().join("daemon.toml");
         let cfg = DaemonConfig::load_or_default(&cfg_path).unwrap();
         assert!(cfg.transports.tcp);
-        assert!(!cfg.transports.quic);
+        assert!(cfg.transports.quic);
 
         let shared = Arc::new(RwLock::new(cfg));
         let handler = DaemonConfigHandler::new(shared, Some(cfg_path.clone()));

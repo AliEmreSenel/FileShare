@@ -433,8 +433,8 @@ impl TransferBridge for Friends {
         self.0.finish(id, Status::Completed);
         Ok(())
     }
-    async fn reject(&self, _: TransferId) -> Result<(), IpcError> {
-        Err(IpcError::Closed)
+    async fn reject(&self, id: TransferId) -> Result<(), IpcError> {
+        self.0.cancel(id)
     }
     async fn cancel(&self, id: TransferId) -> Result<(), IpcError> {
         self.0.cancel(id)
@@ -545,11 +545,11 @@ async fn what_a_modules_contacts_send_is_taken_without_asking() {
         (ways, accepts, sure.to_vec())
     };
     let bob = is(&["x://bob"], false, &[true]);
-    let ann = is(&["x://ann", &hers], true, &[true, true]);
-    assert_eq!(everyone().await, [ann, bob.clone()]);
-    let join = ask(b, "people.join", json!({ "ways": [hers, "x://ann"] }));
-    join.await.unwrap();
     let ann = is(&[&hers, "x://ann"], true, &[true, true]);
+    assert_eq!(everyone().await, [ann, bob.clone()]);
+    let join = ask(b, "people.join", json!({ "ways": ["x://ann", hers] }));
+    join.await.unwrap();
+    let ann = is(&["x://ann", &hers], true, &[true, true]);
     assert_eq!(everyone().await, [ann, bob.clone()]);
     assert!(!asked(device).await);
 
@@ -576,5 +576,24 @@ async fn what_a_modules_contacts_send_is_taken_without_asking() {
     assert!(asked(device).await);
     accept(&hers, true).await.unwrap();
     assert!(!asked(device).await);
+
+    // What comes from who's blocked is declined, and nobody hears of it.
+    let block = |blocked: bool| {
+        let p = json!({ "way": "x://bob", "blocked": blocked });
+        ask(b, "people.block", p)
+    };
+    block(true).await.unwrap();
+    assert!(!everyone().await.iter().any(|p| p.0 == ["x://bob"]));
+    let is_blocked = ask(b, "people.blocked", json!({})).await.unwrap();
+    assert_eq!(is_blocked, json!([{ "to": "x://bob", "name": "bob" }]));
+    let files = vec![ledger::file(0, "hello.txt", 5)];
+    let id = theirs.offer("bob", None, None, files).0;
+    while theirs.owns(id) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let all = b.transfers_list().await.unwrap();
+    assert!(!all.iter().any(|t| t.id == id));
+    block(false).await.unwrap();
+    assert!(asked("bob").await);
     d.shutdown();
 }

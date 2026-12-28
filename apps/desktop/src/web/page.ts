@@ -488,8 +488,8 @@ const never = async () => () => {};
 
 export const host: Host = {
   call,
-  isMac: false,
   isMobile: matchMedia('(pointer: coarse)').matches,
+  startAtLogin: async () => null,
   canPickFolder: 'webkitdirectory' in HTMLInputElement.prototype,
   pickFilesOrFolders: pickFiles,
   pickDestinationFolder: async () => null,

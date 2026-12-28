@@ -858,6 +858,12 @@ impl Shared {
         };
         let (me, id, address) = (self.clone(), t.id, t.peer_fingerprint.clone());
         tokio::spawn(async move {
+            if me.people.blocks(&address) {
+                match host.reject(id).await {
+                    Ok(()) => return drop(host.remove(id).await),
+                    Err(e) => tracing::warn!(address, "can't decline by itself: {e}"),
+                }
+            }
             if me.people.takes(&address).await {
                 match host.accept(id, None).await {
                     Ok(()) => return,
@@ -1416,20 +1422,25 @@ impl MethodHandler for Modules {
                     trusted: Option<bool>,
                     folders: Option<Vec<PathBuf>>,
                     always: Option<bool>,
+                    update: Option<bool>,
                 }
                 let new: Choose = params(p)?;
                 if new.folders.iter().flatten().any(|f| !f.is_dir()) {
                     return Err(IpcError::InvalidParams("That isn't a folder.".into()));
                 }
-                if let (Some(always), None, None) = (new.always, new.trusted, &new.folders) {
+                let light = |c: &mut Choice| {
+                    c.always = new.always.unwrap_or(c.always);
+                    c.update = new.update.unwrap_or(c.update);
+                };
+                if new.trusted.is_none() && new.folders.is_none() {
                     // Nothing has to stop or start for that.
                     self.running(&new.id)?;
-                    self.chose(&new.id, |c| c.always = always)?;
+                    self.chose(&new.id, light)?;
                     return Ok(serde_json::Value::Null);
                 }
                 let choose = |c: &mut Choice| {
+                    light(c);
                     c.trusted = new.trusted.unwrap_or(c.trusted);
-                    c.always = new.always.unwrap_or(c.always);
                     if let Some(folders) = new.folders {
                         c.folders = folders;
                     }
@@ -1500,7 +1511,7 @@ impl MethodHandler for Modules {
                 struct Update {
                     id: String,
                 }
-                self.update(&params::<Update>(p)?.id).await?;
+                self.update(&params::<Update>(p)?.id, true).await?;
                 Ok(serde_json::Value::Null)
             }
             #[cfg(not(feature = "app-store"))]

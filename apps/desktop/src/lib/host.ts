@@ -21,7 +21,6 @@ export interface Host {
   /** Ask FileShare: a method of `App` in crates/fileshare-app. Fails with a
    * text. */
   call<T>(name: string, args?: Record<string, unknown>): Promise<T>;
-  isMac: boolean;
   /** A phone or tablet. */
   isMobile: boolean;
   canPickFolder: boolean;
@@ -38,6 +37,9 @@ export interface Host {
   freeSpace(dir: string): Promise<number | null>;
   /** Show a received file in the file manager. */
   revealPath(id: string, path: string): Promise<void>;
+  /** Whether it starts with the computer, after changing that if it's said;
+   * null where there's no such thing. */
+  startAtLogin(on?: boolean): Promise<boolean | null>;
   /** Start again, or here instead of in another tab. */
   restart(): Promise<void>;
   /** `fileshare://` links the app was opened with. */

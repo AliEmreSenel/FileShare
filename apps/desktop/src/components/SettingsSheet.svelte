@@ -5,14 +5,16 @@
   import CopyButton from './CopyButton.svelte';
   import ModuleSettings from './ModuleSettings.svelte';
   import { follow } from '../lib/page';
-  import { api, askToNotify, baseName, isMac, isMobile, isWeb, mayNotify, pickDestinationFolder } from '../lib/api';
+  import { api, askToNotify, baseName, isMobile, isWeb, mayNotify, pickDestinationFolder } from '../lib/api';
   import type { MayNotify } from '../lib/host';
-  import { modules, unnamed, waysToConnect } from '../lib/via';
+  import Toggle from './Toggle.svelte';
+  import { passesOn, passOn } from '../lib/relay';
+  import { unnamed } from '../lib/via';
   import { formatBytes, formatLimit, LIMIT_PRESETS } from '../lib/format';
   import type {
     AppConfig,
+    Blocked,
     GuiStatus,
-    PeerEntry,
     QrPayload,
   } from '../lib/types';
 
@@ -29,15 +31,17 @@
   let known = name;
   $: [name, known] = follow(name, known, status?.name ?? '');
   let qr: QrPayload | null = null;
-  let blocked: PeerEntry[] = [];
+  let blocked: Blocked[] = [];
+  /** Nothing where there's no such thing. */
+  let atLogin: boolean | null = null;
 
   async function refreshBlocked() {
-    blocked = (await api.listPeers().catch(() => [])).filter((p) => p.blocked && p.peer);
+    blocked = await api.peopleBlocked().catch(() => []);
   }
 
-  async function unblock(peer: string) {
+  async function unblock(way: string) {
     try {
-      await api.blockPeer(peer, false);
+      await api.peopleBlock(way, false);
       await refreshBlocked();
     } catch (e) {
       onNotify('error', String(e));
@@ -45,14 +49,22 @@
   }
 
   let notifies: MayNotify = 'yes';
-  async function setNotify(key: 'gui.notify_offers' | 'gui.notify_completions', box: HTMLInputElement) {
-    if (box.checked && notifies === 'ask') notifies = await askToNotify().catch(() => 'no' as const);
-    await set(key, box.checked);
-    box.checked &&= notifies === 'yes';
+  async function setNotify(key: 'gui.notify_offers' | 'gui.notify_completions', on: boolean) {
+    if (on && notifies === 'ask') notifies = await askToNotify().catch(() => 'no' as const);
+    await set(key, on);
+  }
+
+  async function setAtLogin(on: boolean) {
+    try {
+      atLogin = await api.startAtLogin(on);
+    } catch (e) {
+      onNotify('error', String(e));
+    }
   }
 
   onMount(async () => {
     void mayNotify().then((may) => (notifies = may), () => {});
+    void api.startAtLogin().then((is) => (atLogin = is), () => {});
     cfg = await api.getConfig().catch((e) => {
       onNotify('error', `Couldn't load all settings: ${String(e)}`);
       return null;
@@ -60,14 +72,15 @@
     await refreshBlocked();
   });
 
-  /** How often something couldn't be changed: what's shown starts over then, as
-   * a switch stays as it was clicked otherwise. */
-  let refused = 0;
   let advanced = false;
+  /** Choices and text start over when they couldn't be changed: they stay as
+   * they were put otherwise. */
+  let refused = 0;
 
-  async function set(key: string, value: unknown) {
+  const set = (key: string, value: unknown) => change(() => api.setConfig(key, value));
+  async function change(how: () => Promise<AppConfig>) {
     try {
-      cfg = await api.setConfig(key, value);
+      cfg = await how();
       await onStatusChanged();
     } catch (e) {
       refused++;
@@ -111,7 +124,9 @@
     restarting = false;
   }
 
-  $: switches = cfg?.discovery && cfg?.transports ? waysToConnect($modules, cfg) : [];
+  $: relays = cfg ? passesOn(cfg) : '';
+
+  const list = (text: string) => text.split(',').map((s) => s.trim()).filter(Boolean);
 </script>
 
 <Sheet title="Settings" {onClose}>
@@ -146,9 +161,13 @@
     </div>
   {/if}
 
-  {#key refused}
   <h3 class="group-title">This device</h3>
   <div class="group">
+    {#if cfg?.discovery}
+      <Toggle title="Visible to people nearby" on={cfg.discovery.discoverable} onSet={(on) => set('discovery.discoverable', on)}>
+        People you don't know can see this device and offer you files. Your contacts always can.
+      </Toggle>
+    {/if}
     {#if !isMobile && !isWeb && status}
       <button type="button" class="cell" onclick={changeDownloads}>
         <span class="cell-main">
@@ -158,121 +177,66 @@
         <span class="btn plain">Change</span>
       </button>
     {/if}
-    <button type="button" class="cell" onclick={onOpenRelays}>
-      <span class="cell-main">
-        <span class="cell-title">Relays & passes</span>
-        <span class="cell-sub">Discover relays, manage groups, star preferred relays, and issue passes</span>
-      </span>
-      <span class="btn plain">Open</span>
-    </button>
-    {#if cfg?.relay}
-      <label class="cell">
-        <span class="cell-main">
-          <span class="cell-title">Act as a relay</span>
-          <span class="cell-sub">Pass along transfers for people you trust when they can't connect directly</span>
-        </span>
-        <span class="switch">
-          <input
-            type="checkbox"
-            checked={cfg.relay.serve !== 'off'}
-            onchange={(e) => set('relay.serve', e.currentTarget.checked ? 'auto' : 'off')}
-          />
-          <span></span>
-        </span>
-      </label>
+    {#if atLogin !== null}
+      <Toggle title="Start at login" on={atLogin} onSet={setAtLogin}>
+        In the background, so that files arrive without opening FileShare first.
+      </Toggle>
     {/if}
     {#if cfg?.gui}
-      <label class="cell">
-        <span class="cell-main">
-          <span class="cell-title">Notify me of incoming files</span>
-          {#if notifies === 'no'}
-            <span class="cell-sub">
-              {isWeb && !('Notification' in window)
-                ? 'This browser only shows them for FileShare on the Home Screen.'
-                : `${isWeb ? 'This browser' : 'Your device'} doesn't let FileShare show them.`}
-            </span>
-          {/if}
-        </span>
-        <span class="switch">
-          <input
-            type="checkbox"
-            disabled={notifies === 'no'}
-            checked={cfg.gui.notify_offers && notifies === 'yes'}
-            onchange={(e) => setNotify('gui.notify_offers', e.currentTarget)}
-          />
-          <span></span>
-        </span>
-      </label>
-      <label class="cell">
-        <span class="cell-main"><span class="cell-title">Notify me about transfers</span></span>
-        <span class="switch">
-          <input
-            type="checkbox"
-            disabled={notifies === 'no'}
-            checked={cfg.gui.notify_completions && notifies === 'yes'}
-            onchange={(e) => setNotify('gui.notify_completions', e.currentTarget)}
-          />
-          <span></span>
-        </span>
-      </label>
+      {#snippet cannot()}
+        {isWeb && !('Notification' in window)
+          ? 'This browser only shows them for FileShare on the Home Screen.'
+          : `${isWeb ? 'This browser' : 'Your device'} doesn't let FileShare show them.`}
+      {/snippet}
+      {#each [['gui.notify_offers', 'Notify me of incoming files', cfg.gui.notify_offers], ['gui.notify_completions', 'Notify me about transfers', cfg.gui.notify_completions]] as const as [key, title, on] (key)}
+        <Toggle
+          {title}
+          on={on && notifies === 'yes'}
+          disabled={notifies === 'no'}
+          onSet={(on) => setNotify(key, on)}
+          children={notifies === 'no' && key === 'gui.notify_offers' ? cannot : null}
+        />
+      {/each}
     {/if}
   </div>
-
-  <ModuleSettings onChanged={onModulesChanged} {onNotify} />
-
-  {#if blocked.length > 0}
-    <h3 class="group-title">Blocked devices</h3>
-    <div class="group">
-      {#each blocked as p (p.peer)}
-        <div class="cell">
-          <span class="cell-main">
-            <span class="cell-title">{p.name?.trim() || unnamed(p.peer)}</span>
-            <span class="cell-sub">Can't connect or send you anything</span>
-          </span>
-          <button type="button" class="btn plain" onclick={() => unblock(p.peer!)}>Unblock</button>
-        </div>
-      {/each}
-    </div>
-  {/if}
 
   {#if cfg?.node && cfg.node.pause_on_metered !== undefined}
     <h3 class="group-title">Network and speed</h3>
     <div class="group">
-      <label class="cell">
-        <span class="cell-main">
-          <span class="cell-title">Wait for Wi-Fi</span>
-          <span class="cell-sub">
-            Hold transfers on mobile data and other metered networks. You can still let one continue.
-            {#if status?.metered}<b>You're on a metered network now.</b>{/if}
-          </span>
-        </span>
-        <span class="switch">
-          <input type="checkbox" checked={cfg.node.pause_on_metered} onchange={(e) => set('node.pause_on_metered', e.currentTarget.checked)} />
-          <span></span>
-        </span>
-      </label>
-      <label class="cell">
-        <span class="cell-main">
-          <span class="cell-title">This network is metered</span>
-          <span class="cell-sub">Automatic asks your system{isMac ? ', which can’t tell on a Mac' : ''}</span>
-        </span>
-        <select class="input" style="width:auto" value={cfg.node.metered ?? 'auto'} onchange={(e) => set('node.metered', e.currentTarget.value)}>
-          <option value="auto">Automatic</option>
-          <option value="always">Always</option>
-          <option value="never">Never</option>
-        </select>
-      </label>
-      {#each [['node.upload_limit', 'Upload limit', cfg.node.upload_limit], ['node.download_limit', 'Download limit', cfg.node.download_limit]] as [key, title, cur]}
-        <label class="cell">
+      <Toggle title="Wait for Wi-Fi" on={cfg.node.pause_on_metered} onSet={(on) => set('node.pause_on_metered', on)}>
+        Hold transfers on mobile data and other metered networks. You can still let one continue.
+        {#if status?.metered}<b>You're on a metered network now.</b>{/if}
+      </Toggle>
+      {#key refused}
+        {#each [['node.upload_limit', 'Upload limit', cfg.node.upload_limit], ['node.download_limit', 'Download limit', cfg.node.download_limit]] as const as [key, title, cur] (key)}
+          <label class="cell">
+            <span class="cell-main">
+              <span class="cell-title">{title}</span>
+              <span class="cell-sub">For everything, across all devices</span>
+            </span>
+            <select class="input" value={cur ? String(cur) : ''} onchange={(e) => setLimit(key, e.currentTarget.value)}>
+              <option value="">No limit</option>
+              {#each limitChoices(cur) as l}<option value={String(l)}>{formatLimit(l)}</option>{/each}
+            </select>
+          </label>
+        {/each}
+      {/key}
+    </div>
+  {/if}
+
+  <ModuleSettings onChanged={onModulesChanged} onSet={set} {onNotify} />
+
+  {#if blocked.length > 0}
+    <h3 class="group-title">Blocked</h3>
+    <div class="group">
+      {#each blocked as p (p.to)}
+        <div class="cell">
           <span class="cell-main">
-            <span class="cell-title">{title}</span>
-            <span class="cell-sub">For everything, across all devices</span>
+            <span class="cell-title">{p.name?.trim() || (p.to.includes('://') ? p.to : unnamed(p.to))}</span>
+            <span class="cell-sub">Can't connect or send you anything</span>
           </span>
-          <select class="input" style="width:auto" value={cur ? String(cur) : ''} onchange={(e) => setLimit(key as 'node.upload_limit', e.currentTarget.value)}>
-            <option value="">No limit</option>
-            {#each limitChoices(cur as number | null) as l}<option value={String(l)}>{formatLimit(l)}</option>{/each}
-          </select>
-        </label>
+          <button type="button" class="btn plain" onclick={() => unblock(p.to)}>Unblock</button>
+        </div>
       {/each}
     </div>
   {/if}
@@ -280,69 +244,70 @@
   {#if cfg?.discovery && cfg?.transports}
     <details bind:open={advanced}>
       <summary class="group-title">Advanced</summary>
-      {#each switches as group}
+      {#key refused}
         <div class="group">
-          {#each group as { key, on, title, detail } (key)}
+          {#if cfg.node?.metered}
             <label class="cell">
               <span class="cell-main">
-                <span class="cell-title">{title}</span>
-                <span class="cell-sub">{detail}</span>
+                <span class="cell-title">This network is metered</span>
+                <span class="cell-sub">Automatic asks your system</span>
               </span>
-              <span class="switch">
-                <input type="checkbox" checked={on} onchange={(e) => set(key, e.currentTarget.checked)} />
-                <span></span>
-              </span>
+              <select class="input" value={cfg.node.metered} onchange={(e) => set('node.metered', e.currentTarget.value)}>
+                <option value="auto">Automatic</option>
+                <option value="always">Always</option>
+                <option value="never">Never</option>
+              </select>
             </label>
-          {/each}
+          {/if}
+          {#if cfg.relay && !isMobile && !isWeb}
+            <label class="cell column">
+              <span class="cell-main">
+                <span class="cell-title">Pass on other people's transfers</span>
+                <span class="cell-sub">When they can't connect directly. They're encrypted, take at most 2 MB/s, and never mobile data.</span>
+              </span>
+              <select class="input" value={relays} onchange={(e) => change(() => passOn(cfg!, e.currentTarget.value))}>
+                <option value="">Nobody's</option>
+                <option value="pass">With a pass from me</option>
+                <option value="open">Everyone's</option>
+                {#if !['', 'pass', 'open'].includes(relays)}<option value={relays}>As in the settings file</option>{/if}
+              </select>
+            </label>
+          {/if}
+          <button type="button" class="cell" onclick={onOpenRelays}>
+            <span class="cell-main">
+              <span class="cell-title">Relays and passes</span>
+              <span class="cell-sub">What transfers go through when nothing else works, and who may use yours</span>
+            </span>
+            <span class="btn plain">Open</span>
+          </button>
         </div>
-      {/each}
-      <div class="group">
-        <label class="cell">
-          <span class="cell-main">
-            <span class="cell-title">Compress chunks (zstd)</span>
-            <span class="cell-sub">Shrink compressible data when both devices support it</span>
-          </span>
-          <span class="switch">
+        <div class="group">
+          <label class="cell column">
+            <span class="cell-main">
+              <span class="cell-title">Servers</span>
+              <span class="cell-sub">People find each other there, and connect through them when nothing else works.</span>
+            </span>
             <input
-              type="checkbox"
-              checked={cfg.node?.compress ?? true}
-              onchange={(e) => set('node.compress', e.currentTarget.checked)}
+              class="input mono"
+              value={cfg.discovery.rendezvous_servers.join(', ')}
+              onchange={(e) => set('discovery.rendezvous_servers', list(e.currentTarget.value))}
             />
-            <span></span>
-          </span>
-        </label>
-        <label class="cell">
-          <span class="cell-main">
-            <span class="cell-title">Deduplicate chunks</span>
-            <span class="cell-sub">Reuse identical chunks locally instead of sending twice</span>
-          </span>
-          <span class="switch">
+          </label>
+          <label class="cell column">
+            <span class="cell-main">
+              <span class="cell-title">STUN servers</span>
+              <span class="cell-sub">They tell this device its address on the internet, for direct connections. You can put your own here.</span>
+            </span>
             <input
-              type="checkbox"
-              checked={cfg.node?.dedup ?? true}
-              onchange={(e) => set('node.dedup', e.currentTarget.checked)}
+              class="input mono"
+              value={cfg.transports.stun_servers.join(', ')}
+              onchange={(e) => set('transports.stun_servers', list(e.currentTarget.value))}
             />
-            <span></span>
-          </span>
-        </label>
-      </div>
-      <div class="group">
-        <div class="cell column">
-          <span class="cell-title">Servers</span>
-          <input
-            class="input mono"
-            value={cfg.discovery.rendezvous_servers.join(', ')}
-            onchange={(e) =>
-              set(
-                'discovery.rendezvous_servers',
-                e.currentTarget.value.split(',').map((s) => s.trim()).filter(Boolean)
-              )}
-          />
+          </label>
         </div>
-      </div>
+      {/key}
     </details>
   {/if}
-  {/key}
 
   <button type="button" class="btn plain setup-again" onclick={onRunSetup}>Run first-time setup again</button>
 
@@ -418,6 +383,10 @@
   .column {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .cell:not(.column) > select.input {
+    width: auto;
   }
 
   details {

@@ -497,26 +497,30 @@ impl Modules {
                 due.map(|(id, _)| id.clone()).collect()
             };
             for id in due {
-                if let Err(e) = self.update(&id).await {
+                if let Err(e) = self.update(&id, false).await {
                     tracing::info!(module = id, "looking for a newer version: {e}");
                 }
             }
         }
     }
 
-    /// Install a newer version if there is one, or note it if it wants more
-    /// than this one, and so the user has to be asked.
-    pub(super) async fn update(&self, id: &str) -> Result<()> {
+    /// Install a newer version if there is one, or note it if the user has to be
+    /// asked: it wants more than this one, or they didn't `ask` for it, and
+    /// not that it updates by itself either.
+    pub(super) async fn update(&self, id: &str, ask: bool) -> Result<()> {
         let _fetched = self.fetched.lock().await;
-        let updated = self.update_with(id).await;
+        let updated = self.update_with(id, ask).await;
         let _ = self.shared.place.clear(".update");
         updated
     }
 
-    async fn update_with(&self, id: &str) -> Result<()> {
+    async fn update_with(&self, id: &str, ask: bool) -> Result<()> {
         let (manifest, _) = self.running(id)?;
         // Also when nothing comes of it, so that it isn't fetched on and on.
-        let Choice { from, tag, .. } = self.chose(id, |c| c.checked = now())?;
+        let chosen = self.chose(id, |c| c.checked = now())?;
+        let Choice {
+            from, tag, update, ..
+        } = chosen;
         let from = from.ok_or_else(|| {
             let why = format!("{} wasn't added from the internet.", manifest.name);
             IpcError::InvalidParams(why)
@@ -527,7 +531,7 @@ impl Modules {
         };
         let (tag, version) = (new.tag.clone(), new.manifest.version.clone());
         let newer = older(&manifest.version, &version).then_some(version);
-        let mut by_itself = newer.is_some();
+        let mut by_itself = newer.is_some() && (ask || update);
         for new in &all {
             let offered = self.offered(new)?;
             let newer = offered.installed;

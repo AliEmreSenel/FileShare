@@ -293,7 +293,8 @@ button.cell:hover {
 }
 
 /* What's explained in a sheet is there to be read. */
-.sheet .cell-sub {
+.sheet .cell-sub,
+.onboarding .cell-sub {
   white-space: normal;
   overflow-wrap: anywhere;
 }
