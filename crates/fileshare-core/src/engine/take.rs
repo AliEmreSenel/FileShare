@@ -1841,11 +1841,39 @@ impl Transfer {
             let of = self.list.as_ref()?.get(*file).ok()?;
             Some(shown::why_not(&of.entry.path, *why))
         });
-        let first = first.unwrap_or_default();
+        let first = first.unwrap_or_else(|| "Some files can't be had right now.".into());
         match self.get.holds() {
             0 | 1 => first,
             n => format!("{first} The same goes for {} more.", n - 1),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::{drives::Drives, engine::rules::Deal, store::Record};
+
+    /// It waits for files, and the disk with their list just fails: it's still said that it waits.
+    #[test]
+    fn what_cannot_be_had_is_said_even_if_nobody_can_tell_which() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let at = dir.path().join("list");
+        let mut list = List::new(at.clone())?;
+        list.push(list::Entry {
+            path: "a".into(),
+            size: 1,
+            mtime: None,
+            mode: None,
+        })?;
+        list.save()?;
+        let rec = Record::new(TransferId([1; 16]), PeerId([1; 32]), Deal::give());
+        let mut t = Transfer::new(rec, &Drives::default());
+        t.get.hold(0..1, Why::Away, None, &list)?;
+        t.list = Some(List::open(at.clone(), Some(1))?);
+        std::fs::remove_file(at)?;
+        assert!(!t.why_held().is_empty());
+        Ok(())
     }
 }
 
