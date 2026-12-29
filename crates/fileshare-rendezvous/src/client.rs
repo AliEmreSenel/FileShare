@@ -980,28 +980,22 @@ impl RendezvousClient {
             let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
             return;
         }
-        let listener_tx = {
-            let st = self.inner.state.lock().unwrap();
-            st.inbound_links_tx.clone()
-        };
-        let Some(listener_tx) = listener_tx else {
-            let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
-            return;
-        };
+        let listener = self.inner.state.lock().unwrap().inbound_links_tx.clone();
         let remote = format!(
             "{}://{}/{}",
             self.inner.relay_scheme, self.inner.authority, from
         );
-        let Ok(link) = self.create_channel_link(chan, remote) else {
+        // Nobody else puts links in there, so the room stays.
+        let listener = listener.filter(|tx| tx.capacity() > 0 && !tx.is_closed());
+        let link = listener.map(|tx| (tx, self.create_channel_link(chan, remote)));
+        let Some((listener, Ok(link))) = link else {
             let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
             return;
         };
-        if listener_tx.try_send(link).is_err() {
-            self.drop_channel(chan);
-            let _ = self.send_ctl(ClientMsg::RelayClose { chan }).await;
-            return;
+        // The relay has to know before anything is written to it.
+        if self.send_ctl(ClientMsg::RelayAccept { chan }).await.is_ok() {
+            let _ = listener.try_send(link);
         }
-        let _ = self.send_ctl(ClientMsg::RelayAccept { chan }).await;
     }
 
     fn create_channel_link(&self, chan: u32, remote: String) -> Result<Link> {

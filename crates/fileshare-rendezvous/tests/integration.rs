@@ -875,6 +875,35 @@ async fn a_channel_ends_only_itself() {
     assert_eq!(&got, b"hello");
 }
 
+/// Whoever opened a channel hears that it was taken before anything comes over it: what comes
+/// sooner is lost at the relay.
+#[tokio::test]
+async fn a_channel_is_taken_before_it_is_used() {
+    let (next, wait) = tokio::sync::watch::channel(());
+    let url = odd_server(move |mut ws| {
+        let mut wait = wait.clone();
+        async move {
+            wait.mark_unchanged();
+            wait.changed().await.unwrap();
+            let from = Identity::generate().peer_id();
+            say(&mut ws, ServerMsg::RelayIncoming { from, chan: 2 }).await;
+            wait.changed().await.ok();
+        }
+    });
+    let mut cfg = ClientConfig::new(url.await);
+    cfg.request_timeout = Duration::from_millis(300);
+    let client = RendezvousClient::connect_with_config(cfg, Identity::generate());
+    let client = client.await.unwrap();
+    let mut listener = client.listen().await.unwrap();
+    // The server takes nothing, so there's no room to say that it's taken.
+    let to = Identity::generate().peer_id();
+    let long = json!("x".repeat(16_000));
+    while client.send_signal(to, long.clone()).await.is_ok() {}
+    next.send_replace(());
+    let link = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await;
+    assert!(link.is_err(), "it can be used, and the relay doesn't know");
+}
+
 /// A daemon may start while the server is unreachable: `start` must not
 /// fail and must connect, publish and serve lookups once the server is up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
