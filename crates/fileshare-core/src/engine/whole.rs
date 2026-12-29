@@ -2179,6 +2179,128 @@ step! {
     }
 }
 
+// ----- what comes late, or not from whom it was asked --------------------------------
+
+step! {
+    /// It can't be noted where it's going: it stays where it is.
+    fn it_cannot_be_noted_where_it_goes() {
+        let mut all = any();
+        kani::assume(all.1.moves);
+        all.0.has_no_place(one().file);
+        all.0.lost_track(Error::Closed);
+        (all.0.keeping, all.1.moves) = (false, false);
+        check(&all);
+        assert!(!is_moving(&all.0));
+    }
+}
+
+step! {
+    /// More of a file came while some of it was being made safe: only what was there then is safe.
+    fn what_came_meanwhile_is_not_safe_yet() {
+        let mut all = any();
+        kani::assume(all.0.keeping && !all.1.moves);
+        let of = one().file;
+        let (first, last) = (get::known::span(), get::known::span());
+        let has = |s: &super::staged::Span| {
+            let at = one().bytes.start + s.at;
+            (at..at + u64::from(s.len)).contains(&one().byte)
+        };
+        let count = kani::any_where(|n| *n <= 2);
+        let its = [first.clone(), last.clone()].map(|s| has(&s));
+        kani::assume(its[0] != its[1]);
+        get::known::has_two(&mut all.0.get, [first, last]);
+        let is = get::known::unsafe_parts(&all.0.get);
+        let Some((.., lost)) = is else { return };
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = valid(&all);
+        kani::assume(a && b && c && d && e && f && g && h && i && j && k && l && m && n && o && p);
+        let (before, was) = (stage(&all), ranges::known::has_byte(&all.0.get.got.safe));
+        let to = small::Arc::any();
+        let whole = all.0.kept(Ok([Kept { file: of, to, count, lost, how: Ok(Vec::new()) }]));
+        assert!(!whole.contains(&of) || count == 2, "it's moved before all of it is safe");
+        std::mem::forget(whole);
+        let safe = ranges::known::has_byte(&all.0.get.got.safe);
+        // Or the disk with the list fails.
+        let lost = all.0.folder == Folder::New;
+        assert!(!safe || was || its[0] && count > 0 || its[1] && count == 2);
+        kani::cover!(before == Stage::Here && its[1] && !safe && !lost, "it came later");
+        kani::cover!(before == Stage::Here && its[1] && safe, "it was there then");
+    }
+}
+
+/// What's the first that someone makes safe of the file, and how often some was lost before.
+fn first(t: &Transfer) -> Option<(u64, u32, u32)> {
+    let (first, _, lost) = get::known::unsafe_parts(&t.get)?;
+    first.map(|first| (first.at, first.len, lost))
+}
+
+/// Something happens while someone makes it safe. What they were given is still the first there is of
+/// it after that, so nothing else is taken for being safe: see the last one.
+fn stays_first(does: impl FnOnce(&mut Any)) {
+    let mut all = any();
+    kani::assume(all.0.keeping && !all.1.moves && all.0.get.open.len() < 2);
+    let before = first(&all.0);
+    kani::assume(before.is_some());
+    does(&mut all);
+    let (now, left) = (first(&all.0), get::known::is_done(&all.0.get).1);
+    assert!(now == before || now.is_none() && left);
+    kani::cover!(now.is_some(), "it's still to be made safe");
+}
+
+/// More of it is written, or can't be.
+fn stays_first_after(how: Option<io::Result<()>>) {
+    stays_first(|all| {
+        let piece = pieces::known::its(&all.0.get.pieces).map(|(piece, _)| piece);
+        let w = write(piece.unwrap_or_else(anything));
+        std::mem::forget(all.0.wrote([(w, how)], kani::any(), kani::any()));
+    });
+}
+
+step! {
+    fn what_is_made_safe_stays_first_if_more_is_written() { stays_first_after(Some(Ok(()))) }
+}
+step! {
+    fn what_is_made_safe_stays_first_if_more_is_damaged() { stays_first_after(None) }
+}
+step! {
+    fn what_is_made_safe_stays_first_if_more_cannot_be_written() {
+        stays_first_after(Some(Err(ErrorKind::Other.into())))
+    }
+}
+step! {
+    fn what_is_made_safe_stays_first_if_its_folder_is_gone() {
+        stays_first_after(Some(Err(ErrorKind::NotFound.into())))
+    }
+}
+
+step! {
+    fn what_is_made_safe_stays_first_if_others_are_wanted() {
+        stays_first(|all| {
+            let some = ranges::known::any;
+            _ = all.0.choose(Choice { skip: some(), high: some(), low: some() });
+        });
+    }
+}
+step! {
+    fn what_is_made_safe_stays_first_if_it_goes_on_without_some() {
+        stays_first(|all| {
+            let done = all.0.get.leave_held(&list::known::any());
+            kani::cover!(get::known::is_done(&all.0.get).1 && done.is_ok(), "it's this one");
+        });
+    }
+}
+step! {
+    /// Nobody looks for it, or starts it over, until that's done.
+    fn what_is_made_safe_stays_first_if_it_waits() {
+        stays_first(|all| {
+            let was = all.0.folder;
+            all.0.nothing_waits();
+            all.0.rests();
+            assert!(all.0.looks().is_none() && all.0.folder == was);
+            kani::cover!(was == Folder::New, "it's to be started over");
+        });
+    }
+}
+
 step! {
     /// What the next files are made of is asked about, as long as there are any.
     fn it_asks_about_files() {
