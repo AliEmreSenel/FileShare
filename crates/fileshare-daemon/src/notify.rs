@@ -430,6 +430,8 @@ mod linux {
     const PROGRESS_AFTER: Duration = Duration::from_millis(1500);
     /// Without a byte for this long, a transfer is waiting for the other side.
     const STALLED_AFTER: Duration = Duration::from_secs(5);
+    /// How long a desktop may take to show something.
+    const ANSWERS_WITHIN: Duration = Duration::from_secs(25);
     /// The server closed a notification because its time was up.
     const EXPIRED: u32 = 1;
 
@@ -999,14 +1001,19 @@ mod linux {
             id: Option<&(dyn std::fmt::Display + Sync)>,
             notice: &Notice,
         ) -> zbus::Result<u32> {
-            let markup = match self.markup {
-                Some(m) => m,
-                None => {
-                    let can = self.server.get_capabilities().await?;
-                    *self.markup.insert(can.iter().any(|c| c == "body-markup"))
-                }
+            let shown = async {
+                let markup = match self.markup {
+                    Some(m) => m,
+                    None => {
+                        let can = self.server.get_capabilities().await?;
+                        *self.markup.insert(can.iter().any(|c| c == "body-markup"))
+                    }
+                };
+                show(&self.server, markup, replaces, id, notice).await
             };
-            show(&self.server, markup, replaces, id, notice).await
+            // One that never answers doesn't keep the next ones from being shown.
+            let shown = tokio::time::timeout(ANSWERS_WITHIN, shown).await;
+            shown.unwrap_or_else(|_| Err(zbus::Error::Failure("no answer".into())))
         }
     }
 

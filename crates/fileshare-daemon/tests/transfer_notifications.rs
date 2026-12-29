@@ -18,7 +18,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -114,11 +114,11 @@ impl Desktop {
 
 impl Desktop {
     async fn start(&self, bus: &Bus) -> zbus::Connection {
-        let server = bus.connect().await;
-        let added = server.object_server().at(PATH, self.clone()).await;
-        added.unwrap();
-        server.request_name(NAME).await.unwrap();
-        server
+        let address = bus.1.as_str();
+        let builder = zbus::connection::Builder::address(address).unwrap();
+        // All at once, or the first call may come before anyone answers.
+        let builder = builder.serve_at(PATH, self.clone()).unwrap();
+        builder.name(NAME).unwrap().build().await.unwrap()
     }
     fn count(&self) -> usize {
         self.0.lock().unwrap().len()
@@ -330,11 +330,18 @@ async fn one_that_waits_says_why() {
     let bob = node(&net, &disc, "Bob", &dir.path().join("b")).await;
     let backend = Arc::new(EmbeddedBackend::new(alice.clone()));
     let (shut_tx, shut) = watch::channel(false);
-    let show = || Show {
-        offers: true,
-        transfers: true,
+    let asked = Arc::new(AtomicUsize::new(0));
+    let asks = asked.clone();
+    let show = move || {
+        asks.fetch_add(1, Ordering::Relaxed);
+        Show {
+            offers: true,
+            transfers: true,
+        }
     };
     let running = tokio::spawn(run(bus.connect().await, backend, show, shut));
+    // What waited before it began is no news.
+    until("start", || asked.load(Ordering::Relaxed) > 1).await;
 
     let file = dir.path().join("notes.txt");
     std::fs::write(&file, "notes").unwrap();
