@@ -267,8 +267,7 @@ impl Node {
         let Some(at) = at.flatten() else { return };
         self.apart(("list", id, at), |node, (_, id, at)| {
             let Some((at, its)) = at else { return };
-            let saved = File::options().write(true).open(at);
-            let saved = saved.and_then(|list| list.sync_all());
+            let saved = list::sync(&at);
             node.deals(&id, |t| {
                 // It may be another one by now, if it was withdrawn and is offered again.
                 if Arc::ptr_eq(&t.begins, &its) {
@@ -1395,8 +1394,7 @@ impl Node {
                 if node.is_shut_down() {
                     return;
                 }
-                let list = list.map(|at| File::options().write(true).open(at)?.sync_all());
-                match list.transpose() {
+                match list.map(|at| list::sync(&at)).transpose() {
                     Ok(_) => Ok(staged::keep(some)),
                     Err(e) => Err(e.to_string()),
                 }

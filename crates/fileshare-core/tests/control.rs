@@ -453,9 +453,9 @@ async fn metered_sender_stops_sending_and_a_user_pause_survives_the_release() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn high_priority_files_finish_first_and_skipped_ones_are_not_fetched() {
+    // What's known first is asked for at once, up to 4 MiB: only of more the order is visible.
     let (_n, _d, a, b, src, files) =
-        setup(&[("a.bin", 150_000), ("b.bin", 150_000), ("c.bin", 150_000)]).await;
-    // Slow enough that the order is visible.
+        setup(&[("a.bin", 150_000), ("b.bin", 5_000_000), ("c.bin", 150_000)]).await;
     a.node.set_rate_limits(RateLimits {
         upload: Some(250_000),
         download: None,
@@ -477,9 +477,10 @@ async fn high_priority_files_finish_first_and_skipped_ones_are_not_fetched() {
         b.node.set_file_priority(id, &one(file), priority).unwrap();
     }
     a.node.resume(id).unwrap();
-    let here = |t: &TransferSummary, file: u64| t.files[file as usize].bytes_done == 150_000;
-    let t = wait(&b.node, id, 30, "the first one", |t| here(t, ic)).await;
-    assert!(!here(&t, ib), "high priority file must come first");
+    let done = |t: &TransferSummary, file: u64| t.files[file as usize].bytes_done;
+    let t = wait(&b.node, id, 30, "the first one", |t| done(t, ic) == 150_000);
+    let other = done(&t.await, ib);
+    assert!(other < 5_000_000, "high priority file must come first");
     a.node.set_rate_limits(RateLimits::default());
     let done = |t: &TransferSummary| t.status == Status::Completed;
     let done = wait(&b.node, id, 30, "the other one", done).await;
@@ -492,7 +493,7 @@ async fn high_priority_files_finish_first_and_skipped_ones_are_not_fetched() {
     assert_eq!(skipped.priority, FilePriority::Skip);
     assert!(!skipped.complete && skipped.failed.is_none());
     // Progress counts only what was wanted.
-    assert_eq!(done.bytes_total, 300_000);
+    assert_eq!(done.bytes_total, 5_150_000);
 }
 
 /// It waits for a file that can't be read, and that's no reason not to get another one that its user

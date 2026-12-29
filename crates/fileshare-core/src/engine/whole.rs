@@ -34,7 +34,7 @@ use std::{
     io::{self, ErrorKind},
     mem::{ManuallyDrop, MaybeUninit},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::addr_of,
     time::Duration,
 };
@@ -285,7 +285,8 @@ static mut SAVED: Option<bool> = None;
 
 /// Nothing is asked of it: see the last one.
 fn store() -> &'static FsStore {
-    unsafe { std::ptr::NonNull::dangling().as_ref() }
+    static mut STORE: MaybeUninit<FsStore> = MaybeUninit::uninit();
+    unsafe { &*addr_of!(STORE).cast() }
 }
 
 /// How far the byte is.
@@ -484,7 +485,7 @@ fn valid(all: &Any) -> [bool; 18] {
             let within = bytes.start <= its.start && its.end <= bytes.end;
             within && (place != Where::Writing || piece.turn <= get.pieces.turn)
         }),
-        !(there && jobs.saved) || safe,
+        new || !jobs.saved || safe || !there && get.changed,
     ]
 }
 
@@ -1778,7 +1779,8 @@ step! {
     }
 }
 
-/// Nothing is said of this file, or done with it.
+/// Nothing is said of this file, or done with it. Nor was it saved that some of it is safe: the list is
+/// saved first ([`Node::keep`], [`Transfer::keeps_more`]).
 fn is_unknown((t, jobs): &Any) -> bool {
     let is = |r: &Region| r.files.end <= one().files && r.bytes.end <= one().all && is_region(r);
     let [a, b, c] = t.regions.each();
@@ -1788,13 +1790,14 @@ fn is_unknown((t, jobs): &Any) -> bool {
         seeks,
         moves,
         begun,
+        saved,
         ..
     } = *jobs;
     is(a)
         && is(b)
         && is(c)
         && get::known::is_unknown(&t.get)
-        && !(writes || seeks || moves || begun)
+        && !(writes || seeks || moves || begun || saved)
 }
 
 /// One of a file that isn't in the list yet: only what comes before it is.
@@ -1833,6 +1836,7 @@ fn it_stays_unknown(does: impl FnOnce(&mut Any) -> crate::Result<()>) {
     if let Err(e) = does(&mut all) {
         all.0.lost_track(e);
     }
+    all.1.saved = unsafe { SAVED }.unwrap_or(all.1.saved);
     assert!(is_unknown(&all), "something is said of what nobody knows");
 }
 
@@ -2059,11 +2063,26 @@ step! {
 
 /// Someone was making it safe when FileShare ended.
 static mut BUSY: bool = false;
+/// Whether what's in the list is there after a crash.
+static mut LISTED: bool = false;
+
+/// In place of [`list::sync`].
+fn is_synced(_: &Path) -> io::Result<()> {
+    unsafe { LISTED = kani::any() };
+    match unsafe { LISTED } {
+        true => Ok(()),
+        false => Err(ErrorKind::Other.into()),
+    }
+}
 
 /// In place of what the disk does with a single file. If some of it was lost, it may have said that to
 /// someone else. That it names what was lost is what [`loses`] is about.
 fn keeps(all: Vec<super::staged::Unsafe>) -> Vec<Kept> {
     assert!(!unsafe { BUSY }, "it isn't known what the disk said last");
+    assert!(
+        unsafe { LISTED },
+        "after a crash nobody may know what it is"
+    );
     let of = all.first().unwrap();
     let kept = Kept {
         file: of.file,
@@ -2084,12 +2103,13 @@ step! {
     /// FileShare ends, and makes some more of what's here safe. Once that's all, or it can't, it starts
     /// again with what's safe by then.
     #[kani::stub(crate::engine::staged::keep, crate::engine::whole::keeps)]
+    #[kani::stub(crate::engine::list::sync, is_synced)]
     fn fileshare_ends() {
         let mut all = any();
         // One at a time.
         kani::assume(all.0.get.open.len() < 2);
         let (before, busy) = (stage(&all), all.0.keeping);
-        unsafe { BUSY = busy };
+        unsafe { (BUSY, LISTED) = (busy, all.0.rec.listed) };
         let more = all.0.keeps_more();
         let after = stage(&all);
         if !more {

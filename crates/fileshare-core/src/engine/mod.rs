@@ -3273,7 +3273,7 @@ async fn first_word(mut ch: SecureChannel, within: Duration) -> Result<SecureCha
 }
 
 /// How much of what a peer asked for may wait to be sent before we stop
-/// listening to it. More than a device asks for at once,
+/// listening to it. Far more than a device asks for at once for one transfer,
 /// or two that ask each other for a lot would both stop.
 const MAX_DUE: usize = 4 << 20;
 /// How many files of each transfer are in events and lists. With all of them, one

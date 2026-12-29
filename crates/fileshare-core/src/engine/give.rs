@@ -267,7 +267,6 @@ impl Transfer {
     /// These can't be read right now, whatever was wrong with some of them before.
     fn holds(&mut self, files: Range<u64>, why: Why, what: Option<String>) {
         if self.give.held.is_empty() {
-            self.looked = 0;
             self.look_later();
         }
         let held = &mut self.give.held;
@@ -295,7 +294,7 @@ impl Transfer {
         let mut other = Vec::new();
         for (s, (there, bad)) in some.into_iter().zip(there) {
             match bad {
-                _ if there => self.reads(s.of.index),
+                _ if there => self.is_back(s.of.index),
                 Some(bad) => other.push((s, bad)),
                 None => {}
             }
@@ -303,9 +302,8 @@ impl Transfer {
         if !other.is_empty() {
             self.rec.deal.again();
         }
-        match self.give.held.is_empty() {
-            true => self.looked = 0,
-            false => self.look_later(),
+        if !self.give.held.is_empty() {
+            self.look_later();
         }
         other
     }
@@ -396,8 +394,17 @@ impl Transfer {
         self.raw_bytes += raw;
     }
 
-    /// This one can be read. If it's one of those that couldn't be, they're to ask again.
+    /// Some of this one was read.
     fn reads(&mut self, file: u64) {
+        self.is_back(file);
+        // Not before: some are there, and can't be read all the same.
+        if self.give.held.is_empty() {
+            self.looked = 0;
+        }
+    }
+
+    /// This one is there. If it's one of those that weren't, they're to ask again.
+    fn is_back(&mut self, file: u64) {
         let held = self.give.held.range(..=file).next_back();
         let held = held.filter(|(_, (to, ..))| file < *to);
         if let Some(from) = held.map(|(from, _)| *from) {
@@ -2921,6 +2928,42 @@ mod tests {
         assert!(t.rec.deal.mine.n > before);
         t.holds(0..5, Why::Away, None);
         assert_eq!(t.give.held, [(0, (5, Why::Away, None))].into());
+    }
+
+    /// Of a file that opens but can't be read they ask again and again: less and less often, until
+    /// some of it was read.
+    #[test]
+    fn what_opens_but_cannot_be_read_is_tried_less_often() {
+        let rec = Record::new(TransferId([0; 16]), PeerId([0; 32]), Deal::give());
+        let mut t = Transfer::new(rec, &Drives::default());
+        let entry = list::Entry {
+            path: String::new(),
+            size: 1,
+            mtime: None,
+            mode: None,
+        };
+        let of = Listed {
+            index: 3,
+            start: 0,
+            entry,
+        };
+        let of = Source {
+            of,
+            at: None,
+            seen: None,
+        };
+        let mut before = Duration::ZERO;
+        for _ in 0..4 {
+            t.holds(3..4, Why::Away, None);
+            let gap = t.look_at.unwrap() - Instant::now();
+            assert!(gap > before * 3 / 2, "{gap:?} after {before:?}");
+            before = gap;
+            t.looked_held(vec![of.clone()], vec![(true, None)]);
+            assert!(t.give.held.is_empty());
+        }
+        t.holds(3..4, Why::Away, None);
+        t.gave(&[], vec![(3, None)], (0, 0));
+        assert!(t.give.held.is_empty() && t.looked == 0);
     }
 
     /// What they asked for just before FileShare is closed here isn't over: they go on with it later.

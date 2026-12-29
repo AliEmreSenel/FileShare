@@ -362,7 +362,8 @@ impl Transfer {
             return false;
         };
         let some = self.get.unsafe_ones((true, false), 0, &dir);
-        if some.is_empty() {
+        // What's noted is about files that have to be known then.
+        if some.is_empty() || !self.rec.listed && list::sync(list.path()).is_err() {
             return false;
         }
         let kept = self.get.kept(super::staged::keep(some), list);

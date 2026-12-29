@@ -340,7 +340,7 @@ impl List {
     /// Nothing more comes. It's there after a crash, too.
     pub fn save(&mut self) -> Result<()> {
         self.flush()?;
-        Ok(File::options().write(true).open(&self.path)?.sync_all()?)
+        Ok(sync(&self.path)?)
     }
 
     /// The next page, as it is on the other device. What's in it may be anything.
@@ -568,6 +568,11 @@ fn read_at(path: &Path, at: u64, to: &mut [u8]) -> io::Result<()> {
 
 fn len_of(path: &Path) -> io::Result<u64> {
     Ok(std::fs::metadata(path)?.len())
+}
+
+/// What's in this list so far is there after a crash, too.
+pub(super) fn sync(path: &Path) -> io::Result<()> {
+    File::options().write(true).open(path)?.sync_all()
 }
 
 /// What was written in part after the `end` is written over.
