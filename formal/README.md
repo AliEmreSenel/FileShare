@@ -37,6 +37,8 @@ for all of them. A state is valid if, among other things:
 | --- | --- |
 | It's only complete if every wanted file has its place, and every byte of it is there for good | `it_is_settled` |
 | As long as something is missing, there's something to do: something is on its way, or is asked for next, or it waits for a reason that's shown | `something_is_left_to_do`, `it_asks_about_files`, `engine/paths.rs`, `engine/line.rs` |
+| Whatever isn't over goes on: something is under way, or the loop does the next step when it's time, or it waits for the user or the other side and says so | `someone_wakes_it`, `engine/deal.rs` |
+| Nothing is asked for before someone said yes, or after it's over, whatever the other side says, and also after a restart. What the user left out isn't asked for either | `nothing_comes_without_a_yes`, `what_is_asked_about_fits` |
 | Whatever worked takes nothing back: a byte only gets further, until its file is in its place. Only what failed is done again | `check_on` in most steps |
 
 ### Two devices, or more
@@ -49,6 +51,7 @@ for all of them. A state is valid if, among other things:
 | Whatever is asked of a sender, also beyond the end or for somebody else's transfer: only what's sent to that device, and not left out, is read, from where it is in its file. Each piece and page asked for gets one answer, or it's over, or it's tried again. What's asked for over another connection is taken back from the first, and that's said there | `engine/give.rs` |
 | Files that can't be read are held once each, with the reason, and looked for again as long as there are any. Once one can be read again, the receiver is told to ask again | `engine/give.rs` |
 | What several are sent is only passed on if it's here, and only while everybody agrees, also if that ends while it's read | `engine/shares.rs` |
+| Whatever one of a group says, or if they send something else or are gone: only what was asked of them is asked for again, of someone else. What's here, and what the user and the sender said, stays | `another_does_not_have_it`, `another_is_gone`, `others_send_something_else` |
 
 A receiver takes anything from anyone, as the steps above do. So with any number of
 devices, honest or not, each of them stays in a valid state.
@@ -71,6 +74,7 @@ first, and then that they do nothing but what the proof takes for granted
 | Wherever a file may be cut, its chunks are all of it: none is empty or too long, and only the last is shorter than the shortest | Files of 12 bytes, 4 places to cut, chunks of 2 to 5 bytes | `cdc.rs` |
 | What's asked for is asked on a connection that answers, and what's stuck goes to another one | Up to three connections of any speed, with anything on its way | `engine/paths.rs` |
 | What's asked for, or waits for a slow disk or module, is never more than there's room for. Whatever a sender sends, also unasked or longer than asked for: what's kept is never more than half as much again, and two messages of each transfer | Any sizes, and any number of transfers | `engine/line.rs` |
+| What's asked about, what's said of it, and what's sent together is never more than the other side takes | Up to three pieces that wait to go together | `engine/get.rs`, `cdc.rs`, `engine/give.rs` |
 
 ### What waits, and limits
 
@@ -202,6 +206,8 @@ a pairing code. The checks don't run them.
 * How a sender picks the transfer and the connection that a message is about, how the proven
   parts of an answer are joined, and pieces that a module other than compression changes
   before they're sent. What's wrong with those is noticed by the receiver, which is proven.
+* That the engine's loop comes round to every transfer each half second, and that whoever is
+  blocked has nothing going any more. The second is tested.
 * How fast anything is: tested.
 * That what the proven parts decide is done: reading, sending, and deleting what's left
   of a transfer. That's tested, also with everything happening at random (`engine/chaos.rs`).
