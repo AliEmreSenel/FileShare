@@ -475,7 +475,7 @@ fn any(rng: &SimRng, ids: &[TransferId], share: &Share) -> Msg {
         }
     };
     let page = || match rng.chance(0.5) {
-        true => page_of("payload.bin", number(rng) >> 3),
+        true => page_of("payload.bin", number(rng) >> 4),
         false => bytes(),
     };
     match rng.gen_range_usize(0, 17) {
