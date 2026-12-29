@@ -63,7 +63,7 @@ pub mod walk;
 #[cfg(kani)]
 mod whole;
 pub use fsio::place;
-pub use limits::{SharedPolicy, Trust};
+pub use limits::{Bucket, SharedPolicy, Trust};
 pub use ranges::Ranges;
 #[cfg(kani)]
 use whole::disk::{self as staged, self as volume};
@@ -86,7 +86,7 @@ use self::all::Transfers;
 use self::asked::Asked;
 use self::change::{Changers, Packed, Piece, Zstd, ZSTD};
 use self::deal::{Folder, Offer, Transfer};
-use self::limits::{tightest, Bucket};
+use self::limits::tightest;
 use self::names::Names;
 use self::paths::{Kind, Lane, Room, Speed, Tried};
 use self::rules::{End, Waits};

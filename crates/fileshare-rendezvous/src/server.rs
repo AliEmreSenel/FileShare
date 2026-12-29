@@ -17,8 +17,8 @@ use axum::{
     routing::MethodRouter,
 };
 use fileshare_core::{
-    discovery::SignedPeerRecord, id::PeerId, interface::network, store::write_atomic,
-    transport::Begun, Identity, Purpose,
+    discovery::SignedPeerRecord, engine::Bucket, id::PeerId, interface::network,
+    store::write_atomic, transport::Begun, Identity, Purpose,
 };
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use std::{
@@ -399,66 +399,38 @@ struct NameplateSlot {
     expires_at: u64,
 }
 
+/// The limit of a device, or of all of them.
 struct TokenBucket {
-    tokens: f64,
-    last_refill: Instant,
-    rate: f64,
-    burst: f64,
+    rate: u64,
+    of: Bucket<{ 256 * 1024 }>,
 }
 
 impl TokenBucket {
     fn new(bytes_per_sec: u64) -> Self {
-        let rate = bytes_per_sec as f64;
-        let burst = rate.min(256.0 * 1024.0);
         Self {
-            tokens: burst,
-            last_refill: Instant::now(),
-            rate,
-            burst,
+            rate: bytes_per_sec,
+            of: Bucket::default(),
         }
     }
 
     fn set_rate(&mut self, bytes_per_sec: u64) {
-        let rate = bytes_per_sec as f64;
-        if rate != self.rate {
-            self.rate = rate;
-            self.burst = rate.min(256.0 * 1024.0);
-            self.tokens = self.tokens.min(self.burst);
-        }
-    }
-
-    fn refill(&mut self) {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
-        self.last_refill = now;
-        self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
+        self.rate = bytes_per_sec;
     }
 
     /// Nothing is owed: a new one would be the same.
     fn is_full(&mut self) -> bool {
-        self.refill();
-        self.tokens >= self.burst
+        self.of.is_full(self.rate, Instant::now().into())
     }
 
     /// Whether `bytes` may go at once: datagrams don't wait.
     fn take(&mut self, bytes: usize) -> bool {
-        self.refill();
-        let may = self.tokens >= bytes as f64;
-        if may {
-            self.tokens -= bytes as f64;
-        }
-        may
+        self.of.take(self.rate, bytes, Instant::now().into())
     }
 
     /// How long to wait before sending `bytes`.
     fn reserve(&mut self, bytes: usize) -> Duration {
-        self.refill();
-        self.tokens -= bytes as f64;
-        if self.tokens < 0.0 {
-            Duration::from_secs_f64((-self.tokens) / self.rate)
-        } else {
-            Duration::ZERO
-        }
+        let now = Instant::now().into();
+        self.of.charge(Some(self.rate), bytes as i64, now)
     }
 }
 
