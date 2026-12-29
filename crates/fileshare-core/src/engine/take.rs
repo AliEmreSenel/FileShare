@@ -969,14 +969,14 @@ impl Transfer {
     /// back is over.
     pub(super) fn comes_packed(&mut self, packed: Packed, all: &Full) -> Option<Goes> {
         let (at, len) = packed.at;
-        if self.get.pieces.place(at) != Some(Where::Asked) || self.line.unpacked.contains_key(&at) {
-            return None;
-        }
         // It takes up as much as it is now, or will be.
         let size = u64::from(len).max(packed.data.len() as u64);
         let asked = self.inflight.get(&at).map_or(0, |of| of.len);
         let stays = all.takes(self.load(), asked, size);
         self.inflight.remove(&at);
+        if self.get.pieces.place(at) != Some(Where::Asked) || self.line.unpacked.contains_key(&at) {
+            return None;
+        }
         self.stalls = false;
         if !stays {
             self.get.pieces.put(at, Where::Todo);
@@ -1990,6 +1990,34 @@ mod tests {
             since: Instant::now(),
             used: Instant::now(),
         }
+    }
+
+    /// Its user doesn't want a file any more that a module changes the pieces of. What was asked for of
+    /// it comes nevertheless, and then nothing of it is on its way: or it would count for ever, and
+    /// with many of them nothing else would be asked for.
+    #[test]
+    fn what_comes_packed_and_nobody_wants_is_not_waited_for() {
+        let mut t = received(1);
+        t.rec.deal.say(Says::Takes);
+        let now = Instant::now();
+        let of = InFlight {
+            at: now,
+            due: now,
+            waited: Duration::ZERO,
+            who: t.rec.peer,
+            sess: 1,
+            len: 9,
+        };
+        t.inflight.insert(0, of);
+        let packed = Packed {
+            at: (0, 9),
+            by: vec!["one".into()],
+            data: vec![0; 9],
+        };
+        let mut all = Full::default();
+        all.bytes = t.load();
+        assert!(t.comes_packed(packed, &all).is_none());
+        assert_eq!((t.inflight.len(), t.load()), (0, 0));
     }
 }
 
