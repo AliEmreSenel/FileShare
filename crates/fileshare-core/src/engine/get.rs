@@ -111,20 +111,20 @@ pub struct Got {
 /// A file that some of is here, and isn't in its place.
 #[derive(Default)]
 pub struct Open {
-    pub bytes: Range<u64>,
+    bytes: Range<u64>,
     /// Some of what's in it counts as here: it's not to be made again.
-    pub old: bool,
-    pub handle: Option<Arc<Staged>>,
+    old: bool,
+    handle: Option<Arc<Staged>>,
     /// Pieces that are written, but may not stay (see [`staged`](super::staged)).
-    pub fresh: Fresh,
+    fresh: Fresh,
     /// How much that is, since it was last saved.
     pub came: u64,
     /// Some of them were written before it was closed.
-    pub again: bool,
+    again: bool,
     /// What says if one of these is lost.
-    pub volume: Option<Arc<Volume>>,
+    volume: Option<Arc<Volume>>,
     /// How often some of it was lost, or wasn't what the sender had said.
-    pub lost: u32,
+    lost: u32,
     pub wrong: u32,
     /// Since when some of it may have to be saved.
     pub since: Option<Instant>,
@@ -982,6 +982,18 @@ pub(super) mod known {
         (any && !some, any)
     }
 
+    /// Nothing is said of the file.
+    pub fn is_unknown(it: &Get) -> bool {
+        let (file, got) = (&one().file, &it.got);
+        let bytes = [&it.here, &got.safe].map(|set| has_byte(set) || has_every(set));
+        let files = has_file(&it.sought) || has_file(&it.holds);
+        let files = files || has_file(&got.placed) || has_file(&got.left);
+        let open = it.open.contains_key(file) || it.ready.contains(file);
+        let some = open || it.windows.contains_key(file) || got.moving.contains_key(file);
+        let some = some || crate::engine::pieces::known::its(&it.pieces).is_some();
+        !some && bytes == [false; 2] && !files
+    }
+
     /// Only of a large one it's noted which parts of it were asked about.
     pub fn is_by_parts(it: &Get) -> bool {
         let Range { start, end } = one().bytes;
@@ -1047,6 +1059,28 @@ pub(super) mod known {
         has_file(&it.holds)
     }
 
+    /// Whether it's written to that now.
+    pub fn is_to(it: &Get, to: &Arc<Staged>) -> bool {
+        let handle = it
+            .open
+            .get(&one().file)
+            .and_then(|open| open.handle.as_ref());
+        handle.is_some_and(|handle| Arc::ptr_eq(handle, to))
+    }
+
+    /// What of the file is to be made safe first, how many parts, and how often some was lost.
+    pub fn unsafe_parts(it: &Get) -> Option<(Option<Span>, usize, u32)> {
+        let open = it.open.get(&one().file)?;
+        Some((open.fresh.first().cloned(), open.fresh.len(), open.lost))
+    }
+
+    /// These are, if it's open.
+    pub fn has_two(it: &mut Get, both: [Span; 2]) {
+        if let Some(open) = it.open.get_mut(&one().file) {
+            open.fresh = both.into_iter().collect();
+        }
+    }
+
     /// Whether all of the file is saved.
     pub fn is_safe(it: &Get) -> bool {
         one().bytes.is_empty() || has_every(&it.got.safe)
@@ -1091,6 +1125,40 @@ mod proofs {
             (&was, &of(&here), &file),
             (&new, &next)
         ));
+    }
+
+    /// Whatever is here, also over the ends of files: it's known of each file how much of it there has
+    /// to be. That's up to its last byte that's here. Those that are done are taken out before.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(List::at, crate::engine::list::known::at)]
+    #[kani::stub(crate::engine::list::known::fails, crate::engine::whole::reads)]
+    fn it_is_known_how_much_has_to_be_there() {
+        use crate::engine::{
+            list,
+            whole::{any_small_one, one},
+        };
+        any_small_one();
+        let of = one();
+        kani::assume(of.all <= 2 && of.files <= 2);
+        let here: Range<u64> = kani::any()..kani::any_where(|n| *n <= of.all);
+        let mut it = std::mem::ManuallyDrop::new(Get::default());
+        it.here = Ranges::from(here.clone());
+        // Never dropped: an error in it could be anything.
+        let begun = std::mem::ManuallyDrop::new(it.begun(&list::known::any()));
+        let Ok(begun) = &*begun else {
+            panic!("the list can be read")
+        };
+        let least = begun.iter().find(|(file, _)| *file == of.file);
+        let least = least.map(|(_, least)| of.bytes.start + *least);
+        let has = here.contains(&of.byte);
+        assert!(!has || least.is_some_and(|least| of.byte < least));
+        assert!(least.is_none_or(|least| least <= of.bytes.end));
+        kani::cover!(
+            has && here.contains(&of.bytes.end),
+            "more than this one is here"
+        );
+        kani::cover!(has && here.start < of.bytes.start, "so are others");
     }
 
     /// Of a large file every part is asked about, but for those that are here, and none twice:

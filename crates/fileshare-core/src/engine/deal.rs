@@ -347,25 +347,26 @@ impl Transfer {
         saved
     }
 
-    /// FileShare ends: what's here is to stay. Unless someone is still at it: the disk may have said
-    /// only to them that some of it is lost.
+    /// FileShare ends: what's here is to stay.
     pub fn close(&mut self, store: &FsStore) {
+        while self.keeps_more() {}
+        let _ = self.save(store);
+    }
+
+    /// Make some of that safe. False if that's all, or it can't be. Or if someone is still at it: the
+    /// disk may have said only to them that some of it is lost.
+    pub(super) fn keeps_more(&mut self) -> bool {
         let there = self.folder == Folder::There && !self.keeping;
         let dir = self.staging_dir().filter(|_| there);
-        if let (Some(dir), Some(list)) = (dir, &self.list) {
-            loop {
-                let some = self.get.unsafe_ones((true, false), 0, &dir);
-                if some.is_empty() {
-                    break;
-                }
-                let kept = self.get.kept(super::staged::keep(some), list);
-                if kept.is_ok_and(|secured| secured.failed.is_none()) {
-                    continue;
-                }
-                break;
-            }
+        let (Some(dir), Some(list)) = (dir, &self.list) else {
+            return false;
+        };
+        let some = self.get.unsafe_ones((true, false), 0, &dir);
+        if some.is_empty() {
+            return false;
         }
-        let _ = self.save(store);
+        let kept = self.get.kept(super::staged::keep(some), list);
+        kept.is_ok_and(|secured| secured.failed.is_none())
     }
 
     /// How many files and bytes are there, of those that are wanted.
@@ -435,6 +436,67 @@ impl Transfer {
                 !gone
             });
         }
+    }
+
+    /// Its user wants it, or only some of its files, and all of it in this folder.
+    pub(super) fn accepts(
+        &mut self,
+        files: Option<&Ranges>,
+        dest: PathBuf,
+        there: bool,
+        drives: &Arc<Drives>,
+    ) -> Result<()> {
+        if !self.is_offer() {
+            return Err(Error::Other(
+                "This offer was already answered (accepted, declined or withdrawn).".into(),
+            ));
+        }
+        let mut skip = Ranges::default();
+        if let Some(files) = files {
+            skip.insert(0..self.rec.files);
+            files.iter().for_each(|r| skip.remove(r));
+            if skip.count() == self.rec.files {
+                return Err(Error::Other("Pick at least one file to accept.".into()));
+            }
+        }
+        self.rec.drives = drives.waited();
+        self.get.staging = Staging::on(drives);
+        self.get.staging.there.store(there, Ordering::SeqCst);
+        (self.rec.dest, self.rec.there) = (Some(dest), there);
+        // Nothing can be wrong with what isn't there.
+        self.folder = Folder::There;
+        self.choose(Choice {
+            skip,
+            ..Choice::default()
+        })?;
+        self.rec.deal.say(Says::Takes);
+        Ok(())
+    }
+
+    /// Its user ends it. What's to be deleted, if they want that.
+    pub(super) fn cancels(&mut self, delete: bool) -> Result<Vec<(Listed, PathBuf)>> {
+        if !self.is_open() {
+            return Err(Error::Other("This transfer is already over.".into()));
+        }
+        let there = if delete { self.placed_at() } else { Vec::new() };
+        self.unwanted = delete;
+        if delete {
+            self.get.forget_placed();
+        }
+        self.rec.why = None;
+        self.rec.deal.say(Says::Stops);
+        if self.sends() && self.rec.deal.theirs.n == 0 && !self.rec.listed {
+            // Nobody has heard of it.
+            self.rec.deal.over(None);
+        }
+        Ok(there)
+    }
+
+    /// It's over: nothing more is asked for or written, and none of it is open.
+    pub(super) fn ends(&mut self) {
+        self.stops();
+        self.untold = false;
+        self.get.open.values_mut().for_each(|open| open.close());
     }
 
     /// Ask again for what couldn't be had.
@@ -589,10 +651,8 @@ impl Node {
         let Some(t) = st.transfers.get_mut(id) else {
             return;
         };
-        t.stops();
+        t.ends();
         t.give.stop();
-        t.untold = false;
-        t.get.open.values_mut().for_each(|open| open.close());
         if t.rec.deal.end() == Some(End::Complete) && !t.sends() {
             self.hand_over(t);
         }
@@ -882,34 +942,11 @@ impl Node {
         });
         let holding = self.inner.policy.holding();
         let taken = self.deals(&id, |t| {
-            if !t.is_offer() {
-                return Err(Error::Other(
-                    "This offer was already answered (accepted, declined or withdrawn).".into(),
-                ));
-            }
-            let mut skip = Ranges::default();
-            if let Some(files) = opts.files {
-                skip.insert(0..t.rec.files);
-                files.iter().for_each(|r| skip.remove(r));
-                if skip.count() == t.rec.files {
-                    return Err(Error::Other("Pick at least one file to accept.".into()));
-                }
-            }
-            t.rec.drives = drives.waited();
-            t.get.staging = Staging::on(&drives);
-            t.get.staging.there.store(there, Ordering::SeqCst);
-            (t.rec.dest, t.rec.there) = (Some(dest), there);
-            // Nothing can be wrong with what isn't there.
-            t.folder = Folder::There;
-            t.choose(Choice {
-                skip,
-                ..Choice::default()
-            })?;
+            t.accepts(opts.files.as_ref(), dest, there, &drives)?;
             // Held from the start on a metered network, before anything is asked for.
             let held = holding && !t.rec.allow_metered;
             t.rec.deal.wait(Waits::METERED, held);
-            t.rec.deal.say(Says::Takes);
-            Ok((t.rec.peer, t.rec.share.is_none()))
+            Ok::<_, Error>((t.rec.peer, t.rec.share.is_none()))
         });
         let (peer, alone) = taken.ok_or_else(no_transfer)??;
         if alone && asked {
@@ -959,23 +996,7 @@ impl Node {
 
     /// End it. Whether what's already done of it is deleted here too.
     pub fn cancel(&self, id: TransferId, delete: bool) -> Result<()> {
-        let there = self.deals(&id, |t| {
-            if !t.is_open() {
-                return Err(Error::Other("This transfer is already over.".into()));
-            }
-            let there = if delete { t.placed_at() } else { Vec::new() };
-            t.unwanted = delete;
-            if delete {
-                t.get.forget_placed();
-            }
-            t.rec.why = None;
-            t.rec.deal.say(Says::Stops);
-            if t.sends() && t.rec.deal.theirs.n == 0 && !t.rec.listed {
-                // Nobody has heard of it.
-                t.rec.deal.over(None);
-            }
-            Ok(there)
-        });
+        let there = self.deals(&id, |t| t.cancels(delete));
         self.delete_placed(&id, there.ok_or_else(no_transfer)??);
         Ok(())
     }

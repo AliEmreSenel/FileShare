@@ -150,6 +150,25 @@ impl Transfer {
         self.list.as_ref().is_some_and(|l| l.pages() >= self.pages)
     }
 
+    /// All of its list came, and was to be made safe.
+    pub(super) fn has_list(&mut self, saved: io::Result<()>) {
+        self.looking = false;
+        if let Err(e) = saved {
+            return self.lost_track(e.into());
+        }
+        // Of one that was offered anew meanwhile, more may be to come.
+        let list = self.list.as_ref().filter(|_| self.is_listed());
+        let Some(list) = list else { return };
+        (self.rec.files, self.rec.bytes) = (list.files(), list.bytes());
+        (self.rec.listed, self.stale) = (true, true);
+        if self.takes() {
+            let choice = self.get.got.choice.clone();
+            if let Err(e) = self.choose(choice) {
+                self.lost_track(e);
+            }
+        }
+    }
+
     /// The user wants these.
     pub fn choose(&mut self, choice: Choice) -> Result<()> {
         let list = self.list.as_ref().ok_or_else(no_transfer)?;
@@ -250,23 +269,7 @@ impl Node {
             let Some(at) = at else { return };
             let saved = File::options().write(true).open(at);
             let saved = saved.and_then(|list| list.sync_all());
-            node.deals(&id, |t| {
-                t.looking = false;
-                if let Err(e) = saved {
-                    return t.lost_track(e.into());
-                }
-                // Of one that was offered anew meanwhile, more may be to come.
-                let list = t.list.as_ref().filter(|_| t.is_listed());
-                let Some(list) = list else { return };
-                (t.rec.files, t.rec.bytes) = (list.files(), list.bytes());
-                (t.rec.listed, t.stale) = (true, true);
-                if t.takes() {
-                    let choice = t.get.got.choice.clone();
-                    if let Err(e) = t.choose(choice) {
-                        t.lost_track(e);
-                    }
-                }
-            });
+            node.deals(&id, |t| t.has_list(saved));
             node.settle(&id);
             node.pump_of(&id);
         });
@@ -1016,7 +1019,7 @@ impl Transfer {
     /// if it was given up in between.
     pub(super) fn only_asked(
         &self,
-        mut what: Vec<At>,
+        what: Vec<At>,
         data: Vec<u8>,
         all: &Full,
     ) -> (Vec<At>, Vec<u8>) {
@@ -1036,16 +1039,16 @@ impl Transfer {
             return (what, data);
         }
         tracing::debug!("more of {} comes than can be written", self.rec.id);
-        let (mut from, mut some) = (0, Vec::new());
-        let mut asked = asked.into_iter();
-        what.retain(|&(_, len)| {
-            let most = asked.next().unwrap_or_default();
+        let (mut from, mut now, mut some) = (0, Vec::new(), Vec::new());
+        for ((at, len), most) in what.into_iter().zip(asked) {
             let its = data.get(from..from + most).unwrap_or_default();
-            some.extend_from_slice(its);
+            if !its.is_empty() {
+                now.push((at, len));
+                some.extend_from_slice(its);
+            }
             from += len as usize;
-            !its.is_empty()
-        });
-        (what, some)
+        }
+        (now, some)
     }
 
     /// Where to write what came. Nothing if nobody wants it.
@@ -1316,7 +1319,7 @@ impl Transfer {
     }
 
     /// Nothing of it is open while it waits: its drive can be taken out.
-    fn rests(&mut self) {
+    pub(super) fn rests(&mut self) {
         if !self.is_moving() && !self.keeping {
             self.get.open.values_mut().for_each(get::Open::close);
         }
@@ -2208,6 +2211,60 @@ mod proofs {
             }
             kani::cover!(from == 6);
         }
+    }
+
+    fn may_fit(_: &Full, _: u64, _: u64, _: u64) -> bool {
+        kani::any()
+    }
+
+    /// Two came together, asked for or not, or one twice. Either all of that stays, or only what was
+    /// asked for, once each. Whatever stays has its own bytes.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(Full::takes, may_fit)]
+    fn what_there_is_room_for_keeps_its_bytes() {
+        let mut t = ManuallyDrop::new(anything::<Transfer>());
+        unsafe {
+            std::ptr::write(&mut t.inflight, Default::default());
+            std::ptr::write(&mut t.line, Default::default());
+        }
+        let what: [At; 2] = [(kani::any(), 2), (kani::any(), 1)];
+        for (at, _) in what {
+            if kani::any() {
+                let len = kani::any::<u32>().into();
+                let of = InFlight { len, ..anything() };
+                t.inflight.insert(at, of);
+            }
+        }
+        let (first, all) = (2, 3);
+        let data = &DATA[..all];
+        let (now, some) = t.only_asked(what.into(), data.into(), &Full::default());
+        let asked = |(at, len): &At| {
+            t.inflight
+                .get(at)
+                .is_some_and(|of| u64::from(*len) <= of.len)
+        };
+        match now[..] {
+            [] => assert!(some.is_empty()),
+            [one] => {
+                // Each byte says where it was.
+                let from = some[0] as usize;
+                assert!(some.len() == one.1 as usize && asked(&one));
+                assert!((from, one) == (0, what[0]) || (from, one) == (first, what[1]));
+                assert!(some[some.len() - 1] as usize == from + some.len() - 1);
+            }
+            _ => {
+                assert!(now[0] == what[0] && now[1] == what[1] && some.len() == all);
+                assert!((some[0], some[1], some[2]) == (0, 1, 2));
+            }
+        }
+        kani::cover!(
+            now.len() == 1 && now[0].0 != what[0].0,
+            "only the last was asked for"
+        );
+        kani::cover!(now.len() == 1 && what[0].0 == what[1].0, "it came twice");
+        kani::cover!(now.is_empty(), "nothing was asked for");
+        std::mem::forget((now, some));
     }
 
     const ROOT: usize = 0;
