@@ -3,6 +3,7 @@
 
 mod client;
 mod server;
+mod table;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
