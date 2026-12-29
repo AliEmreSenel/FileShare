@@ -88,8 +88,11 @@ impl Transfer {
             let id = self.rec.id;
             ctl.send(Msg::GetList { id, page });
         }
-        self.pages_asked = to;
-        self.page_from = (here < self.pages).then(|| (sess, Instant::now()));
+        if from < to {
+            (self.pages_asked, self.page_from) = (to, Some((sess, Instant::now())));
+        } else if here >= self.pages {
+            self.page_from = None;
+        }
     }
 
     /// Which of these sessions to ask for those: another one if they don't come.
@@ -125,7 +128,7 @@ impl Transfer {
             false => Ok(()),
         });
         match added {
-            Ok(()) => {}
+            Ok(()) => self.page_from = self.page_from.map(|(on, _)| (on, Instant::now())),
             Err(Error::Io(e)) => {
                 self.page_from = None;
                 self.lost_track(e.into());
@@ -1944,6 +1947,49 @@ mod tests {
         }
         assert!(theirs.pages() > PAGES && t.is_listed());
         Ok(())
+    }
+
+    /// They don't come, although the session lasts: it's asked for them on another one after a while,
+    /// however often it's looked at until then.
+    #[tokio::test(start_paused = true)]
+    async fn pages_that_do_not_come_are_asked_for_elsewhere() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut t = received(2);
+        t.list = Some(List::new(dir.path().join("list"))?);
+        let all = [1, 2].map(session);
+        let since = Instant::now();
+        while t.page_from.is_none_or(|(on, _)| on == 1) {
+            if let Some(s) = t.asks_pages_on(&all) {
+                t.next_pages(s.id, &s.ctl);
+            }
+            assert!(since.elapsed() < PATIENCE * 2);
+            tokio::time::advance(Duration::from_millis(500)).await;
+        }
+        assert!(since.elapsed() > PATIENCE);
+        Ok(())
+    }
+
+    fn session(id: u64) -> Sess {
+        let feats = Feats::default();
+        feats.hello.store(true, Ordering::Relaxed);
+        Sess {
+            id,
+            ctl: Ctl::new().0,
+            info: LinkInfo {
+                transport: "mem".into(),
+                remote: String::new(),
+                relayed: false,
+                via: None,
+            },
+            close: watch::channel(false).0,
+            asked: Arc::default(),
+            feats: Arc::new(feats),
+            probe_ack: Arc::default(),
+            taken: Arc::default(),
+            speed: Arc::default(),
+            since: Instant::now(),
+            used: Instant::now(),
+        }
     }
 }
 
