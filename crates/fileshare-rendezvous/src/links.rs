@@ -384,13 +384,17 @@ mod proofs {
                 it.has = Has::Link;
                 kani::cover!(true, "it's taken");
             }
-            What::First => it.up.close = Close::Soon,
+            What::First => {
+                it.up.close = Close::Soon;
+                kani::cover!(true, "it's turned down");
+            }
             What::Frame => {
                 assert!(links.get(chan).copied() == (had == Has::Link).then_some(0));
                 // It takes no more.
                 if had == Has::Link && kani::any() {
                     assert!(links.close(chan) == Some(0));
                     (it.has, it.up.close) = (Has::Nothing, Close::Soon);
+                    kani::cover!(true, "it takes no more");
                 }
                 kani::cover!(it.has == Has::Link && last.sent > last.came + 1, "a frame");
             }
@@ -470,6 +474,31 @@ mod proofs {
         assert!(w.are(client, &links));
     }
 
+    /// Before anything happened.
+    #[kani::proof]
+    fn it_begins_soundly() {
+        let side = |chan| Side {
+            chan,
+            has: Has::Nothing,
+            up: Way::NOTHING,
+            down: Way::NOTHING,
+        };
+        let none = Channel {
+            opener: kani::any(),
+            relay: Relay::Closed,
+            sides: [side(1), side(2)],
+            ended: None,
+        };
+        let w = World {
+            conns: [Conn {
+                here: true,
+                there: true,
+            }; 2],
+            channels: [none; 2],
+        };
+        assert!(w.is_sound());
+    }
+
     /// A new channel gets a number that no other one has.
     #[kani::proof]
     #[kani::unwind(5)]
@@ -541,6 +570,7 @@ mod proofs {
                     it.sides[1].down.first = true;
                     kani::cover!(true, "the other one is asked");
                 }
+                kani::cover!(w.channels[0].relay == Relay::Closed, "it's refused");
                 // It gives a number again after 2^31 others: by then nothing is on its way for the
                 // last one.
                 kani::assume(w.are_apart());
