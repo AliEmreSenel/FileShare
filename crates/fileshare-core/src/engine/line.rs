@@ -1078,6 +1078,27 @@ mod tests {
         assert!(by_local && reason.contains("more than they offered"));
     }
 
+    /// Bob doesn't want what came of it, and takes it off his list while a file of it is on its way to
+    /// its place. That has to be deleted once it's there, so it isn't forgotten before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_is_still_moved_is_not_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path()).await;
+        let to = dir.path().join("b");
+        let hangs = Hangs::new(&to);
+        let id = send(&ann, &bob, &dir.path().join("a"), &to).await;
+        let moves = |on| bob.with(&id, |t| t.keeping = on);
+        moves(true);
+        bob.cancel(id, true).unwrap();
+        bob.remove(id).unwrap();
+        let settled = |t: &mut Transfer| t.rec.deal.settled();
+        assert!(happens(|| bob.with(&id, settled) == Some(true)).await);
+        moves(false);
+        bob.is_kept(&id);
+        assert!(bob.with(&id, |_| ()).is_none());
+        drop(hangs);
+    }
+
     /// Bob got something from Ann and took it off his list. She was set back to a time before that, and
     /// offers it once more: Bob knows how it ended, and doesn't begin it anew.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

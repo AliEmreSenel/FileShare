@@ -1406,8 +1406,9 @@ impl Node {
     }
 
     /// What else there was to do may have waited for that.
-    fn is_kept(&self, id: &TransferId) {
+    pub(super) fn is_kept(&self, id: &TransferId) {
         self.with(id, Transfer::rests);
+        self.settles(&mut self.inner.st.lock().unwrap(), id);
         self.settle(id);
         self.pump_of(id);
     }

@@ -759,9 +759,10 @@ impl Node {
         }
     }
 
-    /// One that was taken off the list is forgotten once they know how it ended.
-    fn settles(&self, st: &mut State, id: &TransferId) {
-        let gone = |t: &Transfer| t.rec.removed && t.rec.deal.settled();
+    /// One that was taken off the list is forgotten once they know how it ended, and nobody is at it
+    /// any more: a file that's on its way may have to be deleted.
+    pub(super) fn settles(&self, st: &mut State, id: &TransferId) {
+        let gone = |t: &Transfer| t.rec.removed && t.rec.deal.settled() && !t.keeping;
         if st.transfers.get(id).is_some_and(gone) {
             self.forget(st, id);
         }
