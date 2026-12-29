@@ -1601,10 +1601,7 @@ mod proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        engine::{get::Where, ranges::NOTED},
-        transport::MemNetwork,
-    };
+    use crate::engine::{get::Where, ranges::NOTED};
 
     /// Each part is one's own for exactly one of them, and the next in turn for at most one, who in
     /// the long run get as much of it as the others.
@@ -1796,6 +1793,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn what_is_being_read_is_only_for_who_still_belongs() {
+        use crate::transport::MemNetwork;
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
         let cfg = NodeConfig::new(at("state"), at("elsewhere"));
