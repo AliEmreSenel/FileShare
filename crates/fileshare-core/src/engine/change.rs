@@ -393,21 +393,19 @@ async fn agree<'a>(
 pub(super) async fn pack(
     chain: &[Arc<dyn Changer>],
     piece: &Piece,
-    mut data: Vec<u8>,
+    data: Vec<u8>,
     worth: bool,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    let mut by = Vec::new();
+    let mut it = Packed {
+        at: (piece.index, data.len() as u32),
+        by: Vec::new(),
+        data,
+    };
     for c in chain.iter().filter(|c| worth || !c.optional()) {
-        if let Some(new) = c.pack(piece, &data).await.map_err(of(&**c))? {
-            // The other side takes no more either, whatever the next one makes of it.
-            if new.len() > MAX_PACKED {
-                return Err(of(&**c)(Error::malformed("the piece grew too large")));
-            }
-            data = new;
-            by.push(c.name().to_string());
-        }
+        let new = c.pack(piece, &it.data).await.map_err(of(&**c))?;
+        it.changes(&**c, new)?;
     }
-    Ok((data, by))
+    Ok((it.data, it.by))
 }
 
 /// What went wrong in a changer, with its name.
@@ -415,28 +413,32 @@ fn of(c: &dyn Changer) -> impl Fn(Error) -> Error + '_ {
     |e| Error::Other(format!("{}: {e}", c.name()))
 }
 
-/// What a piece of this length was before those changed it, the last one first. Each is asked for
-/// when it's needed.
-async fn unpack<'a>(
-    by: &'a [String],
-    piece: &Piece,
-    len: u32,
-    mut data: Vec<u8>,
-    there: impl Fn(&'a str) -> BoxFuture<'a, Result<Arc<dyn Changer>>>,
-) -> Result<Vec<u8>> {
-    for (before, name) in by.iter().enumerate().rev() {
-        let c = there(name).await?;
-        data = c.unpack(piece, &data).await.map_err(of(&*c))?;
-        let fits = match before {
-            0 => data.len() == len as usize,
-            _ => data.len() <= MAX_PACKED,
-        };
-        if !fits {
-            let why = "what it gave back isn't as long as it was";
-            return Err(of(&*c)(Error::Other(why.into())));
+impl Packed {
+    /// This one made that of it, if anything.
+    fn changes(&mut self, c: &dyn Changer, new: Option<Vec<u8>>) -> Result<()> {
+        if let Some(new) = new {
+            // The other side takes no more either, whatever the next one makes of it.
+            if new.len() > MAX_PACKED {
+                return Err(of(c)(Error::malformed("the piece grew too large")));
+            }
+            self.data = new;
+            self.by.push(c.name().to_string());
         }
+        Ok(())
     }
-    Ok(data)
+
+    /// The last one that changed it gave that back.
+    fn undoes(&mut self, c: &dyn Changer, old: Vec<u8>) -> Result<()> {
+        self.data = old;
+        self.by.pop();
+        let fits = match self.by.is_empty() {
+            true => self.data.len() == self.at.1 as usize,
+            false => self.data.len() <= MAX_PACKED,
+        };
+        let why = "what it gave back isn't as long as it was";
+        fits.then_some(())
+            .ok_or_else(|| of(c)(Error::Other(why.into())))
+    }
 }
 
 impl Transfer {
@@ -668,8 +670,8 @@ impl Node {
         }
     }
 
-    async fn unpack(&self, ctx: &SessCtx, id: TransferId, packed: Packed) -> Result<Vec<u8>> {
-        let Packed { at, by, data } = packed;
+    async fn unpack(&self, ctx: &SessCtx, id: TransferId, mut it: Packed) -> Result<Vec<u8>> {
+        let at = it.at;
         let of_it = |t: &mut Transfer| t.list.as_ref()?.at(at.0).ok();
         let of_it = self.with(&id, of_it).flatten().ok_or_else(no_transfer)?;
         let piece = Piece {
@@ -678,8 +680,12 @@ impl Node {
             index: at.0,
             name: of_it.entry.path,
         };
-        let there = |name| self.begun(ctx, &id, name).boxed();
-        unpack(&by, &piece, at.1, data, there).await
+        while let Some(name) = it.by.last() {
+            let c = self.begun(ctx, &id, name).await?;
+            let old = c.unpack(&piece, &it.data).await.map_err(of(&*c))?;
+            it.undoes(&*c, old)?;
+        }
+        Ok(it.data)
     }
 
     /// The changer that undoes something in a transfer. It's told only once of all the files,
@@ -1088,130 +1094,75 @@ mod proofs {
         rules::{Deal, Says},
         whole, Step,
     };
-    use std::{
-        future::Future,
-        mem::ManuallyDrop,
-        pin::pin,
-        task::{Context, Poll, Waker},
-    };
+    use std::mem::ManuallyDrop;
 
     const NAMES: [&str; 3] = ["a", "b", "c"];
 
     /// A piece, or what someone made of one: which one it is and how long, as nobody here looks at
-    /// what's in it. So it's told apart by where it would be, and nothing is there.
+    /// what's in it. It's told apart by where it would be, and nothing is there.
     type What = (usize, usize);
 
     fn data((which, len): What) -> Vec<u8> {
         unsafe { Vec::from_raw_parts(which as *mut u8, len, 0) }
     }
 
-    fn what(data: &[u8]) -> What {
+    fn what(data: &Vec<u8>) -> What {
         (data.as_ptr() as usize, data.len())
     }
 
     fn anything() -> What {
         let len = kani::any_where(|len| *len <= 2 * MAX_PACKED);
-        (kani::any_where(|which| 0 < *which && *which < 1 << 20), len)
+        (kani::any_where(|which| 0 < *which && *which < 16), len)
     }
 
     /// What one of them did to the piece, and how it is where that's undone.
     #[derive(Clone, Copy)]
     struct Did {
         was: What,
-        /// If it did anything.
-        made: Option<What>,
+        made: What,
+        /// It isn't there, or doesn't work.
         gone: bool,
         /// It's another one there, with another key, say: it makes of it what it likes.
         other: bool,
-        fails: bool,
     }
 
     static mut DID: [Option<Did>; 3] = [None; 3];
-    /// The one whose name was asked for last: what goes wrong is said with it.
-    static mut NAMED: usize = 3;
 
     fn did(n: usize) -> &'static mut Option<Did> {
         unsafe { &mut (*std::ptr::addr_of_mut!(DID))[n] }
     }
 
-    fn named(n: usize) {
-        unsafe { NAMED = n };
-    }
+    /// The one whose name was asked for last: what goes wrong is said with it.
+    static mut NAMED: usize = 3;
 
     struct One(usize);
 
-    #[async_trait]
     impl Changer for One {
         fn name(&self) -> &str {
-            named(self.0);
+            unsafe { NAMED = self.0 };
             NAMES[self.0]
         }
         fn does(&self) -> Does {
-            Does {
-                pack: true,
-                ..Does::default()
-            }
+            Does::default()
         }
-        async fn pack(&self, _: &Piece, data: &[u8]) -> Result<Option<Vec<u8>>> {
-            if kani::any() {
-                return Err(Error::Closed);
-            }
-            let made = kani::any::<bool>().then(anything);
+    }
+
+    impl One {
+        fn packs(&self, data: &Vec<u8>) -> Vec<u8> {
+            let made = anything();
             *did(self.0) = Some(Did {
                 was: what(data),
                 made,
                 gone: kani::any(),
                 other: kani::any(),
-                fails: kani::any(),
             });
-            Ok(made.map(self::data))
+            self::data(made)
         }
-        // Nobody asks for these. Without them there would be more for Kani to go through.
-        fn before<'a, 'b, 'c, 'd>(
-            &'a self,
-            _: &'b About,
-            _: Vec<SourceFile>,
-            _: &'c Path,
-        ) -> BoxFuture<'d, Result<Vec<SourceFile>>>
-        where
-            'a: 'd,
-            'b: 'd,
-            'c: 'd,
-            Self: 'd,
-        {
-            unreachable!()
-        }
-        fn after<'a, 'b, 'c, 'd>(
-            &'a self,
-            _: &'b About,
-            _: Vec<PathBuf>,
-            _: &'c Path,
-        ) -> BoxFuture<'d, Result<Vec<PathBuf>>>
-        where
-            'a: 'd,
-            'b: 'd,
-            'c: 'd,
-            Self: 'd,
-        {
-            unreachable!()
-        }
-        async fn unpack(&self, _: &Piece, data: &[u8]) -> Result<Vec<u8>> {
-            let Some(did) = *did(self.0) else {
-                unreachable!("nobody asked it to change that")
-            };
-            match did {
-                _ if did.fails => Err(Error::Closed),
-                _ if !did.other && did.made == Some(what(data)) => Ok(self::data(did.was)),
-                _ => Ok(self::data(anything())),
-            }
-        }
-    }
 
-    /// Nothing anyone here waits for takes time.
-    fn now<T>(it: impl Future<Output = T>) -> T {
-        match pin!(it).poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(it) => it,
-            Poll::Pending => unreachable!(),
+        fn unpacks(&self, data: &Vec<u8>) -> Vec<u8> {
+            let did = did(self.0).unwrap();
+            let its = !did.other && did.made == what(data);
+            self::data(if its { did.was } else { anything() })
         }
     }
 
@@ -1219,74 +1170,113 @@ mod proofs {
         String::new()
     }
 
-    fn piece() -> Piece {
-        Piece {
-            id: TransferId([0; 16]),
-            file: 0,
-            index: 0,
-            name: String::new(),
-        }
+    /// No names yet, with room for some in one place: that's less to prove than if it grows.
+    fn names() -> Vec<String> {
+        static mut ROOM: [std::mem::MaybeUninit<String>; 3] =
+            [const { std::mem::MaybeUninit::uninit() }; 3];
+        unsafe { Vec::from_raw_parts(std::ptr::addr_of_mut!(ROOM).cast(), 0, 3) }
     }
 
-    fn at(name: &str) -> usize {
-        usize::from(name.as_bytes()[0] - b'a')
+    /// Without freeing what's in it: Kani would look for all there could be.
+    fn fails(how: Result<()>) -> bool {
+        ManuallyDrop::new(how).is_err()
     }
 
-    /// The one that undoes it, if it's there.
-    fn there(name: &str) -> BoxFuture<'_, Result<Arc<dyn Changer>>> {
-        let n = at(name);
-        let gone = did(n).is_some_and(|did| did.gone);
-        let c: Arc<dyn Changer> = Arc::new(One(n));
-        std::future::ready(match gone {
-            true => {
-                named(n);
-                Err(Error::Closed)
+    macro_rules! changed {
+        ($(#[$about:meta])* fn $name:ident() by $($n:literal)*) => {
+            $(#[$about])*
+            #[kani::proof]
+            #[kani::unwind(5)]
+            #[kani::stub(std::fmt::format, text)]
+            #[kani::stub(<std::vec::Vec<u8> as std::ops::Drop>::drop, crate::engine::crash::left_all)]
+            fn $name() {
+                changed([$($n),*])
             }
-            false => Ok(c),
-        })
-        .boxed()
+        };
     }
 
-    /// Whatever some do to a piece, and in whatever order they're asked: it's what it was once
-    /// that's undone. If one is gone meanwhile, is another one, or doesn't work, it says which.
+    changed! {
+        /// If one is another one by the time it's to undo what it did, the hash shows it, or it's
+        /// said that one doesn't work. Which name is which doesn't matter: so that's any order.
+        fn what_two_changed_is_changed_back() by 0 2
+    }
+    changed! { fn what_one_changed_is_changed_back() by 1 }
+
+    /// Whatever others did to a piece before, however many: once this one undid what it did, it's
+    /// just as it was before that. So all of them together undo all of it.
     #[kani::proof]
     #[kani::unwind(5)]
     #[kani::stub(std::fmt::format, text)]
-    fn what_is_changed_is_changed_back() {
-        // Which name is which doesn't matter, and one that isn't there is one that leaves it alone.
-        let chain: [Arc<dyn Changer>; 3] = [Arc::new(One(0)), Arc::new(One(1)), Arc::new(One(2))];
+    #[kani::stub(<std::vec::Vec<u8> as std::ops::Drop>::drop, crate::engine::crash::left_all)]
+    fn each_undoes_its_own() {
+        let (was, len) = (anything(), kani::any_where(|len| *len <= MAX_CHUNK_SIZE));
+        let mut it = Packed {
+            at: (0, len),
+            by: names(),
+            data: data(was),
+        };
+        let before = kani::any_where(|n| *n <= 2);
+        (0..before).for_each(|n| it.by.push(NAMES[n].into()));
+        kani::assume(was.1 <= MAX_PACKED && (before > 0 || was.1 == len as usize));
+        let new = One(2).packs(&it.data);
+        if fails(it.changes(&One(2), Some(new))) {
+            assert!(did(2).unwrap().made.1 > MAX_PACKED);
+            return std::mem::forget(it);
+        }
+        assert!(it.by.len() == before + 1);
+        let done = !fails(it.undoes(&One(2), data(was)));
+        assert!(done && what(&it.data) == was && it.by.len() == before);
+        kani::cover!(before == 0, "it was the first");
+        kani::cover!(before == 2, "two came before");
+        std::mem::forget(it);
+    }
+
+    /// These change it. The others leave it as it is.
+    fn changed<const SOME: usize>(some: [usize; SOME]) {
         let sent = anything();
         kani::assume(0 < sent.1 && sent.1 <= MAX_CHUNK_SIZE as usize);
-        let packed = now(pack(&chain, &piece(), data(sent), true));
-        let Ok((packed, by)) = packed else {
-            kani::cover!(true, "one couldn't change it");
-            return;
+        let mut it = Packed {
+            at: (0, sent.1 as u32),
+            by: names(),
+            data: data(sent),
         };
-        assert!(packed.len() <= MAX_PACKED);
-        if by.is_empty() {
-            assert!(what(&packed) == sent);
-            return;
-        }
-        let back = now(unpack(&by, &piece(), sent.1 as u32, packed, there));
-        let of = |n: usize| did(n).filter(|did| did.made.is_some());
-        let all = [of(0), of(1), of(2)];
-        let bad = |did: Option<Did>| did.is_some_and(|did| did.gone || did.other || did.fails);
-        match back {
-            Ok(back) => {
-                assert!(back.len() == sent.1);
-                let right = !all.into_iter().any(bad);
-                assert!(!right || what(&back) == sent);
-                kani::cover!(right && by.len() == 3, "three of them");
-                kani::cover!(what(&back) != sent, "one is another");
-            }
-            Err(_) => {
-                let named = of(unsafe { NAMED });
-                // Or it was given something else than what it made.
-                assert!(named.is_some());
-                assert!(bad(named) || all.into_iter().flatten().any(|did| did.other));
-                kani::cover!(named.is_some_and(|did| did.gone), "one is gone");
+        for n in 0..3 {
+            let new = some.contains(&n).then(|| One(n).packs(&it.data));
+            if fails(it.changes(&One(n), new)) {
+                assert!(unsafe { NAMED } == n && did(n).unwrap().made.1 > MAX_PACKED);
+                kani::cover!(true, "it's too much for the other side");
+                return std::mem::forget(it);
             }
         }
+        assert!(it.by.len() == SOME && it.data.len() <= MAX_PACKED);
+        let mut others = false;
+        for n in some.into_iter().rev() {
+            // The last one is asked first.
+            let its = it
+                .by
+                .last()
+                .is_some_and(|name| name.as_bytes()[0] == NAMES[n].as_bytes()[0]);
+            assert!(its);
+            let did = did(n).unwrap();
+            if did.gone {
+                return std::mem::forget(it);
+            }
+            others |= did.other;
+            let old = One(n).unpacks(&it.data);
+            if fails(it.undoes(&One(n), old)) {
+                assert!(unsafe { NAMED } == n && others);
+                kani::cover!(true, "it says who doesn't work");
+                return std::mem::forget(it);
+            }
+        }
+        assert!(it.by.is_empty() && it.data.len() == sent.1);
+        assert!(others || what(&it.data) == sent);
+        kani::cover!(!others, "all are the same there");
+        kani::cover!(
+            what(&it.data) != sent,
+            "one is another, and the hash is wrong"
+        );
+        std::mem::forget(it);
     }
 
     /// Someone finds out whether both have what it takes, or a module is told of the transfer.
