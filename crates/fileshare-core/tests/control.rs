@@ -488,6 +488,31 @@ async fn high_priority_files_finish_first_and_skipped_ones_are_not_fetched() {
     assert_eq!(done.bytes_total, 300_000);
 }
 
+/// It waits for a file that can't be read, and that's no reason not to get another one that its user
+/// wants now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_wanted_later_comes_although_another_is_missing() {
+    let sizes = [("a.bin", 9_000), ("b.bin", 9_000), ("c.bin", 9_000)];
+    let (_n, _d, a, b, src, files) = setup(&sizes).await;
+    let id = offer(&a, &b, &src).await;
+    std::fs::remove_file(src.join("a.bin")).unwrap();
+    let mut some = one(0);
+    some.insert(2..3);
+    let options = AcceptOptions {
+        files: Some(some),
+        ..AcceptOptions::default()
+    };
+    b.node.accept(id, options).unwrap();
+    let missing = |t: &TransferSummary| why(t, Reason::Files).is_some();
+    wait(&b.node, id, 20, "a.bin is missing", missing).await;
+    b.node
+        .set_file_priority(id, &one(1), FilePriority::Normal)
+        .unwrap();
+    let comes = |t: &TransferSummary| t.files[1].complete && missing(t);
+    wait(&b.node, id, 20, "b.bin", comes).await;
+    check_received(&b, &files[1..]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn skipping_the_last_open_file_completes_the_transfer() {
     let (_n, _d, a, b, src, files) = setup(&[("a.bin", 20_000), ("b.bin", 400_000)]).await;

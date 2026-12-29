@@ -1620,8 +1620,10 @@ impl Transfer {
         }
         let get = &self.get;
         let quiet = self.regions.is_empty() && get.pieces.is_empty() && get.ready.is_empty();
-        if quiet && get.is_stuck(files) {
-            self.rec.deal.wait(Waits::FILES, true);
+        let stuck = quiet && get.is_stuck(files);
+        // Or others are wanted by now.
+        self.rec.deal.wait(Waits::FILES, stuck);
+        if stuck {
             self.rec.why = Some(self.why_held());
         }
         self.is_due()
