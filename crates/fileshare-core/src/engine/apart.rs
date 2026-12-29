@@ -61,6 +61,11 @@ impl State {
         self.sessions.values().flatten().chain(apart)
     }
 
+    pub fn every_session_mut(&mut self) -> impl Iterator<Item = &mut Sess> {
+        let apart = self.others.values_mut().flat_map(|o| &mut o.on);
+        self.sessions.values_mut().flatten().chain(apart)
+    }
+
     pub fn version_of(&self, p: &PeerId) -> Option<Version> {
         self.others.get(p).map(|o| o.version)
     }

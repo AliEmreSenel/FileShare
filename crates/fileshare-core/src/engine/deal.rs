@@ -531,8 +531,15 @@ pub(super) fn first_of(list: &List) -> Result<Vec<Entry>> {
     Ok(some.into_iter().map(|f| f.entry).collect())
 }
 
+/// One of them may be about to die.
+pub(super) fn say_on_each(sessions: &[Sess], all: &[Msg]) {
+    for s in sessions.iter().filter(|s| s.feats.said_hello()) {
+        all.iter().for_each(|m| s.ctl.send(m.clone()));
+    }
+}
+
 impl State {
-    /// Say where we are with a transfer, on every connection: one may be about to die.
+    /// Say where we are with a transfer, on every connection.
     pub fn say(&mut self, id: &TransferId) {
         let Some(t) = self.transfers.get_mut(id) else {
             return;
@@ -542,11 +549,7 @@ impl State {
         let mut all = t.tells_got(&new);
         all.extend(t.words());
         let sessions = self.sessions.get(&t.rec.peer);
-        for s in sessions.into_iter().flatten() {
-            if s.feats.said_hello() {
-                all.iter().for_each(|m| s.ctl.send(m.clone()));
-            }
-        }
+        say_on_each(sessions.map_or(&[], |s| s), &all);
     }
 
     /// Say that on a connection, of each transfer with them.

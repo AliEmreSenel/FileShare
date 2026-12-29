@@ -477,7 +477,6 @@ struct Inner {
 struct NetWatch {
     sig: Option<Vec<std::net::IpAddr>>,
     checked: Option<Instant>,
-    probe: Option<Probe>,
 }
 
 /// What's left on the disk of a transfer that's over.
@@ -491,18 +490,17 @@ struct Left {
     forget: bool,
 }
 
-/// The network changed: sessions whose peer doesn't answer for `probe_timeout`
-/// are closed.
+/// A session may be dead without a word: if its peer doesn't answer for `probe_timeout`, it's closed.
+#[derive(Clone)]
 struct Probe {
     began: Instant,
     since_ms: u64,
-    /// How much each session had carried halfway. The answer may still be on
-    /// its way behind a lot of data on a slow line, which works if more goes
-    /// through after that: what was in flight when the network changed doesn't
-    /// take so long.
-    halfway: Option<HashMap<u64, u64>>,
-    /// It changed again since, and when. That's looked at next: networks that
-    /// come and go all the time don't put it off for ever.
+    /// How much it had carried halfway. The answer may still be on its way
+    /// behind a lot of data on a slow line, which works if more goes through
+    /// after that: what was in flight when it died doesn't take so long.
+    halfway: Option<u64>,
+    /// There was reason to ask again since, and when. That's looked at next:
+    /// networks that come and go all the time don't put it off for ever.
     then: Option<(Instant, u64)>,
 }
 
@@ -606,7 +604,7 @@ struct Sess {
     /// What they asked for over it.
     asked: Arc<Asked>,
     feats: Arc<Feats>,
-    /// The latest answer to a network-change probe (see `PROBE_PING`).
+    /// The latest answer to a probe (see `PROBE_PING`).
     /// Starts at the session's birth: one opened after a probe began is
     /// on a working path.
     probe_ack: Arc<AtomicU64>,
@@ -616,9 +614,43 @@ struct Sess {
     /// When a transfer last needed this path.
     since: Instant,
     used: Instant,
+    probe: Option<Probe>,
 }
 
 impl Sess {
+    /// See whether it still works.
+    fn probe(&mut self, at: (Instant, u64)) {
+        match &mut self.probe {
+            Some(probe) => probe.then = Some(at),
+            none => *none = Some(Probe::new(at)),
+        }
+        let n = PROBE_PING | at.1;
+        self.ctl.send(Msg::Ping { n });
+    }
+
+    /// False if it was asked, and doesn't.
+    fn works(&mut self, now: Instant, timeout: Duration) -> bool {
+        let Some(probe) = &mut self.probe else {
+            return true;
+        };
+        let taken = self.taken.load(Ordering::Relaxed);
+        let carried = self.speed.lock().unwrap().received() + taken;
+        let passed = now.duration_since(probe.began);
+        if passed <= timeout / 2 {
+            return true;
+        }
+        let halfway = *probe.halfway.get_or_insert(carried);
+        if passed <= timeout {
+            return true;
+        }
+        let asked = PROBE_PING | probe.since_ms;
+        self.probe = probe.then.map(Probe::new);
+        // No network change affects Bluetooth.
+        Kind::of(&self.info) == Kind::Nearby
+            || self.probe_ack.load(Ordering::Relaxed) >= asked
+            || carried > halfway
+    }
+
     fn is_new(&self, now: Instant) -> bool {
         now.duration_since(self.since) < WIDEN
     }
@@ -2355,6 +2387,7 @@ impl Node {
                 speed: Arc::new(Mutex::new(Speed::new(received.clone()))),
                 since: Instant::now(),
                 used: Instant::now(),
+                probe: None,
             });
             // Best kind first: control messages take the first. Of two alike
             // the older one may be dead, and the other side have moved on.
@@ -2722,6 +2755,12 @@ impl Node {
         if on.is_none_or(|s| st.spoilt(&ctx.peer, &s.info.remote) < 2) {
             st.backoff.remove(&ctx.peer);
         }
+        // Who has a better one hardly comes this way: they may have been started anew, or be on another
+        // network, and nothing says that the others are dead.
+        let at = self.probed_at();
+        let all = st.sessions.get_mut(&ctx.peer).into_iter().flatten();
+        let better = all.take_while(|s| s.id != ctx.sid);
+        better.for_each(|s| s.probe(at));
         st.greet(&ctx.peer, &ctx.ctl);
         self.share_with(&mut st, ctx);
         let theirs = st.transfers.going().filter(|t| t.rec.peer == ctx.peer);
@@ -2886,33 +2925,13 @@ impl Node {
     /// silent, and redial without backoff.
     fn watch_network(&self) {
         let now = Instant::now();
+        for s in self.inner.st.lock().unwrap().every_session_mut() {
+            if !s.works(now, self.inner.cfg.probe_timeout) {
+                let _ = s.close.send(true);
+            }
+        }
         let changed = {
             let mut w = self.inner.net.lock().unwrap();
-            if let Some(mut probe) = w.probe.take() {
-                let passed = now.duration_since(probe.began);
-                let timeout = self.inner.cfg.probe_timeout;
-                let st = self.inner.st.lock().unwrap();
-                let carried =
-                    |s: &Sess| s.speed.lock().unwrap().received() + s.taken.load(Ordering::Relaxed);
-                if passed > timeout / 2 && probe.halfway.is_none() {
-                    let all = st.every_session();
-                    probe.halfway = Some(all.map(|s| (s.id, carried(s))).collect());
-                }
-                if passed <= timeout {
-                    w.probe = Some(probe);
-                } else if let Some(halfway) = probe.halfway {
-                    for s in st.every_session() {
-                        // Bluetooth isn't on the network that changed.
-                        let works = Kind::of(&s.info) == Kind::Nearby
-                            || s.probe_ack.load(Ordering::Relaxed) >= PROBE_PING | probe.since_ms
-                            || halfway.get(&s.id).is_some_and(|then| carried(s) > *then);
-                        if !works {
-                            let _ = s.close.send(true);
-                        }
-                    }
-                    w.probe = probe.then.map(Probe::new);
-                }
-            }
             if w.checked
                 .is_some_and(|t| now.duration_since(t) < Duration::from_secs(2))
             {
@@ -2929,17 +2948,16 @@ impl Node {
         }
     }
 
+    fn probed_at(&self) -> (Instant, u64) {
+        let since_ms = self.inner.epoch.elapsed().as_millis() as u64;
+        (Instant::now(), since_ms)
+    }
+
     /// Tell the node the network changed (apps can call this from OS
     /// connectivity callbacks; the node also notices by itself within a
     /// couple of seconds). Sessions that stay silent for `probe_timeout`
     /// are dropped and redialled.
     pub fn network_changed(&self) {
-        let since_ms = self.inner.epoch.elapsed().as_millis() as u64;
-        let at = (Instant::now(), since_ms);
-        match &mut self.inner.net.lock().unwrap().probe {
-            Some(probe) => probe.then = Some(at),
-            none => *none = Some(Probe::new(at)),
-        }
         tracing::info!("network changed; re-announcing and checking connections");
         {
             let mut ls = self.inner.listeners.lock().unwrap();
@@ -2966,10 +2984,8 @@ impl Node {
             for peer in st.dialing.keys().copied().collect::<Vec<_>>() {
                 self.dial_again(&mut st, peer);
             }
-            for s in st.every_session() {
-                let n = PROBE_PING | since_ms;
-                s.ctl.send(Msg::Ping { n });
-            }
+            let at = self.probed_at();
+            st.every_session_mut().for_each(|s| s.probe(at));
         }
         for transport in self.inner.transports.all() {
             transport.network_changed();
@@ -3034,9 +3050,7 @@ impl Node {
                 let theirs = st.sessions.get(&peer).map_or(&[][..], |s| s);
                 // On connecting they're told of all of it.
                 let new: Vec<_> = std::mem::take(&mut t.news).iter().collect();
-                if let Some(s) = theirs.iter().find(|s| s.feats.said_hello()) {
-                    t.tells_got(&new).into_iter().for_each(|m| s.ctl.send(m));
-                }
+                deal::say_on_each(theirs, &t.tells_got(&new));
                 if t.takes() || familiar.contains(&peer) {
                     if let Some(s) = t.asks_pages_on(theirs) {
                         t.next_pages(s.id, &s.ctl);

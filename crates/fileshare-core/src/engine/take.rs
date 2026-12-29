@@ -2017,6 +2017,7 @@ mod tests {
             speed: Arc::default(),
             since: Instant::now(),
             used: Instant::now(),
+            probe: None,
         }
     }
 

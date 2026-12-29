@@ -413,6 +413,8 @@ over because a user said so. What each side does with what it hears is
   within `probe_timeout` (4 s) are dropped (not Bluetooth, which no network
   change affects), so transfers move to a working
   path in seconds instead of waiting for the 45 s idle timeout.
+  The other device isn't told of that. But when somebody comes in over a relay
+  while there's a direct connection to them, that one is checked in the same way.
 * **Unfinished files that vanish** or get shorter under the receiver are fetched
   again.
 

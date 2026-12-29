@@ -856,10 +856,36 @@ async fn a_transfer_goes_on_when_wifi_goes_silent() {
     .await;
     wifi.set_speed(0);
     let at = p.b.transfer(&p.id).unwrap().bytes_done;
+    let seen = p.a.transfer(&p.id).unwrap().bytes_done;
     // Nobody says so, and the connection is only given up on after 45 s.
     p.until("go on over Bluetooth", 8, |t| t.bytes_done > at + 100_000)
         .await;
+    // Who sends hears of it as well, though the best connection says nothing.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(p.a.transfer(&p.id).unwrap().bytes_done > seen + 80_000);
     p.completes_within(60).await;
+}
+
+/// The other device is started anew, or gets another network, and comes back through a relay. Only it
+/// knows that the direct connection is dead: that one isn't used for what's only said on one of them.
+#[tokio::test(start_paused = true)]
+async fn who_comes_back_another_way_has_left_the_first() {
+    let (wifi, relay) = (Net::new(400_000), Net::new(0));
+    let plugs = [
+        ("wifi", vec![("wifi", wifi.clone())]),
+        ("relay+test", vec![("r1", relay.clone())]),
+    ];
+    let p = sending_over(&plugs, 6_000_000).await;
+    p.until("data", 20, |t| t.bytes_done > 1_000_000).await;
+    wifi.set_speed(0);
+    relay.set_speed(100_000);
+    p.b.network_changed();
+    p.until("the relay", 15, |t| t.paths.iter().any(|l| l.relayed))
+        .await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let ways = p.a.transfer(&p.id).unwrap().paths;
+    assert!(ways.iter().all(|l| l.relayed), "{ways:?}");
+    p.completes_within(90).await;
 }
 
 /// The networks change while a chunk is on its way that takes longer than the
