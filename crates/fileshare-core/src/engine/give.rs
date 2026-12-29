@@ -2562,6 +2562,172 @@ mod proofs {
         (from..to, why)
     }
 
+    /// One that can't read some files, or none.
+    fn with_held() -> ManuallyDrop<Transfer> {
+        let mut t = any();
+        kani::assume(t.sends());
+        t.rec.listed = true;
+        if kani::any() {
+            let (first, why) = some_held();
+            if kani::any() {
+                let (next, why) = some_held();
+                kani::assume(first.end <= next.start);
+                t.give.held.insert(next.start, (next.end, why, None));
+            }
+            t.give.held.insert(first.start, (first.end, why, None));
+            t.look_at = kani::any::<bool>().then(whole::now);
+        }
+        t
+    }
+
+    /// Whether it's one of those that can't be read.
+    fn is_held(t: &Transfer, file: u64) -> bool {
+        let mut is = false;
+        for one in t.give.held.each() {
+            is |= one.is_some_and(|(from, (to, ..))| (*from..*to).contains(&file));
+        }
+        is
+    }
+
+    /// Each counts once, and they're looked for again: at once, or when it's time.
+    fn is_valid(t: &Transfer) {
+        let (mut first, mut end) = (true, 0);
+        for (from, (to, why, _)) in t.give.held.range(..) {
+            assert!(from < to && *to <= one().files);
+            assert!(first || end <= *from, "one is there twice");
+            assert!(to - from == 1 || matches!(why, Why::Gone | Why::Away));
+            kani::cover!(!first, "there are several");
+            (first, end) = (false, *to);
+        }
+        let waits = t.rec.deal.mine.waits;
+        let stays = waits.has(Waits::PAUSED) || waits.has(Waits::MODULE);
+        if !first && t.is_open() && !t.looking && !stays {
+            let now = t.look_at.unwrap_or_else(whole::now);
+            assert!(matches!(t.next_step(now), Some(Step::LooksForHeld)));
+        }
+    }
+
+    /// Whether they're told to ask again.
+    fn told(t: &Transfer, before: &Deal) -> bool {
+        let last = before.end().is_some() || before.mine.n == u64::MAX;
+        last || t.rec.deal.mine.n > before.mine.n
+    }
+
+    macro_rules! held {
+        ($($(#[$about:meta])* fn $name:ident() $what:block)*) => {$(crate::engine::crash::kept! {
+            $(#[$about])*
+            #[kani::unwind(5)]
+            #[kani::stub(Instant::now, whole::now)]
+            #[kani::stub(Ranges::insert, known::insert)]
+            fn $name() $what
+        })*};
+    }
+
+    held! {
+        /// Whatever couldn't be read before: those that can't be read now are held once, and if one
+        /// isn't any more, they're told to ask again.
+        fn what_cannot_be_read_is_held_once() {
+            any_one();
+            let mut t = with_held();
+            let (was, before) = (is_held(&t, one().file), t.rec.deal);
+            let (files, why) = some_held();
+            t.holds(files.clone(), why, None);
+            is_valid(&t);
+            let is = is_held(&t, one().file);
+            assert!(is || !files.contains(&one().file));
+            if was && !is {
+                assert!(told(&t, &before));
+                kani::cover!(before.end().is_none(), "only some of a folder is missing now");
+            }
+            kani::cover!(files.end - files.start > 1 && was && is, "all of a folder is missing now");
+        }
+
+        /// One that can be read again isn't held any more, nor those that were missing with it, and
+        /// they're told to ask again.
+        fn what_can_be_read_is_not_held() {
+            any_one();
+            let mut t = with_held();
+            let (was, before, file) = (is_held(&t, one().file), t.rec.deal, kani::any());
+            t.reads(file);
+            is_valid(&t);
+            assert!(!is_held(&t, file));
+            let is = is_held(&t, one().file);
+            assert!(!is || was);
+            if was && !is {
+                assert!(told(&t, &before));
+                kani::cover!(file != one().file, "it was missing with another one");
+            }
+            kani::cover!(was && is, "the others still are");
+        }
+
+        /// If its user goes on without them, all of them are left out, and none is held.
+        fn those_that_are_missing_are_left_out() {
+            any_one();
+            let mut t = with_held();
+            let was = is_held(&t, one().file);
+            let left = known::has_file(&t.rec.left);
+            t.without_held();
+            assert!(!is_held(&t, one().file) && t.give.held.is_empty());
+            assert!(known::has_file(&t.rec.left) == (was || left));
+            kani::cover!(was, "it's left out");
+        }
+
+        /// Those that were looked for are held still, or not any more, or something else is wrong
+        /// with them. It's looked again later as long as there are any.
+        fn it_is_looked_for_them_again() {
+            any_one();
+            let mut t = with_held();
+            t.looking = true;
+            let (was, before) = (is_held(&t, one().file), t.rec.deal);
+            let there = kani::any();
+            let bad = match kani::any() {
+                true => Some(ErrorKind::NotFound.into()),
+                false => None,
+            };
+            let changes = bad.is_some() && !there;
+            let s = Source {
+                of: list::known::its(kani::any_where(|f| *f < one().files), 0..0),
+                at: None,
+                seen: None,
+            };
+            let file = s.of.index;
+            let other = ManuallyDrop::new(t.looked_held(vec![s], vec![(there, bad)]));
+            assert!(!t.looking && other.len() == usize::from(changes));
+            is_valid(&t);
+            assert!(!there || !is_held(&t, file));
+            if was && !is_held(&t, one().file) || changes {
+                assert!(told(&t, &before));
+            }
+            kani::cover!(changes, "something else is wrong with it");
+            kani::cover!(was && there && file == one().file, "it's there");
+        }
+    }
+
+    /// What's noted is never beyond the end.
+    fn noted(_: &mut Ranges, r: Range<u64>) {
+        assert!(r.end <= one().all);
+        kani::cover!(r.start < r.end, "some is noted");
+    }
+
+    crate::engine::crash::kept! {
+        /// Whatever they say that they have, and whatever goes out: it's no more than there is.
+        #[kani::unwind(4)]
+        #[kani::stub(Ranges::note, noted)]
+        fn nobody_has_more_than_there_is() {
+            any_one();
+            let mut t = any();
+            if kani::any() {
+                t.got(kani::any(), vec![kani::any()..kani::any()]);
+                assert!(t.give.got.0 <= one().files && t.give.got.1 <= one().all);
+            } else {
+                let (at, len): (u64, u32) = kani::any();
+                kani::assume(u128::from(at) + u128::from(len) <= one().all.into());
+                (t.wire_bytes, t.raw_bytes) = (0, 0);
+                t.gave(&[(at, len)], Vec::new(), (1, 1));
+            }
+        }
+    }
+
     fn folder_of(_: &List, _: &str) -> Result<Range<u64>> {
         match kani::any() {
             true => {
