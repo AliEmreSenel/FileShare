@@ -421,7 +421,7 @@ impl LanState {
                 if record.peer == me {
                     return (false, None);
                 }
-                let until = (record.expires_at).min(now.saturating_add(cfg.nameplate_ttl_secs));
+                let until = now.saturating_add(cfg.nameplate_ttl_secs);
                 self.nameplates.add(nameplate, signed, now, until, max);
                 return (true, None);
             }
@@ -1281,6 +1281,34 @@ mod tests {
         // Reject oversized chunk count.
         let bad_n = vec![("v", "5"), ("n", "99"), ("r0", "AAAA")];
         assert!(decode_txt_pairs(bad_n).is_err());
+    }
+
+    /// One who heard of `id`, and of a code of theirs, at `now`.
+    fn heard_at(now: u64, id: &Identity, expires_at: u64) -> (LanState, LanConfig) {
+        let (mut state, cfg) = (LanState::new(Duration::ZERO), LanConfig::default());
+        let (circle, me) = (Circle::default(), Identity::generate().peer_id());
+        let signed = make_record(id, 1, expires_at);
+        let record = signed.verify(0).unwrap();
+        let code = DecodedBeacon::AnnounceNameplate {
+            nameplate: "482913".into(),
+            signed: signed.clone(),
+            record: record.clone(),
+        };
+        for heard in [code, DecodedBeacon::Announce { signed, record }] {
+            assert!(state.hear(heard, me, &circle, &cfg, now, Instant::now()).0);
+        }
+        (state, cfg)
+    }
+
+    /// Whatever time it is there: a code is heard of now.
+    #[test]
+    fn a_wrong_clock_does_not_hide_a_code() {
+        let now = 1_000_000;
+        let (mut state, cfg) = heard_at(now, &Identity::generate(), now - 7200);
+        state.prune(now + cfg.nameplate_ttl_secs);
+        assert_eq!(state.nameplates.0.len(), 1);
+        state.prune(now + cfg.nameplate_ttl_secs + 1);
+        assert!(state.nameplates.0.is_empty());
     }
 
     #[test]
