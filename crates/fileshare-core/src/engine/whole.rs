@@ -7,24 +7,25 @@
 //! done on the disk may be anything.
 
 use super::{
+    asked::{ServeReq, What},
     change::Packed,
     deal::{Folder, Transfer},
     get::{self, Choice, Get, Piece, Where, Write},
     line,
-    list::{self, List, Listed},
+    list::{self, Entry, List, Listed},
     paths::Lane,
     pieces::{self, Pieces},
     ranges::{self, Ranges},
     rules::{Says, Waits},
     shares, small,
     staged::{Found, Kept},
-    take::Asks,
+    take::{is_answer, Asks},
 };
 use crate::{
     id::PeerId,
     manifest::{Hash, TransferId},
     store::{path, Record},
-    wire::{At, Not, Region, Why},
+    wire::{At, Msg, Not, Region, Why},
     Error,
 };
 use std::{
@@ -125,7 +126,7 @@ pub(super) fn elapsed(_: &Instant) -> Duration {
 }
 
 fn text(_: std::fmt::Arguments<'_>) -> String {
-    String::new()
+    String::from(".")
 }
 
 fn now_secs() -> u64 {
@@ -145,6 +146,23 @@ fn only_asked(_: &Transfer, what: Vec<At>, data: Vec<u8>, _: &line::Full) -> (Ve
     match kani::any() {
         true => (what, data),
         false => (Vec::new(), data),
+    }
+}
+
+/// In place of [`list::known`]'s. No step looks at when a file was changed or who may read it, and if
+/// that's unknown, it takes much more to prove anything: whether there's a file at all is noted there.
+fn its(index: u64, bytes: Range<u64>) -> Listed {
+    let entry = Entry {
+        path: String::new(),
+        size: bytes.end - bytes.start,
+        mtime: None,
+        mode: None,
+    };
+    let start = bytes.start;
+    Listed {
+        index,
+        start,
+        entry,
     }
 }
 
@@ -281,6 +299,11 @@ fn stage(all: &Any) -> Stage {
 fn check_on(before: Stage, all: &Any) {
     check(all);
     assert!(stage(all) >= before, "what worked takes something back");
+}
+
+/// There's a place for what comes: see `accept_inner`.
+fn has_room((t, _): &Any) -> bool {
+    t.folder == Folder::There && t.rec.dest.is_some()
 }
 
 /// Nothing is on its way, and nobody is about to say anything.
@@ -512,6 +535,7 @@ macro_rules! step {
         #[kani::stub(List::span, crate::engine::list::known::span)]
         #[kani::stub(List::at, crate::engine::list::known::at)]
         #[kani::stub(List::some, crate::engine::list::known::some)]
+        #[kani::stub(crate::engine::list::known::its, crate::engine::whole::its)]
         #[kani::stub(crate::engine::get::Open::staged, crate::engine::get::known::staged)]
         #[kani::stub(Transfer::only_asked, crate::engine::whole::only_asked)]
         #[kani::stub(Transfer::place_of, crate::engine::whole::place_of)]
@@ -542,7 +566,14 @@ step! {
         let place = pieces::known::its(&get.pieces).map(|(_, place)| place);
         let asks = get::known::is_unsought(get).1;
         let comes = matches!(place, Some(Where::Todo | Where::Twin));
-        assert!(placed || left || skipped || asks || comes || get.ready.contains(&of.file));
+        let ready = get.ready.contains(&of.file);
+        assert!(placed || left || skipped || asks || comes || ready);
+        kani::cover!(placed, "it has its place");
+        kani::cover!(left || skipped, "nobody wants it");
+        kani::cover!(asks && place.is_none() && !here, "nothing is known of it");
+        kani::cover!(place == Some(Where::Todo), "it can be asked for");
+        kani::cover!(place == Some(Where::Twin), "it comes with another one");
+        kani::cover!(ready, "it's all here");
     }
 }
 
@@ -685,6 +716,8 @@ step! {
         // Nothing comes of it otherwise.
         kani::assume(all.0.choose(Choice { skip: some(), high: some(), low: some() }).is_ok());
         check(&all);
+        kani::cover!(stage(&all) == Stage::Unknown, "it's wanted");
+        kani::cover!(stage(&all) == Stage::Placed, "it isn't");
     }
 }
 
@@ -697,6 +730,8 @@ step! {
         all.0.folder = Folder::New;
         all.1 = NOTHING;
         check(&all);
+        kani::cover!(stage(&all) == Stage::Unknown, "it has to come again");
+        kani::cover!(stage(&all) == Stage::Safe && is_moving(&all.0), "it may have been moved");
     }
 }
 
@@ -711,6 +746,10 @@ step! {
         kani::assume(its.is_none_or(|(p, place)| p.at != what.0 || place == Where::Todo));
         all.0.asks_for(now(), (PeerId([0; 32]), &mut lane()), what);
         check_on(before, &all);
+        let its = before == Stage::Waits && what.0 == its_place(&all);
+        assert!(!its || stage(&all) == Stage::Comes);
+        kani::cover!(its, "it's this one");
+        kani::cover!(before == Stage::Comes, "it's another one");
     }
 }
 
@@ -718,8 +757,11 @@ step! {
     /// It didn't come from who was asked last.
     fn it_does_not_come() {
         let mut all = any();
+        let before = stage(&all);
         all.0.comes_not(kani::any(), kani::any());
         check(&all);
+        kani::cover!(before == Stage::Comes && stage(&all) == Stage::Waits, "it's this one");
+        kani::cover!(before == Stage::Comes && stage(&all) == before, "it's another one");
     }
 }
 
@@ -727,9 +769,14 @@ step! {
     /// A session ends.
     fn a_session_ends() {
         let mut all = any();
+        let before = stage(&all);
         let gone: u64 = kani::any();
         all.0.nothing_comes(|sess| sess == gone);
         check(&all);
+        let now = stage(&all);
+        kani::cover!(before == Stage::Comes && now == Stage::Waits, "it was asked for there");
+        kani::cover!(before == Stage::Asked && now == Stage::Unknown, "it was asked about there");
+        kani::cover!(before == Stage::Asked && now == before, "it was asked about elsewhere");
     }
 }
 
@@ -740,8 +787,11 @@ step! {
         let before = stage(&all);
         let what = [Piece { at: kani::any(), ..anything() }];
         all.0.not_here(&what);
-        all.1.seeks &= what[0].at != its_place(&all);
+        let its = before == Stage::Sought && what[0].at == its_place(&all);
+        all.1.seeks &= !its;
         check_on(before, &all);
+        assert!(!its || stage(&all) == Stage::Waits);
+        kani::cover!(its, "it's this one");
     }
 }
 
@@ -749,8 +799,11 @@ step! {
     /// It's tried once more to get what couldn't be had.
     fn all_is_tried_again() {
         let mut all = any();
+        let held = get::known::is_held(&all.0.get);
         all.0.tries_all();
         check(&all);
+        assert!(!get::known::is_held(&all.0.get));
+        kani::cover!(held && stage(&all) == Stage::Unknown, "it's asked about once more");
     }
 }
 
@@ -759,15 +812,37 @@ step! {
     fn it_goes_on_without_some() {
         let mut all = any();
         let list = list::known::any();
-        _ = all.0.get.leave_held(&list);
+        let held = get::known::is_held(&all.0.get) && stage(&all) < Stage::Placed;
+        let done = all.0.get.leave_held(&list);
         all.0.wants();
         check(&all);
+        // Or it's tried again.
+        assert!(!held || done.is_err() || stage(&all) == Stage::Placed);
+        kani::cover!(held && done.is_ok(), "it goes on without this one");
+        kani::cover!(held && done.is_err(), "nobody knows which they are");
+    }
+}
+
+/// What comes of reading the list the first time, if that's set. After that it may be anything. These are
+/// all there are, and each by itself is much less to prove.
+static mut FIRST: Option<u8> = None;
+const WORKS: u8 = 0;
+const FAILS: u8 = 1;
+const DAMAGED: u8 = 2;
+
+/// In place of [`list::known`]'s.
+fn fails() -> crate::Result<()> {
+    match unsafe { FIRST.take() }.unwrap_or_else(kani::any) {
+        WORKS => Ok(()),
+        FAILS => Err(Error::Io(ErrorKind::NotFound.into())),
+        _ => Err(Error::Closed),
     }
 }
 
 /// So many pieces are said to be what some files are made of. More are as good as one: what it's about
 /// is in one of them at most, and nothing is said of others.
-fn knows(count: usize) {
+fn knows(count: usize, first: u8) {
+    unsafe { FIRST = Some(first) };
     let mut all = any();
     // There's room for three.
     kani::assume(all.0.get.open.len() < 2);
@@ -777,29 +852,114 @@ fn knows(count: usize) {
     let wrong = |all: &Any| (all.0.get.open.get(&of.files.start)).map_or(0, |open| open.wrong);
     let before = (stage(&all), wrong(&all));
     let new = all.0.knows(&of, cuts(count), &gone);
-    let its = its_place(&all);
-    match new {
-        Ok(new) => {
-            let is = |p: &Option<Piece>| p.is_some_and(|p| p.at == its);
-            let [a, b, c] = new.each();
-            all.1.seeks |= is(a) || is(b) || is(c);
-            std::mem::forget(new);
-            // What makes no sense is asked again, but not for ever.
-            match wrong(&all) == before.1 {
-                true => check_on(before.0, &all),
-                false => check(&all),
-            }
-        }
+    let failed = new.is_err();
+    let is = match new {
+        Ok(new) => seeks(&mut all, new),
         Err(e) => {
             all.0.lost_track(e);
-            check(&all);
+            false
         }
-    }
+    };
+    check(&all);
+    // What makes no sense is asked again, but not for ever.
+    let right = !failed && wrong(&all) == before.1;
+    assert!(!right || stage(&all) >= before.0);
+    let (wrong, held) = (!right && !failed, get::known::is_held(&all.0.get));
+    kani::cover!(first != WORKS || right, "it can be so");
+    kani::cover!(first != WORKS || count == 0 || is, "it's looked for");
+    kani::cover!(first == FAILS || wrong, "it can't be so");
+    kani::cover!(first == FAILS || wrong && held, "it's never so");
+    kani::cover!(failed, "nobody knows which files those are");
 }
 
-step! { fn it_is_told_that_they_are_nothing() { knows(0) } }
-step! { fn it_is_told_what_they_are() { knows(1) } }
-step! { fn it_is_told_what_they_are_made_of() { knows(3) } }
+/// These are looked for from now on. Whether the byte is in one of them.
+fn seeks(all: &mut Any, new: get::Few<Piece>) -> bool {
+    let its = its_place(all);
+    let is = |p: &Option<Piece>| p.is_some_and(|p| p.at == its);
+    let [a, b, c] = new.each();
+    let is = is(a) || is(b) || is(c);
+    all.1.seeks |= is;
+    std::mem::forget(new);
+    is
+}
+
+/// The list can be read.
+fn reads() -> crate::Result<()> {
+    Ok(())
+}
+
+/// Whoever was asked says what it's made of, in so many pieces: then it's known which one the byte is
+/// in. Of several files that's one after the other, and here it's about one of them.
+fn learns(count: usize) {
+    unsafe { pieces::known::AS_BEFORE = true };
+    let mut all = any();
+    // There's room for three.
+    kani::assume(all.0.folder == Folder::There && all.0.get.open.len() < 2);
+    let (it, of, id) = (one(), asked_about(&all), all.0.rec.id);
+    kani::assume(of.files.contains(&it.file) && of.bytes.contains(&it.byte));
+    let its = Region {
+        files: it.file..it.file + 1,
+        bytes: of.bytes.start.max(it.bytes.start)..of.bytes.end.min(it.bytes.end),
+    };
+    let (cuts, not) = (cuts(count), Vec::new());
+    let answer = Msg::Cuts {
+        id,
+        of: its.clone(),
+        cuts,
+        not,
+    };
+    let what = What::Cuts(its);
+    kani::assume(is_answer(&ServeReq { id, what }, &answer));
+    let Msg::Cuts { cuts, .. } = answer else {
+        unreachable!()
+    };
+    let before = stage(&all);
+    let new = all.0.knows(&of, cuts, &Ranges::default());
+    let Ok(new) = new else {
+        panic!("what's right is refused")
+    };
+    let is = seeks(&mut all, new);
+    check_on(before, &all);
+    let held = get::known::is_held(&all.0.get);
+    assert!(held || stage(&all) >= Stage::Sought);
+    kani::cover!(before == Stage::Asked && is, "it's looked for");
+    kani::cover!(
+        stage(&all) == Stage::Waits && !is,
+        "another one with the same content comes"
+    );
+    kani::cover!(before == Stage::Here, "it's here already");
+}
+
+step! {
+    #[kani::stub(crate::engine::list::known::fails, reads)]
+    fn it_is_known_what_they_are() { learns(1) }
+}
+step! {
+    #[kani::stub(crate::engine::list::known::fails, reads)]
+    fn it_is_known_what_they_are_made_of() { learns(3) }
+}
+
+step! {
+    #[kani::stub(crate::engine::list::known::fails, fails)]
+    fn it_is_told_that_they_are_nothing() { knows(0, WORKS) }
+}
+step! {
+    #[kani::stub(crate::engine::list::known::fails, fails)]
+    fn it_is_told_what_they_are() { knows(1, WORKS) }
+}
+step! {
+    #[kani::stub(crate::engine::list::known::fails, fails)]
+    fn it_is_told_what_they_are_made_of() { knows(3, WORKS) }
+}
+// Then nobody looks at what was said.
+step! {
+    #[kani::stub(crate::engine::list::known::fails, fails)]
+    fn it_is_told_and_the_disk_fails() { knows(0, FAILS) }
+}
+step! {
+    #[kani::stub(crate::engine::list::known::fails, fails)]
+    fn it_is_told_and_the_list_is_damaged() { knows(0, DAMAGED) }
+}
 
 /// Something that it was asked about.
 fn asked_about((t, _): &Any) -> Region {
@@ -828,6 +988,8 @@ step! {
             all.0.lost_track(e);
         }
         check(&all);
+        let its = of.files.contains(&one().file);
+        kani::cover!(its && stage(&all) == Stage::Unknown, "it's asked again");
     }
 }
 
@@ -838,9 +1000,17 @@ step! {
         let files: Range<u64> = kani::any()..kani::any();
         kani::assume(files.start <= files.end);
         let not = [Not { files, why: why(), said: kani::any() }];
-        match all.0.not_these(&not) {
-            Ok(gone) => assert!(!ranges::known::has_file(&gone) || is_settled(&all)),
-            Err(e) => all.0.lost_track(e),
+        let before = stage(&all);
+        let gone = all.0.not_these(&not);
+        let is = gone.as_ref().is_ok_and(ranges::known::has_file) && before < Stage::Here;
+        assert!(!is || is_settled(&all));
+        let held = get::known::is_held(&all.0.get);
+        kani::cover!(is && held, "it's this one");
+        kani::cover!(is && before < Stage::Here && stage(&all) == Stage::Placed, "it goes on without");
+        kani::cover!(is && !held && stage(&all) < Stage::Placed, "it may be there again by now");
+        kani::cover!(gone.is_err(), "nobody knows which they are");
+        if let Err(e) = gone {
+            all.0.lost_track(e);
         }
         check(&all);
     }
@@ -864,10 +1034,21 @@ fn finds(places: usize) {
     // There's room for three.
     kani::assume(places < 2 || all.0.get.open.len() < 2);
     let (at, len): (u64, u32) = kani::any();
+    let its = pieces::known::its(&all.0.get.pieces);
+    let its = its.is_some_and(|(piece, _)| (piece.at, piece.len) == (at, len));
     let to = all.0.finds(at, len);
-    all.1.writes |= is_among(its_place(&all), &to);
+    let written = is_among(its_place(&all), &to);
+    all.1.writes |= written;
     std::mem::forget(to);
     check_on(before, &all);
+    let sought = before == Stage::Sought && its;
+    assert!(!sought || !has_room(&all) || stage(&all) == Stage::Written);
+    kani::cover!(places == 0 || written && sought, "it's this one");
+    kani::cover!(
+        places < 2 || written && !its,
+        "another one has the same content"
+    );
+    kani::cover!(places > 0 || sought, "there's no place for it");
 }
 
 step! { fn what_nobody_wants_is_found() { finds(0) } }
@@ -892,16 +1073,43 @@ fn comes(places: usize) {
         // It has been changed back.
         _ = all.0.line.is_unpacked(&at, &line::known::goes());
     }
+    let answer = Msg::Pieces {
+        id: all.0.rec.id,
+        what: vec![(at, len)],
+        by: vec![String::new()],
+        data: vec![],
+    };
+    let its = pieces::known::its(&all.0.get.pieces);
+    let is_right = its.is_some_and(|(piece, _)| {
+        let what = What::Piece((piece.at, piece.len));
+        is_answer(
+            &ServeReq {
+                id: all.0.rec.id,
+                what,
+            },
+            &answer,
+        )
+    });
     let to = all.0.expects_one(at, len);
     let its = its_place(&all);
     let written = is_among(its, &to);
     all.1.writes |= written;
     std::mem::forget(to);
     // Unless it's too short or long, or there's no place for it.
-    match at == its && !written {
-        true => check(&all),
-        false => check_on(before, &all),
-    }
+    check(&all);
+    assert!(at == its && !written || stage(&all) >= before);
+    let asked = before == Stage::Comes && at == its;
+    let right = asked && is_right && has_room(&all);
+    assert!(!right || stage(&all) == Stage::Written);
+    kani::cover!(places == 0 || right, "it's what was asked for");
+    kani::cover!(
+        places < 2 || written && at != its,
+        "another one has the same content"
+    );
+    kani::cover!(
+        places > 0 || asked && stage(&all) == Stage::Waits,
+        "it isn't"
+    );
 }
 
 step! { fn what_nobody_wants_comes() { comes(0) } }
@@ -914,8 +1122,12 @@ step! {
         let mut all = any();
         let packed = Packed { at: kani::any(), by: Vec::new(), data: Vec::new() };
         let full = line::known::full(all.0.load());
+        let before = stage(&all);
+        let its = before == Stage::Comes && packed.at.0 == its_place(&all);
         all.0.comes_packed(packed, &full);
         check(&all);
+        kani::cover!(its && stage(&all) == before, "it's changed back");
+        kani::cover!(its && stage(&all) == Stage::Waits, "there's no room for it");
     }
 }
 
@@ -923,14 +1135,17 @@ step! {
     /// It can't be changed back.
     fn it_stays_packed() {
         let mut all = any();
+        let before = stage(&all);
         all.0.stays_packed(kani::any(), &line::known::goes());
         check(&all);
+        kani::cover!(before == Stage::Comes && stage(&all) == Stage::Waits, "it's this one");
     }
 }
 
 /// What became of a piece that was to be written.
 fn wrote(how: Option<io::Result<()>>) {
     let mut all = any();
+    let kind = how.as_ref().map(|how| how.as_ref().err().map(|e| e.kind()));
     let known = pieces::known::its(&all.0.get.pieces);
     let piece = match known {
         Some((piece, _)) if kani::any() => piece,
@@ -946,10 +1161,44 @@ fn wrote(how: Option<io::Result<()>>) {
         to,
         copied: kani::any(),
     };
-    let out = all.0.wrote(Some((w, how)), kani::any(), kani::any());
+    // Nobody closed it meanwhile.
+    let its = |(file, open): &(u64, get::Open)| {
+        let same = |to| small::Arc::ptr_eq(to, &w.to);
+        *file == one().file && open.handle.as_ref().is_some_and(same)
+    };
+    let open = all.0.get.open.each().map(|open| open.is_some_and(its));
+    let (open, before) = (open[0] || open[1] || open[2], stage(&all));
+    let out = all.0.wrote([(w, how)], kani::any(), kani::any());
     std::mem::forget(out);
     all.1.writes &= !done;
     check(&all);
+    let (its, now) = (before == Stage::Written && done, stage(&all));
+    let is_open = open && has_room(&all);
+    assert!(!(its && right && is_open) || now >= Stage::Here);
+    let (waits, held) = (
+        its && now == Stage::Waits,
+        its && get::known::is_held(&all.0.get),
+    );
+    let (written, wrong) = (kind == Some(None), kind.is_none());
+    let gone = kind == Some(Some(ErrorKind::NotFound));
+    let fails = !written && !wrong && !gone;
+    kani::cover!(!written || its && now >= Stage::Here, "it's here");
+    kani::cover!(!written || waits, "it was closed meanwhile");
+    kani::cover!(
+        !wrong || its && now == Stage::Unknown,
+        "it isn't what they said"
+    );
+    kani::cover!(!wrong || waits, "it isn't what someone else has");
+    kani::cover!(!wrong || held, "it's never what they said");
+    kani::cover!(
+        !gone || waits && all.0.folder == Folder::Unknown,
+        "it's looked at"
+    );
+    kani::cover!(
+        !fails || waits && all.0.folder == Folder::There,
+        "it can wait"
+    );
+    kani::cover!(!fails || held, "it's only this file");
     // Only what's right is ever taken for being here, and what's here stays.
     let has = get::known::is_here(&all.0.get).0;
     assert!(has == had || has && right);
@@ -969,7 +1218,7 @@ step! {
         };
         let before = says(&all.0);
         let w = Write { piece, to: small::Arc::any(), copied: kani::any() };
-        let out = all.0.wrote(Some((w, None)), kani::any(), true);
+        let out = all.0.wrote([(w, None)], kani::any(), true);
         assert!(out.said.is_none());
         std::mem::forget(out);
         all.1.writes = false;
@@ -1052,8 +1301,14 @@ fn stops(waits: bool) {
         all.1.writes &= its.is_none();
         line::known::waits(&mut all.0.line, write(its.unwrap_or_else(anything)));
     }
+    let before = stage(&all);
     all.0.nothing_waits();
     check(&all);
+    let its = if waits { Stage::Written } else { Stage::Comes };
+    kani::cover!(
+        before == its && stage(&all) == Stage::Waits,
+        "it's this one"
+    );
 }
 
 step! { fn it_stops() { stops(false) } }
@@ -1065,37 +1320,104 @@ step! {
         let mut all = any();
         let before = stage(&all);
         let some = all.0.starts_keeping(kani::any(), kani::any());
+        kani::cover!(some.is_some(), "there's something");
+        kani::cover!(some.is_none(), "there's nothing");
         std::mem::forget(some);
         check_on(before, &all);
     }
 }
 
-/// What became of making it safe.
-fn kept(how: Result<io::Result<Vec<u64>>, String>) {
+/// What became of making it safe. How far the byte was, and how it is now.
+fn kept(how: Result<io::Result<Vec<u64>>, String>) -> (Stage, Any) {
     let mut all = any();
     kani::assume(all.0.keeping && !all.1.moves);
     let what = |how| {
         let to = small::Arc::any();
         let (file, count, lost) = kani::any();
-        Some(Kept {
+        [Kept {
             file,
             to,
             count,
             lost,
             how,
-        })
+        }]
     };
-    let whole = all.0.kept(how.map(what));
-    all.1.moves |= whole.first() == Some(&one().file);
+    let (safe, before) = (matches!(&how, Ok(Ok(lost)) if lost.is_empty()), stage(&all));
+    let how = how.map(what);
+    // Nothing came of this one meanwhile, and all of it was made safe.
+    let its = how.as_ref().is_ok_and(|[k]| {
+        let is = |(file, open): &(u64, get::Open)| {
+            *file == k.file && open.lost == k.lost && open.fresh.len() <= k.count
+        };
+        let [a, b, c] = all.0.get.open.each().map(|open| open.is_some_and(is));
+        k.file == one().file && (a || b || c)
+    });
+    let whole = all.0.kept(how);
+    let moves = whole.first() == Some(&one().file);
+    all.1.moves |= moves;
     std::mem::forget(whole);
     check(&all);
+    let (now, ready) = (stage(&all), all.0.get.ready.contains(&one().file));
+    let right = safe && its && all.0.folder == Folder::There;
+    // There's nothing to make safe of an empty one.
+    let some = !one().bytes.is_empty();
+    assert!(!(right && some) || before < Stage::Here || now >= Stage::Safe);
+    assert!(!right || !ready || moves, "nobody moves it");
+    (before, all)
 }
 
-step! { fn it_is_safe() { kept(Ok(Ok(Vec::new()))) } }
-step! { fn some_of_it_is_lost() { kept(Ok(Ok(vec![kani::any_where(|at| *at < MOST)]))) } }
-step! { fn it_cannot_be_made_safe() { kept(Ok(Err(ErrorKind::Other.into()))) } }
-step! { fn it_is_not_there_any_more() { kept(Ok(Err(ErrorKind::NotFound.into()))) } }
-step! { fn its_list_cannot_be_made_safe() { kept(Err(String::new())) } }
+fn loses(first: u8) -> (Stage, Any) {
+    unsafe { FIRST = Some(first) };
+    kept(Ok(Ok(vec![kani::any_where(|at| *at < MOST)])))
+}
+
+step! {
+    fn it_is_safe() {
+        let (before, all) = kept(Ok(Ok(Vec::new())));
+        kani::cover!(before == Stage::Here && stage(&all) == Stage::Safe);
+        kani::cover!(all.1.moves, "it can be moved");
+    }
+}
+step! {
+    #[kani::stub(crate::engine::list::known::fails, fails)]
+    fn some_of_it_is_lost() {
+        let (before, all) = loses(WORKS);
+        kani::cover!(before == Stage::Here && stage(&all) < before, "it has to come again");
+    }
+}
+step! {
+    #[kani::stub(crate::engine::list::known::fails, fails)]
+    fn some_of_it_is_lost_and_the_disk_fails() {
+        let (_, all) = loses(FAILS);
+        kani::cover!(all.0.folder == Folder::New, "nobody knows what it was");
+    }
+}
+step! {
+    #[kani::stub(crate::engine::list::known::fails, fails)]
+    fn some_of_it_is_lost_and_the_list_is_damaged() {
+        let (_, all) = loses(DAMAGED);
+        kani::cover!(all.0.folder == Folder::New, "nobody knows what it was");
+    }
+}
+step! {
+    fn it_cannot_be_made_safe() {
+        let (before, all) = kept(Ok(Err(ErrorKind::Other.into())));
+        kani::cover!(before == Stage::Here && stage(&all) < before, "it has to come again");
+        kani::cover!(all.0.rec.deal.mine.waits.has(Waits::PLACE), "it waits for its folder");
+    }
+}
+step! {
+    fn it_is_not_there_any_more() {
+        let (_, all) = kept(Ok(Err(ErrorKind::NotFound.into())));
+        kani::cover!(all.0.folder == Folder::Unknown, "it's looked at");
+    }
+}
+step! {
+    fn its_list_cannot_be_made_safe() {
+        let (_, all) = kept(Err(String::new()));
+        kani::cover!(all.0.folder == Folder::New, "it's started over");
+    }
+}
 
 step! {
     /// It's noted where a file goes.
@@ -1106,6 +1428,7 @@ step! {
         kani::assume(file != one().file || all.1.moves);
         all.0.get.got.moving.insert(file, path::One(PathBuf::new()));
         check_on(before, &all);
+        kani::cover!(file == one().file, "it's this one");
     }
 }
 
@@ -1117,12 +1440,15 @@ step! {
         kani::assume(all.0.keeping);
         all.0.keeping = false;
         if all.1.moves {
-            let of = its_entry();
-            match kani::any() {
+            let (of, moved) = (its_entry(), kani::any());
+            match moved {
                 true => all.0.has_place(&of, &PathBuf::new()),
                 false => all.0.has_no_place(of.index),
             }
             all.1.moves = false;
+            assert!(!moved || stage(&all) == Stage::Placed);
+            kani::cover!(moved, "it has its place");
+            kani::cover!(!moved, "it's still where it was");
         }
         check_on(before, &all);
     }
@@ -1131,10 +1457,23 @@ step! {
 /// A file can't be moved to its place.
 fn not_moved(why: ErrorKind) {
     let mut all = any();
-    if all.0.not_saved(kani::any(), why.into(), true).is_err() {
+    let (before, file) = (stage(&all), kani::any());
+    let there = all.0.folder == Folder::There;
+    let done = all.0.not_saved(file, why.into(), true);
+    kani::cover!(done.is_err(), "nobody knows which it is");
+    if done.is_err() {
         all.0.lost_track(Error::Closed);
     }
     check(&all);
+    let held = get::known::is_held(&all.0.get) && before < Stage::Placed;
+    kani::cover!(held && file == one().file, "it's only this one");
+    let looks = there && all.0.folder == Folder::Unknown;
+    let gone = why == ErrorKind::NotFound;
+    kani::cover!(!gone || looks, "it's looked at");
+    kani::cover!(
+        gone || all.0.rec.deal.mine.waits.has(Waits::PLACE),
+        "all of them wait"
+    );
 }
 
 step! { fn it_cannot_be_moved() { not_moved(ErrorKind::Other) } }
@@ -1144,11 +1483,16 @@ step! {
     /// Everything has its place, or nothing more comes.
     fn it_is_settled() {
         let mut all = any();
+        let before = all.0.rec.deal.mine.waits.has(Waits::FILES);
         all.0.settles();
         if all.0.takes() {
             check(&all);
+            let waits = all.0.rec.deal.mine.waits.has(Waits::FILES);
+            kani::cover!(!before && waits, "the rest can't be had");
+            kani::cover!(!waits, "something is still to come");
             return;
         }
+        kani::cover!(true, "it has everything");
         // It says that it has everything: so it does.
         let (placed, left) = get::known::is_done(&all.0.get);
         let skipped = ranges::known::has_file(&all.0.get.got.choice.skip);
@@ -1161,12 +1505,37 @@ step! {
 }
 
 step! {
+    /// All that's left can't be had now: it waits, and says why. That's of a single file: whether there's
+    /// another one is what's proven of [`ranges::first_in_none`].
+    fn it_waits_for_what_cannot_be_had() {
+        unsafe { pieces::known::ALONE = true };
+        let mut all = any();
+        kani::assume(is_quiet(&all) && all.0.rec.listed && !all.0.keeping);
+        let get = &mut all.0.get;
+        kani::assume(one().files == 1 && get::known::is_held(get) && get::known::is_wanted(get));
+        kani::assume(get.pieces.is_empty() && get.ready.is_empty() && get.got.moving.is_empty());
+        // Both are noted together: see `Get::hold`. If there's something to say, it's never nothing.
+        let what = get::known::maybe(|| String::from("."));
+        get.held = get::Held::of([Some((0, (1, why(), what))), None, None]);
+        // As many times as anything is said of it.
+        kani::assume(all.0.rec.deal.mine.n < u64::MAX);
+        all.0.settles();
+        check(&all);
+        assert!(all.0.rec.deal.mine.waits.has(Waits::FILES));
+        let why = all.0.rec.why.take();
+        assert!(why.is_some_and(|why| !why.is_empty()), "nobody knows why");
+    }
+}
+
+step! {
     /// What's known of it could be wrong: only what was saved counts.
     fn it_starts_over() {
         let mut all = any();
         kani::assume(all.0.folder == Folder::New);
         all.0.starts_over();
         check(&all);
+        kani::cover!(all.0.folder == Folder::Unknown, "it's looked at next");
+        kani::cover!(all.0.folder == Folder::New, "nobody knows what there should be");
     }
 }
 
@@ -1192,6 +1561,12 @@ fn looks(folder: Folder) {
         let [a, b, c] = look.begun.each();
         all.1.begun = is(a) || is(b) || is(c);
     }
+    kani::cover!(look.is_some() && !all.1.begun, "none of it is here yet");
+    kani::cover!(all.1.begun, "some of it should be there");
+    kani::cover!(
+        all.0.folder == Folder::New,
+        "nobody knows what there should be"
+    );
     std::mem::forget(look);
     check(&all);
 }
@@ -1219,10 +1594,23 @@ fn looked(tried: io::Result<()>) {
     };
     let away = maybe(true).then(PathBuf::new);
     let begun = get::Begun::one(Some((file, kani::any())));
+    let (before, right) = (stage(&all), tried.is_ok());
     let done = all.0.looked((found, begun), tried, away);
     std::mem::forget(done);
     (all.1.looks, all.1.lists, all.1.begun) = Default::default();
     check(&all);
+    let (now, there) = (stage(&all), all.0.folder == Folder::There);
+    let (here, moved) = (
+        before >= Stage::Here,
+        before < Stage::Placed && now == Stage::Placed,
+    );
+    kani::cover!(!right || there && here && now == before, "it's there");
+    kani::cover!(!right || there && here && now < before, "it isn't");
+    kani::cover!(!right || moved, "it's in its place");
+    kani::cover!(
+        right || all.0.rec.deal.mine.waits.has(Waits::PLACE),
+        "it waits for its folder"
+    );
 }
 
 step! { fn it_is_looked_at() { looked(Ok(())) } }
@@ -1234,14 +1622,18 @@ step! {
         let mut all = any();
         let some = ranges::known::any;
         let choice = Choice { skip: some(), high: some(), low: some() };
-        _ = all.0.choose(choice);
+        let before = stage(&all);
+        let done = all.0.choose(choice);
         check(&all);
+        let now = stage(&all);
+        kani::cover!(before < Stage::Placed && now == Stage::Placed, "it isn't wanted any more");
+        kani::cover!(before == Stage::Placed && now == Stage::Unknown, "it's wanted now");
+        kani::cover!(done.is_err() && now == before, "nobody knows which they are");
     }
 }
 
 fn its_entry() -> Listed {
-    let r = one().bytes.clone();
-    list::known::its(one().file, r)
+    its(one().file, one().bytes.clone())
 }
 
 /// Another one may be asked too.
@@ -1265,9 +1657,26 @@ step! {
     fn it_asks_about_files() {
         let mut all = any();
         let (is, held) = (get::known::is_unsought(&all.0.get).1, get::known::is_held(&all.0.get));
-        let mut out = Asks::default();
+        let (mut out, before) = (Asks::default(), stage(&all));
         let next = all.0.asks_about_next(&[lane()], &mut out);
         let more = !matches!(next, Ok(None));
+        let its = |of: &Region| of.files.contains(&one().file);
+        let asks = |of: &Region| its(of) && of.bytes.contains(&one().byte);
+        let whole = |of: &Region| its(of) && of.bytes.is_empty();
+        let of = |what: &dyn Fn(&Region) -> bool| matches!(&next, Ok(Some(of)) if what(of));
+        // Whatever is asked about wasn't before, and is from now on. That no part of a large one is
+        // asked about twice is what's proven of [`get::next_window`].
+        let (now, ready) = (stage(&all), all.0.get.ready.contains(&one().file));
+        let large = one().bytes.end - one().bytes.start > get::WINDOW;
+        assert!(!of(&asks) || (before != Stage::Asked || large) && now > Stage::Unknown);
+        assert!(!of(&whole) || now > Stage::Unknown);
+        assert!(!of(&whole) || ready || !get::known::is_here(&all.0.get).1);
+        assert!(!of(&asks) || out.said.len() == 1, "nobody is asked");
+        kani::cover!(of(&asks), "it's asked about");
+        kani::cover!(of(&whole) && ready, "it's all here");
+        kani::cover!(of(&whole) && !ready, "all of it was asked about");
+        kani::cover!(!more, "nothing is left to ask about");
+        kani::cover!(next.is_err(), "nobody knows which they are");
         if next.is_err() {
             all.0.lost_track(Error::Closed);
         }
@@ -1324,6 +1733,19 @@ pub(super) mod disk {
         pub made: AtomicBool,
         pub there: AtomicBool,
         pub drives: Std<Drives>,
+    }
+
+    /// Any there can be.
+    impl Default for Staging {
+        fn default() -> Self {
+            let [over, made, there] = kani::any::<[bool; 3]>().map(AtomicBool::new);
+            Self {
+                over,
+                made,
+                there,
+                drives: Default::default(),
+            }
+        }
     }
 
     impl Staging {
@@ -1393,16 +1815,3 @@ pub(super) mod disk {
         unreachable!()
     }
 }
-    /// Any there can be.
-    impl Default for Staging {
-        fn default() -> Self {
-            let [over, made, there] = kani::any::<[bool; 3]>().map(AtomicBool::new);
-            Self {
-                over,
-                made,
-                there,
-                drives: Default::default(),
-            }
-        }
-    }
-

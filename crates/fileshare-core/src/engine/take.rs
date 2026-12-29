@@ -2,7 +2,10 @@
 //! belongs. What there is to know for that is in [`get`](super::get).
 
 #[cfg(kani)]
-use super::small::{HashMap, HashSet};
+use super::{
+    asked::{ServeReq, What},
+    small::{HashMap, HashSet},
+};
 use super::{
     deal::{Folder, Question, Transfer},
     fsio::{self, Spot},
@@ -1874,6 +1877,40 @@ mod tests {
         std::fs::remove_file(at)?;
         assert!(!t.why_held().is_empty());
         Ok(())
+    }
+}
+
+/// Whether an honest sender may answer that, if it runs and nobody paused it. A question about files is
+/// about one here: what's said of several is one after the other. What isn't sent is said with why.
+#[cfg(kani)]
+pub(super) fn is_answer(question: &ServeReq, answer: &Msg) -> bool {
+    // At once, not byte by byte.
+    let number = |id: &TransferId| u128::from_ne_bytes(id.0);
+    let is_its = |id: &TransferId| number(id) == number(&question.id);
+    match (&question.what, answer) {
+        (_, Msg::Over { id, .. }) => is_its(id),
+        (What::Page(page), Msg::List { id, page: of, .. }) => is_its(id) && of == page,
+        (
+            What::Cuts(of),
+            Msg::Cuts {
+                id,
+                of: these,
+                cuts,
+                not,
+            },
+        ) => {
+            let all = cuts.iter().map(|(len, _)| u64::from(*len)).sum::<u64>();
+            let whole =
+                all == of.bytes.end - of.bytes.start && cuts.iter().all(|(len, _)| *len > 0);
+            let left = cuts.is_empty() && not.iter().any(|n| n.files.contains(&of.files.start));
+            is_its(id) && these == of && if not.is_empty() { whole } else { left }
+        }
+        (What::Piece(at), Msg::Pieces { id, what, by, data }) => {
+            let all = what.iter().map(|(_, len)| u64::from(*len)).sum::<u64>();
+            is_its(id) && what.contains(at) && (!by.is_empty() || data.len() as u64 == all)
+        }
+        (What::Piece(at), Msg::Without { id, what, .. }) => is_its(id) && what.contains(at),
+        _ => false,
     }
 }
 

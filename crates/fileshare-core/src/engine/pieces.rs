@@ -360,10 +360,13 @@ mod proofs {
         let (at, other): (_, u64) = (kani::any(), kani::any());
         kani::assume(other != at);
         let was = it.place(other);
+        let hash = |at| it.all.get(&at).map(|k| k.piece.hash);
+        let waits = was == Some(Where::Twin) && hash(at) == hash(other);
         it.forget(at);
         assert!(it.place(at).is_none());
         let now = it.place(other);
-        assert!(now == was || was == Some(Where::Twin) && now == Some(Where::Todo));
+        assert!(now == if waits { Some(Where::Todo) } else { was });
+        kani::cover!(waits, "it waited for that one");
         is_right(&it);
     }
 
@@ -627,9 +630,13 @@ pub(super) mod known {
             && (is_its || its.as_ref() != Some(bytes))
     }
 
+    /// A sender cuts a file in the same way each time, unless it's another one by now.
+    pub static mut AS_BEFORE: bool = false;
+
     pub fn last_in<H: Ord + Copy>(it: &Pieces<H>, bytes: Range<u64>) -> Option<Range<u64>> {
         let last = kani::any::<bool>().then_some(kani::any()..kani::any());
         kani::assume(may_be_last(&its(it), &bytes, &last));
+        kani::assume(unsafe { !AS_BEFORE } || last.is_none() || last.as_ref() == Some(&bytes));
         last
     }
 
@@ -638,8 +645,12 @@ pub(super) mod known {
         (n > 0 || was.is_none()) && todo.is_none_or(|(piece, _)| waiting >= u64::from(piece.len))
     }
 
+    /// There are no others.
+    pub static mut ALONE: bool = false;
+
     pub fn len<H: Ord + Copy>(it: &Pieces<H>) -> usize {
-        kani::any_where(|n| may_count(&its(it), *n, u64::MAX))
+        let is = |n: usize| unsafe { !ALONE } || n == usize::from(its(it).is_some());
+        kani::any_where(|n| may_count(&its(it), *n, u64::MAX) && is(*n))
     }
 
     pub fn is_empty<H: Ord + Copy>(it: &Pieces<H>) -> bool {
