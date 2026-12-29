@@ -25,7 +25,6 @@ use crate::{
     Error, Result, PROTOCOL_VERSION,
 };
 use async_trait::async_trait;
-use futures::{future::BoxFuture, FutureExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -358,36 +357,6 @@ pub(super) fn smaller(data: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok((z.len() + z.len() / 16 < data.len()).then_some(z))
 }
 
-/// Which of the changers a device has change the chunks of a transfer to one with `theirs`, in
-/// order: those with these `names`, and whichever needn't.
-async fn agree<'a>(
-    mut all: Vec<Arc<dyn Changer>>,
-    names: &'a [String],
-    mut about: About,
-    theirs: impl Fn(&str) -> Option<String>,
-    there: impl Fn(&'a str) -> BoxFuture<'a, Result<Arc<dyn Changer>>>,
-) -> Result<Vec<Arc<dyn Changer>>> {
-    all.retain(|c| c.optional() && c.does().pack);
-    for name in names {
-        // Once, whatever it was when it was chosen.
-        all.retain(|c| c.name() != name);
-        all.push(there(name).await?);
-    }
-    all.sort_by(|a, b| (a.order(), a.name()).cmp(&(b.order(), b.name())));
-    let mut chain = Vec::new();
-    for c in all {
-        about.theirs = theirs(c.name());
-        if c.begin(&about).await.map_err(of(&*c))? {
-            if about.theirs.is_none() {
-                let why = "the other device doesn't have this module".into();
-                return Err(of(&*c)(Error::Unsupported(why)));
-            }
-            chain.push(c);
-        }
-    }
-    Ok(chain)
-}
-
 /// What these make of a piece, and which of them did something to it. Those that needn't are only
 /// asked if it's `worth` it.
 pub(super) async fn pack(
@@ -435,9 +404,11 @@ impl Packed {
             true => self.data.len() == self.at.1 as usize,
             false => self.data.len() <= MAX_PACKED,
         };
-        let why = "what it gave back isn't as long as it was";
-        fits.then_some(())
-            .ok_or_else(|| of(c)(Error::Other(why.into())))
+        if !fits {
+            let why = "what it gave back isn't as long as it was";
+            return Err(of(c)(Error::Other(why.into())));
+        }
+        Ok(())
     }
 }
 
@@ -564,6 +535,36 @@ impl Node {
         })
     }
 
+    /// Which changers change the chunks of a transfer to a device that's connected, in order: those
+    /// with these `names`, and of `all` whichever needn't.
+    async fn agree(
+        &self,
+        mut about: About,
+        mut all: Vec<Arc<dyn Changer>>,
+        names: &[String],
+    ) -> Result<Vec<Arc<dyn Changer>>> {
+        let theirs = about.peer.map(|p| self.theirs(&p)).unwrap_or_default();
+        all.retain(|c| c.optional() && c.does().pack);
+        for name in names {
+            // Once, whatever it was when it was chosen.
+            all.retain(|c| c.name() != name);
+            all.push(self.changer(name).await?);
+        }
+        all.sort_by(|a, b| (a.order(), a.name()).cmp(&(b.order(), b.name())));
+        let mut chain = Vec::new();
+        for c in all {
+            about.theirs = theirs.get(c.name()).cloned();
+            if c.begin(&about).await.map_err(of(&*c))? {
+                if about.theirs.is_none() {
+                    let why = "the other device doesn't have this module".into();
+                    return Err(of(&*c)(Error::Unsupported(why)));
+                }
+                chain.push(c);
+            }
+        }
+        Ok(chain)
+    }
+
     /// What changes the pieces of a transfer from here.
     pub(super) async fn chain(&self, id: &TransferId) -> Result<Vec<Arc<dyn Changer>>> {
         let (all, about, names, anew) = {
@@ -579,10 +580,7 @@ impl Node {
             let about = About::of(t, others || !names.is_empty());
             (all, about, names, t.anew)
         };
-        let theirs = about.peer.map(|p| self.theirs(&p)).unwrap_or_default();
-        let theirs = |name: &str| theirs.get(name).cloned();
-        let there = |name| self.changer(name).boxed();
-        let chain = agree(all, &names, about, theirs, there).await?;
+        let chain = self.agree(about, all, &names).await?;
         self.with(id, |t| t.agrees_on(anew, &chain));
         Ok(chain)
     }
@@ -1527,8 +1525,14 @@ mod proofs {
                 kani::cover!(asks, "it's found out");
                 kani::cover!(!t.agreeing, "it goes on");
             }
-            true => assert!(matches!(step, Some(Step::Lists))),
-            false => assert!(matches!(step, Some(Step::Looks))),
+            true => {
+                assert!(matches!(step, Some(Step::Lists)));
+                kani::cover!(true, "its files are looked for again");
+            }
+            false => {
+                assert!(matches!(step, Some(Step::Looks)));
+                kani::cover!(true, "it's asked for again");
+            }
         }
     }
 }
@@ -1738,6 +1742,19 @@ mod tests {
         slowly(&ann, None);
         assert_eq!(ann.chain(&id).await.unwrap().len(), 1);
         assert!(happens(|| is(&bob, id, Status::Completed)).await);
+    }
+
+    /// One that's chosen twice changes each piece once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_is_used_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = [1, 2].map(|key| Some(Arc::new(Lock::new(key))));
+        let ([ann, bob], id) = sent(dir.path(), locks).await;
+        ann.with(&id, |t| t.rec.packs.push("lock".into()));
+        ann.agree_anew(bob.peer_id());
+        let chain = ann.chain(&id).await.unwrap();
+        let names: Vec<_> = chain.iter().map(|c| c.name()).collect();
+        assert_eq!(names, ["lock", ZSTD]);
     }
 
     /// Makes every piece as long as that.
