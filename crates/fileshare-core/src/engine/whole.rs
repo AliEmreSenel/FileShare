@@ -2302,6 +2302,119 @@ step! {
 }
 
 step! {
+    /// One of the others sends it.
+    #[kani::stub(<PeerId as Same>::eq, crate::engine::shares::proofs::is_who)]
+    fn another_sends_it() {
+        let mut all = any();
+        all.0.swarm = Some(shares::proofs::with_others(WHO));
+        let (before, its) = (stage(&all), its_place(&all));
+        let (at, len) = kani::any();
+        let full = line::known::full(all.0.load());
+        let came = all.0.comes(Some(WHO[0]), vec![(at, len)], Vec::new(), &full, None);
+        let is = |came: &line::Came| came.expected.first().is_some_and(|(.., to)| is_among(its, to));
+        let waits = line::known::waiting(&all.0.line);
+        let written = came.as_ref().is_some_and(is) || waits.is_some_and(is);
+        all.1.writes |= written;
+        kani::cover!(written && came.is_some(), "it's written");
+        kani::cover!(written && waits.is_some(), "it waits for that");
+        std::mem::forget(came);
+        check(&all);
+        assert!(at == its && !written || stage(&all) >= before);
+        std::mem::forget(all.0.swarm.take());
+    }
+}
+
+/// What came with it isn't written: nothing is left behind because of that. If the list can't be read
+/// they're all given up, as one by itself is.
+fn wrote_after(how: Option<io::Result<()>>) {
+    let mut all = any();
+    // There's room for three.
+    kani::assume(all.0.get.open.len() < 2);
+    let known = pieces::known::its(&all.0.get.pieces);
+    kani::assume(known.is_some_and(|(_, place)| place == Where::Writing));
+    let (its, other) = (known.unwrap().0, one_listed().1);
+    // None is empty: see `Get::known`.
+    kani::assume(other.file != one().file && others(&other) && other.len > 0);
+    let its = Write {
+        copied: false,
+        ..write(its)
+    };
+    let open = get::known::is_to(&all.0.get, &its.to);
+    let both = [(write(other), how), (its, Some(Ok(())))];
+    std::mem::forget(all.0.wrote(both, kani::any(), kani::any()));
+    all.1.writes = false;
+    check(&all);
+    assert!(!open || stage(&all) >= Stage::Here);
+    kani::cover!(open, "it's here, although the first one failed");
+}
+
+step! {
+    #[kani::stub(crate::engine::list::known::fails, reads)]
+    fn it_is_written_after_a_damaged_one() { wrote_after(None) }
+}
+step! {
+    #[kani::stub(crate::engine::list::known::fails, reads)]
+    fn it_is_written_after_one_that_cannot_be() { wrote_after(Some(Err(ErrorKind::Other.into()))) }
+}
+step! {
+    #[kani::stub(crate::engine::list::known::fails, reads)]
+    fn it_is_written_after_one_whose_folder_is_gone() {
+        wrote_after(Some(Err(ErrorKind::NotFound.into())))
+    }
+}
+
+/// Something is wrong with another one that's made safe together with it. That changes nothing of
+/// this one, and the next is looked at: what's said of it counts as if it were alone.
+fn kept_after(how: io::Result<Vec<u64>>) {
+    any_one();
+    let mut it = ManuallyDrop::new(get::known::any(None));
+    let is = |it: &get::Get| {
+        let safe = ranges::known::has_byte(&it.got.safe);
+        let ready = it.ready.contains(&one().file);
+        let fresh = get::known::unsafe_parts(it);
+        let fresh = fresh.map(|(first, n, lost)| (first.map(|s| (s.at, s.len)), n, lost));
+        (get::known::is_here(it), safe, ready, fresh)
+    };
+    let before = is(&it);
+    let (to, count, lost) = (small::Arc::any(), kani::any(), kani::any());
+    let kept = Kept {
+        file: kani::any_where(|file| *file != one().file && *file < one().files),
+        to,
+        count,
+        lost,
+        how,
+    };
+    let done = ManuallyDrop::new(it.kept([kept], &list::known::any()));
+    assert!(done.is_ok(), "nobody looks at the next one");
+    assert!(is(&it) == before);
+    kani::cover!(done.as_ref().is_ok_and(|done| done.lost), "it's lost");
+    kani::cover!(before.3.is_some() && before.2, "this one can be moved then");
+}
+
+step! {
+    #[kani::stub(crate::engine::list::known::fails, reads)]
+    fn it_is_safe_after_one_that_is_lost() { kept_after(Ok(Vec::from([kani::any()]))) }
+}
+step! {
+    #[kani::stub(crate::engine::list::known::fails, reads)]
+    fn it_is_safe_after_one_that_cannot_be() { kept_after(Err(ErrorKind::Other.into())) }
+}
+
+step! {
+    /// Two of what was asked for don't come, as is said on the session that they were asked on.
+    fn two_do_not_come() {
+        let mut all = any();
+        let before = stage(&all);
+        let (sess, what): (u64, [At; 2]) = kani::any();
+        all.0.hears_without(sess, &what, &[]);
+        check(&all);
+        let is = before == Stage::Comes && stage(&all) == Stage::Waits;
+        assert!(is || stage(&all) == before);
+        kani::cover!(is && what[1].0 == its_place(&all) && what[0].0 != what[1].0, "it's the last");
+    }
+}
+
+step! {
     /// What the next files are made of is asked about, as long as there are any.
     fn it_asks_about_files() {
         let mut all = any();
