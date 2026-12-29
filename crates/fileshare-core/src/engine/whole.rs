@@ -1846,6 +1846,44 @@ step! {
 }
 
 step! {
+    fn it_stays_unknown_if_others_come() {
+        it_stays_unknown(|all| {
+            let to = all.0.expects_one(kani::any(), kani::any());
+            kani::cover!(!to.is_empty(), "others do");
+            std::mem::forget(to);
+            Ok(())
+        });
+    }
+}
+step! {
+    fn it_stays_unknown_if_others_are_found() {
+        it_stays_unknown(|all| {
+            let to = all.0.finds(kani::any(), kani::any());
+            kani::cover!(!to.is_empty(), "others are");
+            std::mem::forget(to);
+            Ok(())
+        });
+    }
+}
+step! {
+    fn it_stays_unknown_if_others_do_not_come() {
+        it_stays_unknown(|all| {
+            let gone: u64 = kani::any();
+            match kani::any() {
+                0u8 => all.0.nothing_comes(|sess| sess == gone),
+                1 => all.0.comes_not(gone, kani::any()),
+                2 => all.0.not_here(&[one_listed().1]),
+                3 => all.0.asks_for(now(), (PeerId([0; 32]), &mut lane()), kani::any()),
+                4 => all.0.tries_all(),
+                _ => all.0.rests(),
+            }
+            kani::cover!(all.0.regions.is_empty(), "nobody is asked any more");
+            Ok(())
+        });
+    }
+}
+
+step! {
     fn it_stays_unknown_if_others_are_moved() {
         it_stays_unknown(|all| {
             let of = List::get(&list::known::any(), one_listed().0)?;
