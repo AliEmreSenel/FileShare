@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 flags=(-Z unstable-options -Z stubbing --no-memory-safety-checks --no-assertion-reach-checks
   --output-format terse --harness-timeout 40m -j "${JOBS:-1}")
 for only in "$@"; do flags+=(--harness "$only"); done
-crates=(core daemon nat rendezvous bluetooth)
+crates=(core daemon discovery nat rendezvous bluetooth)
 # A proof that never gets as far as what it's about proves nothing, but Kani lets that pass.
 cargo kani "${crates[@]/#/-pfileshare-}" --lib "${flags[@]}" | awk '
   { print }

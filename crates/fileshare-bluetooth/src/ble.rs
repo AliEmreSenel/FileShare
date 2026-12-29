@@ -12,13 +12,16 @@
 
 use crate::link;
 use async_trait::async_trait;
+#[cfg(kani)]
+use fileshare_core::engine::small::HashMap;
 use fileshare_core::{
     discovery::{Discovery, PeerRecord, SignedPeerRecord},
     hidden::{Circle, Said},
     Identity, PeerId, Result,
 };
+#[cfg(not(kani))]
+use std::collections::HashMap;
 use std::{
-    collections::HashMap,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
@@ -36,29 +39,62 @@ const NEARBY_FOR: Duration = Duration::from_secs(150);
 const REREAD_AFTER: Duration = Duration::from_secs(60);
 /// After a read that didn't work. Longer than one may take.
 const RETRY_AFTER: Duration = Duration::from_secs(20);
-const MAX_SEEN: usize = 256;
+const MAX_SEEN: usize = if cfg!(kani) { 2 } else { 256 };
 
 /// What the platform code and the discovery backend share.
 #[derive(Default)]
 pub struct Shared {
     served: RwLock<Option<Vec<u8>>>,
-    seen: Mutex<HashMap<PeerId, Seen>>,
+    near: Mutex<Near>,
     /// When each Bluetooth address is next due a read.
     due: Mutex<HashMap<String, Instant>>,
     circle: Arc<Circle>,
     pub(crate) links: link::Links,
 }
 
+/// Who is nearby.
+#[derive(Default)]
+struct Near(HashMap<PeerId, Seen>);
+
 struct Seen {
     record: SignedPeerRecord,
+    /// The record's number.
+    seq: u64,
     at: Instant,
     /// The Bluetooth address it was read from.
     address: String,
 }
 
 impl Seen {
-    fn is_nearby(&self) -> bool {
-        self.at.elapsed() < NEARBY_FOR
+    fn is_nearby(&self, now: Instant) -> bool {
+        now.duration_since(self.at) < NEARBY_FOR
+    }
+}
+
+impl Near {
+    fn all(&self, now: Instant) -> impl Iterator<Item = (&PeerId, &Seen)> {
+        self.0.iter().filter(move |(_, s)| s.is_nearby(now))
+    }
+
+    fn get(&self, peer: &PeerId, now: Instant) -> Option<&Seen> {
+        self.0.get(peer).filter(|s| s.is_nearby(now))
+    }
+
+    /// `peer` was just `seen`, unless there are too many.
+    fn add(&mut self, peer: PeerId, mut seen: Seen) -> bool {
+        let now = seen.at;
+        self.0.retain(|_, s| s.is_nearby(now));
+        let known = self.0.remove(&peer);
+        if known.is_none() && self.0.len() >= MAX_SEEN {
+            return false;
+        }
+        // An older record than the one we have (from another address, say)
+        // still says the device is here.
+        if let Some(newer) = known.filter(|old| old.seq > seen.seq) {
+            (seen.record, seen.seq) = (newer.record, newer.seq);
+        }
+        self.0.insert(peer, seen);
+        true
     }
 }
 
@@ -101,46 +137,34 @@ impl Shared {
             self.due.lock().unwrap().insert(address.to_string(), next);
         }
         let (signed, record) = heard?;
-        let mut seen = self.seen.lock().unwrap();
-        seen.retain(|_, s| s.is_nearby());
-        if seen.len() >= MAX_SEEN && !seen.contains_key(&record.peer) {
-            return None;
-        }
-        // An older record than the one we have (from another address, say)
-        // still says the device is here.
-        let newest = match seen.remove(&record.peer) {
-            Some(old) if (old.record.verify(0)).is_ok_and(|o| o.seq > record.seq) => old.record,
-            _ => signed,
+        let seen = Seen {
+            record: signed,
+            seq: record.seq,
+            at: Instant::now(),
+            address: address.to_string(),
         };
-        seen.insert(
-            record.peer,
-            Seen {
-                record: newest,
-                at: Instant::now(),
-                address: address.to_string(),
-            },
-        );
-        Some(record.peer)
+        let added = self.near.lock().unwrap().add(record.peer, seen);
+        added.then_some(record.peer)
     }
 
     fn nearby(&self) -> Vec<SignedPeerRecord> {
-        let seen = self.seen.lock().unwrap();
-        let nearby = seen.values().filter(|s| s.is_nearby());
-        nearby.map(|s| s.record.clone()).collect()
+        let near = self.near.lock().unwrap();
+        near.all(Instant::now())
+            .map(|(_, s)| s.record.clone())
+            .collect()
     }
 
     /// The Bluetooth address of a FileShare device nearby.
     pub(crate) fn address_of(&self, peer: &PeerId) -> Option<String> {
-        let seen = self.seen.lock().unwrap();
-        let s = seen.get(peer).filter(|s| s.is_nearby())?;
-        Some(s.address.clone())
+        let near = self.near.lock().unwrap();
+        Some(near.get(peer, Instant::now())?.address.clone())
     }
 
     /// The FileShare device at a Bluetooth address, if one is nearby.
     fn peer_at(&self, address: &str) -> Option<PeerId> {
-        let seen = self.seen.lock().unwrap();
-        let mut nearby = seen.iter().filter(|(_, s)| s.is_nearby());
-        nearby.find(|(_, s)| s.address == address).map(|(p, _)| *p)
+        let near = self.near.lock().unwrap();
+        let mut all = near.all(Instant::now());
+        all.find(|(_, s)| s.address == address).map(|(p, _)| *p)
     }
 }
 
@@ -330,8 +354,8 @@ impl Discovery for BleDiscovery {
 
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
         self.shared.circle.seek(*peer);
-        let seen = self.shared.seen.lock().unwrap();
-        let here = seen.get(peer).filter(|s| s.is_nearby());
+        let near = self.shared.near.lock().unwrap();
+        let here = near.get(peer, Instant::now());
         Ok(here.map(|s| s.record.clone()).into_iter().collect())
     }
 
@@ -420,7 +444,7 @@ mod tests {
         let value = trimmed(&record(&id, 2), &id, None, &Circle::default()).unwrap();
         ble.shared.found("AA", &value);
         assert_eq!(ble.lookup(&id.peer_id()).await.unwrap().len(), 1);
-        for seen in ble.shared.seen.lock().unwrap().values_mut() {
+        for seen in ble.shared.near.lock().unwrap().0.values_mut() {
             seen.at -= NEARBY_FOR;
         }
         assert!(ble.nearby().await.unwrap().is_empty());
@@ -504,5 +528,68 @@ mod tests {
         assert_eq!(ble.state(), (false, None));
         shut.send(true).unwrap();
         task.await.unwrap();
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use std::cmp::PartialEq as Same;
+
+    fn same(a: &PeerId, b: &PeerId) -> bool {
+        a.0[0] == b.0[0]
+    }
+
+    fn any_peer() -> PeerId {
+        PeerId([kani::any_where(|p| *p < 3); 32])
+    }
+
+    fn any_seen() -> Seen {
+        let secs: u32 = kani::any();
+        Seen {
+            record: SignedPeerRecord {
+                bytes: Vec::new(),
+                sig: Vec::new(),
+            },
+            seq: kani::any(),
+            at: unsafe { std::mem::transmute([u64::from(secs), 0]) },
+            address: String::new(),
+        }
+    }
+
+    /// Whoever is read is there, unless there are too many already: of those nobody has to go for
+    /// that. What it said last counts, whenever that's read.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(<PeerId as Same>::eq, same)]
+    fn who_was_read_is_near() {
+        let one = || kani::any::<bool>().then(|| (any_peer(), any_seen()));
+        let (a, b) = (one(), one());
+        if let (Some((a, _)), Some((b, _))) = (&a, &b) {
+            kani::assume(a != b);
+        }
+        let mut near = Near(HashMap::of([a, b, None]));
+        // One of all there are.
+        let (peer, seen, who) = (any_peer(), any_seen(), any_peer());
+        let (now, seq) = (seen.at, seen.seq);
+        let known = |near: &Near| near.get(&who, now).map(|s| (s.at, s.seq));
+        let was = known(&near);
+        // The clock doesn't go back.
+        kani::assume(was.is_none_or(|(at, _)| at <= now));
+        let added = near.add(peer, seen);
+        let is = known(&near);
+        let count = near.0.len();
+        assert!(count <= MAX_SEEN && near.0.contains_key(&who) == is.is_some());
+        if who != peer {
+            assert!(is == was);
+        } else if added {
+            let newest = was.map_or(seq, |(_, old)| seq.max(old));
+            assert!(is == Some((now, newest)));
+            kani::cover!(newest > seq, "it's from before");
+            kani::cover!(was.is_none() && count == 2);
+        } else {
+            assert!(was.is_none() && is.is_none() && count == MAX_SEEN);
+            kani::cover!(true, "there are too many");
+        }
     }
 }

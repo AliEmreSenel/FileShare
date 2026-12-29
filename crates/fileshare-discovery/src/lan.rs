@@ -13,6 +13,8 @@ use crate::{
 };
 use async_trait::async_trait;
 use data_encoding::BASE64URL_NOPAD;
+#[cfg(kani)]
+use fileshare_core::engine::small::HashMap;
 use fileshare_core::{
     discovery::{Discovery, PeerRecord, SignedPeerRecord},
     hidden::{self, Circle, Said},
@@ -23,8 +25,9 @@ use futures::stream::{self, BoxStream};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
+#[cfg(not(kani))]
+use std::collections::HashMap;
 use std::{
-    collections::HashMap,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -248,25 +251,24 @@ struct Heard<K, T>(HashMap<K, Entry<T>>);
 struct Entry<T> {
     it: T,
     at: u64,
-    /// No use after this.
-    until: u64,
+    /// How long it's of use after that.
+    long: u64,
 }
 
-impl<K: Clone + Eq + std::hash::Hash, T> Heard<K, T> {
+impl<K: Clone + Ord + std::hash::Hash, T> Heard<K, T> {
     /// Only what's of use at `now`.
     fn prune(&mut self, now: u64) {
         self.0.retain(|_, e| {
-            // The clock was put back: no longer than if it was heard now.
-            let ahead = e.at.saturating_sub(now);
-            (e.at, e.until) = (e.at - ahead, e.until - ahead);
-            e.until >= now
+            // The clock may have been put back.
+            e.at = e.at.min(now);
+            now - e.at <= e.long
         });
     }
 
     /// Keep `it`, and `max` at most: those heard of last. Gives the one that had to go.
-    fn add(&mut self, about: K, it: T, now: u64, until: u64, max: usize) -> Option<T> {
+    fn add(&mut self, about: K, it: T, now: u64, long: u64, max: usize) -> Option<T> {
         self.prune(now);
-        self.0.insert(about.clone(), Entry { it, at: now, until });
+        self.0.insert(about.clone(), Entry { it, at: now, long });
         if self.0.len() <= max.max(1) {
             return None;
         }
@@ -276,8 +278,85 @@ impl<K: Clone + Eq + std::hash::Hash, T> Heard<K, T> {
     }
 }
 
+/// Who is nearby.
+#[derive(Clone)]
+struct Near {
+    /// What each said last, and its number.
+    peers: Heard<PeerId, (u64, SignedPeerRecord)>,
+    /// Those that mDNS has, by what they're called there: it says when one is
+    /// gone. It tells of each once.
+    listed: Heard<String, PeerId>,
+}
+
+impl Near {
+    fn prune(&mut self, now: u64) {
+        self.peers.prune(now);
+        self.listed.prune(now);
+    }
+
+    fn get(&self, peer: &PeerId) -> Option<SignedPeerRecord> {
+        Some(self.peers.0.get(peer)?.it.1.clone())
+    }
+
+    /// `peer` said that, with the number `seq`. Whether it's something new, or
+    /// nothing if it's older than what's known.
+    fn hear(
+        &mut self,
+        peer: PeerId,
+        seq: u64,
+        said: SignedPeerRecord,
+        now: u64,
+        cfg: &LanConfig,
+    ) -> Option<bool> {
+        self.prune(now);
+        let known = self.peers.0.get(&peer).map(|e| e.it.0);
+        if known > Some(seq) {
+            return None;
+        }
+        let long = match self.is_listed(&peer) {
+            true => LISTED_SECS,
+            false => cfg.peer_ttl_secs,
+        };
+        let max = cfg.max_cached_peers;
+        self.peers.add(peer, (seq, said), now, long, max);
+        Some(known < Some(seq))
+    }
+
+    /// mDNS has a device, until it says otherwise.
+    fn list(&mut self, name: String, peer: PeerId, now: u64, cfg: &LanConfig) {
+        // The name may have been another's.
+        self.unlist(&name, cfg.peer_ttl_secs);
+        let max = cfg.max_cached_peers;
+        if let Some(other) = self.listed.add(name, peer, now, u64::MAX, max) {
+            self.unlisted(other, cfg.peer_ttl_secs);
+        }
+        if let Some(known) = self.peers.0.get_mut(&peer) {
+            (known.at, known.long) = (now, LISTED_SECS);
+        }
+    }
+
+    /// mDNS doesn't have it any more.
+    fn unlist(&mut self, name: &str, ttl: u64) {
+        if let Some(was) = self.listed.0.remove(name) {
+            self.unlisted(was.it, ttl);
+        }
+    }
+
+    /// Unless it's listed by another name, it's there as long as it's heard.
+    fn unlisted(&mut self, peer: PeerId, ttl: u64) {
+        let listed = self.is_listed(&peer);
+        if let Some(known) = self.peers.0.get_mut(&peer).filter(|_| !listed) {
+            known.long = known.long.min(ttl);
+        }
+    }
+
+    fn is_listed(&self, peer: &PeerId) -> bool {
+        self.listed.0.values().any(|e| e.it == *peer)
+    }
+}
+
 /// What is asked for on the network.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Asked {
     Peer(PeerId),
     Nameplate(String),
@@ -307,15 +386,12 @@ impl Limiter {
 struct LanState {
     /// Devices that weren't there a moment ago, or have a new record.
     appearing: broadcast::Sender<PeerId>,
-    /// Those that mDNS has, by what they're called there: it says when one is
-    /// gone. It tells of each once.
-    listed: Heard<String, PeerId>,
+    near: Near,
     /// Those that can't be told: who they are may be known later.
     unknown: Heard<String, Said>,
     local_record: Option<SignedPeerRecord>,
     local_nameplates: HashMap<String, (SignedPeerRecord, u64)>,
     local_relay: Option<(SignedRelayAnnouncement, u64)>,
-    peers: Heard<PeerId, (SignedPeerRecord, PeerRecord)>,
     nameplates: Heard<String, SignedPeerRecord>,
     relays: Heard<PeerId, RelayAnnouncement>,
     limiter: Limiter,
@@ -325,12 +401,14 @@ impl LanState {
     fn new(min_interval: Duration) -> Self {
         Self {
             appearing: broadcast::channel(64).0,
-            listed: Heard(HashMap::new()),
+            near: Near {
+                peers: Heard(HashMap::new()),
+                listed: Heard(HashMap::new()),
+            },
             unknown: Heard(HashMap::new()),
             local_record: None,
             local_nameplates: HashMap::new(),
             local_relay: None,
-            peers: Heard(HashMap::new()),
             nameplates: Heard(HashMap::new()),
             relays: Heard(HashMap::new()),
             limiter: Limiter {
@@ -346,8 +424,7 @@ impl LanState {
     }
 
     fn prune(&mut self, now: u64) {
-        self.listed.prune(now);
-        self.peers.prune(now);
+        self.near.prune(now);
         self.nameplates.prune(now);
         self.relays.prune(now);
         self.unknown.prune(now);
@@ -355,35 +432,10 @@ impl LanState {
         self.local_relay.take_if(|(_, until)| *until <= now);
     }
 
-    /// mDNS has a device, until it says otherwise.
-    fn list(&mut self, name: String, peer: PeerId, now: u64, cfg: &LanConfig) {
-        // The name may have been another's.
-        self.unlist(&name, cfg.peer_ttl_secs);
-        let max = cfg.max_cached_peers;
-        if let Some(other) = self.listed.add(name, peer, now, u64::MAX, max) {
-            self.unlisted(other, cfg.peer_ttl_secs);
-        }
-        if let Some(known) = self.peers.0.get_mut(&peer) {
-            (known.at, known.until) = (now, now.saturating_add(LISTED_SECS));
-        }
-    }
-
     /// mDNS doesn't have it any more.
     fn unlist(&mut self, name: &str, ttl: u64) {
         self.unknown.0.remove(name);
-        if let Some(was) = self.listed.0.remove(name) {
-            self.unlisted(was.it, ttl);
-        }
-    }
-
-    /// Unless it's listed by another name, it's there as long as it's heard.
-    fn unlisted(&mut self, peer: PeerId, ttl: u64) {
-        if self.is_listed(&peer) {
-            return;
-        }
-        if let Some(known) = self.peers.0.get_mut(&peer) {
-            known.until = known.until.min(known.at.saturating_add(ttl));
-        }
+        self.near.unlist(name, ttl);
     }
 
     /// We've come to know of someone who may be here already.
@@ -395,12 +447,8 @@ impl LanState {
             let peer = record.peer;
             let heard = DecodedBeacon::Announce { signed, record };
             self.hear(heard, me, circle, cfg, now, Instant::now());
-            self.list(name, peer, now, cfg);
+            self.near.list(name, peer, now, cfg);
         }
-    }
-
-    fn is_listed(&self, peer: &PeerId) -> bool {
-        self.listed.0.values().any(|e| e.it == *peer)
     }
 
     /// Something verified was heard on the network, at `now`: whether it is
@@ -418,20 +466,15 @@ impl LanState {
         let max = cfg.max_cached_peers;
         let answer = match heard {
             DecodedBeacon::Announce { signed, record } => {
-                let known = self.peers.0.get(&record.peer);
-                if record.peer == me || known.is_some_and(|e| e.it.1.seq > record.seq) {
+                let (peer, seq) = (record.peer, record.seq);
+                if peer == me {
                     return (false, None);
                 }
-                if known.is_none_or(|e| e.it.1.seq < record.seq) {
-                    let _ = self.appearing.send(record.peer);
+                let taken = self.near.hear(peer, seq, signed, now, cfg);
+                if taken == Some(true) {
+                    let _ = self.appearing.send(peer);
                 }
-                let until = match self.is_listed(&record.peer) {
-                    true => now.saturating_add(LISTED_SECS),
-                    false => now.saturating_add(cfg.peer_ttl_secs),
-                };
-                self.peers
-                    .add(record.peer, (signed, record), now, until, max);
-                return (true, None);
+                return (taken.is_some(), None);
             }
             DecodedBeacon::AnnounceNameplate {
                 nameplate,
@@ -441,8 +484,8 @@ impl LanState {
                 if record.peer == me {
                     return (false, None);
                 }
-                let until = now.saturating_add(cfg.nameplate_ttl_secs);
-                self.nameplates.add(nameplate, signed, now, until, max);
+                let long = cfg.nameplate_ttl_secs;
+                self.nameplates.add(nameplate, signed, now, long, max);
                 return (true, None);
             }
             DecodedBeacon::AnnounceRelay { announcement, .. } => {
@@ -450,9 +493,8 @@ impl LanState {
                 if announcement.peer == me || known.is_some_and(|e| e.it.ts > announcement.ts) {
                     return (false, None);
                 }
-                let until = now.saturating_add(RELAY_ANNOUNCE_TTL_SECS);
-                self.relays
-                    .add(announcement.peer, announcement, now, until, max);
+                let (peer, long) = (announcement.peer, RELAY_ANNOUNCE_TTL_SECS);
+                self.relays.add(peer, announcement, now, long, max);
                 return (true, None);
             }
             DecodedBeacon::QueryPeer => {
@@ -934,7 +976,7 @@ impl Discovery for LanDiscovery {
             let mut g = self.state.lock().unwrap();
             g.recognise(self.peer_id, &self.circle, &self.config, now);
             g.prune(now);
-            g.peers.0.get(peer).map(|e| e.it.0.clone())
+            g.near.get(peer)
         };
 
         let should_query = {
@@ -958,8 +1000,8 @@ impl Discovery for LanDiscovery {
                 {
                     let mut g = self.state.lock().unwrap();
                     g.prune(now_secs());
-                    if let Some(e) = g.peers.0.get(peer) {
-                        return Ok(vec![e.it.0.clone()]);
+                    if let Some(rec) = g.near.get(peer) {
+                        return Ok(vec![rec]);
                     }
                 }
                 let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -969,13 +1011,7 @@ impl Discovery for LanDiscovery {
             }
         }
 
-        let g = self.state.lock().unwrap();
-        Ok(g.peers
-            .0
-            .get(peer)
-            .map(|e| e.it.0.clone())
-            .into_iter()
-            .collect())
+        Ok((self.state.lock().unwrap().near.get(peer).into_iter()).collect())
     }
 
     async fn publish_nameplate(&self, nameplate: &str, record: &SignedPeerRecord) -> Result<()> {
@@ -1082,7 +1118,7 @@ impl Discovery for LanDiscovery {
         let now = now_secs();
         let mut g = self.state.lock().unwrap();
         g.prune(now);
-        Ok(g.peers.0.values().map(|e| e.it.0.clone()).collect())
+        Ok(g.near.peers.0.values().map(|e| e.it.1.clone()).collect())
     }
 }
 
@@ -1115,9 +1151,8 @@ fn handle_txt<'a>(
     };
     let Some((signed, record)) = circle.hear(said.clone()) else {
         if let Some(name) = listed {
-            let (mut g, until) = (state.lock().unwrap(), now.saturating_add(LISTED_SECS));
-            g.unknown
-                .add(name.into(), said, now, until, cfg.max_cached_peers);
+            let (mut g, max) = (state.lock().unwrap(), cfg.max_cached_peers);
+            g.unknown.add(name.into(), said, now, LISTED_SECS, max);
         }
         return;
     };
@@ -1135,7 +1170,8 @@ fn handle_txt<'a>(
         }
     }
     if let Some(name) = listed {
-        g.list(name.into(), peer, now, cfg);
+        g.unknown.0.remove(name);
+        g.near.list(name.into(), peer, now, cfg);
     }
 }
 
@@ -1337,9 +1373,9 @@ mod tests {
         let (now, right) = (1_000_000, 900_000);
         let (mut state, cfg) = heard_at(now, &Identity::generate(), now);
         state.prune(right);
-        assert_eq!(state.peers.0.len(), 1);
+        assert_eq!(state.near.peers.0.len(), 1);
         state.prune(right + cfg.peer_ttl_secs + 1);
-        assert!(state.peers.0.is_empty() && state.nameplates.0.len() == 1);
+        assert!(state.near.peers.0.is_empty() && state.nameplates.0.len() == 1);
     }
 
     /// Whoever isn't listed any more, because another has that name or there are too many, says no
@@ -1351,12 +1387,12 @@ mod tests {
         for name in ["a", "b"] {
             let (mut state, mut cfg) = heard_at(now, &id, now);
             cfg.max_cached_peers = 1;
-            state.list("a".into(), id.peer_id(), now, &cfg);
+            state.near.list("a".into(), id.peer_id(), now, &cfg);
             state.prune(now + LISTED_SECS);
-            assert_eq!(state.peers.0.len(), 1);
-            state.list(name.into(), other, now, &cfg);
+            assert_eq!(state.near.peers.0.len(), 1);
+            state.near.list(name.into(), other, now, &cfg);
             state.prune(now + cfg.peer_ttl_secs + 1);
-            assert!(state.peers.0.is_empty(), "{name}");
+            assert!(state.near.peers.0.is_empty(), "{name}");
         }
     }
 
@@ -1410,5 +1446,195 @@ mod tests {
             nameplate: "bad/nameplate!".to_string()
         })
         .is_err());
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use std::cmp::PartialEq as Same;
+
+    fn same(a: &PeerId, b: &PeerId) -> bool {
+        a.0[0] == b.0[0]
+    }
+
+    fn same_name(a: &str, b: &str) -> bool {
+        a.as_bytes()[0] == b.as_bytes()[0]
+    }
+
+    fn any_peer() -> PeerId {
+        PeerId([kani::any_where(|p| *p < 3); 32])
+    }
+
+    fn any_name() -> String {
+        let letter = kani::any_where(|n: &u8| *n < 3);
+        unsafe { String::from_utf8_unchecked(vec![letter]) }
+    }
+
+    fn nothing() -> SignedPeerRecord {
+        SignedPeerRecord {
+            bytes: Vec::new(),
+            sig: Vec::new(),
+        }
+    }
+
+    /// For two at most.
+    fn any_config() -> LanConfig {
+        LanConfig {
+            multicast_addr: String::new(),
+            peer_ttl_secs: kani::any(),
+            max_cached_peers: kani::any_where(|max| *max <= 2),
+            ..Default::default()
+        }
+    }
+
+    fn any_heard<K: Ord, T>(
+        key: impl Fn() -> K,
+        it: impl Fn() -> T,
+        long: impl Fn() -> u64,
+    ) -> Heard<K, T> {
+        let one = || {
+            let (it, at, long) = (it(), kani::any(), long());
+            kani::any::<bool>().then(|| (key(), Entry { it, at, long }))
+        };
+        let (a, b) = (one(), one());
+        if let (Some((a, _)), Some((b, _))) = (&a, &b) {
+            kani::assume(a != b);
+        }
+        Heard(HashMap::of([a, b, None]))
+    }
+
+    /// Any that's valid for one of all devices there are.
+    fn any_near(cfg: &LanConfig, who: &PeerId) -> Near {
+        let near = Near {
+            peers: any_heard(any_peer, || (kani::any(), nothing()), kani::any),
+            listed: any_heard(any_name, any_peer, || u64::MAX),
+        };
+        kani::assume(is_valid(&near, cfg, who));
+        near
+    }
+
+    /// Never more than allowed. Whoever is shown was heard of, and isn't for longer after that than
+    /// it may be: only one that mDNS has is for more than a moment.
+    fn is_valid(near: &Near, cfg: &LanConfig, who: &PeerId) -> bool {
+        let max = cfg.max_cached_peers.max(1);
+        let long = match near.is_listed(who) {
+            true => cfg.peer_ttl_secs.max(LISTED_SECS),
+            false => cfg.peer_ttl_secs,
+        };
+        let few = near.peers.0.len() <= max && near.listed.0.len() <= max;
+        few && near.peers.0.get(who).is_none_or(|e| e.long <= long)
+    }
+
+    /// Whatever is heard is kept. Of the others only those go whose time is over, or the one that
+    /// was heard of first, if there are too many. If the clock was put back, whatever seems to be
+    /// from later is there as long as if it was heard now.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn the_last_are_kept() {
+        let (mut heard, now) = (any_heard(kani::any, kani::any, kani::any), kani::any());
+        let max = kani::any_where(|max: &usize| *max <= 2);
+        kani::assume(heard.0.len() <= max.max(1));
+        let (key, it, long): (u8, u8, u64) = kani::any();
+        // One of all there are.
+        let who = kani::any();
+        let known = |heard: &Heard<u8, u8>| heard.0.get(&who).map(|e| (e.it, e.at, e.long));
+        let was = known(&heard);
+        let gone = heard.add(key, it, now, long, max);
+        let is = known(&heard);
+        assert!(heard.0.len() <= max.max(1));
+        if who == key {
+            assert!(is == Some((it, now, long)));
+            return kani::cover!(was.is_some() && heard.0.len() == 2);
+        }
+        let seen = was.map(|(it, at, long)| (it, at.min(now), long));
+        let Some((its, at, _)) = seen.filter(|(_, at, long)| now - at <= *long) else {
+            assert!(is.is_none());
+            return kani::cover!(was.is_some(), "its time is over");
+        };
+        assert!(is == seen || is.is_none() && gone == Some(its));
+        if is.is_none() {
+            assert!(heard.0.values().all(|e| e.at >= at));
+            kani::cover!(true, "there are too many");
+        }
+        kani::cover!(is != was, "the clock was put back");
+    }
+
+    /// Of what it says only what's newest counts, and it's there from now on.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(<PeerId as Same>::eq, same)]
+    #[kani::stub(<str as Same>::eq, same_name)]
+    fn who_says_something_is_near() {
+        let (cfg, who) = (any_config(), any_peer());
+        let (mut near, now) = (any_near(&cfg, &who), kani::any());
+        let (peer, seq) = (any_peer(), kani::any());
+        near.prune(now);
+        let its = |near: &Near| near.peers.0.get(&who).map(|e| (e.it.0, e.at));
+        let known = its(&near);
+        let news = near.hear(peer, seq, nothing(), now, &cfg);
+        assert!(is_valid(&near, &cfg, &who));
+        if who != peer {
+            return kani::cover!(its(&near) != known, "another has to go");
+        }
+        let Some(news) = news else {
+            assert!(its(&near) == known && known.is_some_and(|(old, _)| old > seq));
+            return kani::cover!(true, "it's from before");
+        };
+        assert!(its(&near) == Some((seq, now)));
+        assert!(known.is_none_or(|(old, _)| if news { old < seq } else { old == seq }));
+        kani::cover!(!news, "again");
+        kani::cover!(news && known.is_some(), "something new");
+        kani::cover!(news && known.is_none(), "it wasn't there");
+    }
+
+    /// Whoever had that name before, or had to go for it, is as if it had said goodbye.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(<PeerId as Same>::eq, same)]
+    #[kani::stub(<str as Same>::eq, same_name)]
+    fn it_is_listed() {
+        let (cfg, who) = (any_config(), any_peer());
+        let mut near = any_near(&cfg, &who);
+        let (peer, was) = (any_peer(), near.is_listed(&who));
+        near.list(any_name(), peer, kani::any(), &cfg);
+        let is = near.is_listed(&who);
+        assert!(is_valid(&near, &cfg, &who) && (is || who != peer));
+        kani::cover!(is && !was);
+        kani::cover!(was && !is && near.peers.0.contains_key(&who));
+    }
+
+    /// Whoever has no other name is there only as long as it's heard.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(<PeerId as Same>::eq, same)]
+    #[kani::stub(<str as Same>::eq, same_name)]
+    fn it_says_goodbye() {
+        let (cfg, who) = (any_config(), any_peer());
+        let (mut near, name) = (any_near(&cfg, &who), any_name());
+        let its = near.listed.0.get(&name).is_some_and(|e| e.it == who);
+        near.unlist(&name, cfg.peer_ttl_secs);
+        assert!(is_valid(&near, &cfg, &who) && !near.listed.0.contains_key(&name));
+        kani::cover!(its && near.is_listed(&who), "it has another name");
+        kani::cover!(its && !near.is_listed(&who) && near.peers.0.contains_key(&who));
+    }
+
+    /// Wherever the clock is put.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(<PeerId as Same>::eq, same)]
+    #[kani::stub(<str as Same>::eq, same_name)]
+    fn time_goes_by() {
+        let (cfg, who) = (any_config(), any_peer());
+        let (mut near, now) = (any_near(&cfg, &who), kani::any());
+        near.prune(now);
+        assert!(is_valid(&near, &cfg, &who));
+        let its = near.peers.0.get(&who).map(|e| (e.at, e.long));
+        assert!(its.is_none_or(|(at, long)| at <= now && now - at <= long));
+        kani::cover!(
+            its.is_some_and(|(at, _)| at == now),
+            "maybe the clock was put back"
+        );
+        kani::cover!(its.is_none());
     }
 }
