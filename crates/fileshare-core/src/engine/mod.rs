@@ -2627,7 +2627,7 @@ impl Node {
             }
             Msg::Say { id, said, heard } => self.on_say(ctx, id, said, heard),
             Msg::Over { id, how } => self.on_over(ctx, id, how),
-            Msg::GetList { id, page } => ctx.asked.add([(id, asked::What::Page(page))])?,
+            Msg::GetList { id, page } => self.on_get_list(ctx, id, page)?,
             Msg::List { id, page, data } => self.on_list(ctx, id, page, data),
             Msg::GetCuts { id, of } => self.on_get_cuts(ctx, id, of)?,
             Msg::Cuts { id, of, cuts, not } => self.on_cuts(ctx, id, of, (cuts, not)),

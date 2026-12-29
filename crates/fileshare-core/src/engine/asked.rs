@@ -157,7 +157,9 @@ impl Asked {
     /// They have these pieces by now.
     pub fn not_these(&self, id: &TransferId, has: &Ranges) {
         let these = |req: &ServeReq| match req.what {
-            What::Piece((at, len)) => req.id == *id && has.has_all(at..at + u64::from(len)),
+            What::Piece((at, len)) => {
+                req.id == *id && has.has_all(at..at.saturating_add(len.into()))
+            }
             _ => false,
         };
         self.0.lock().unwrap().remove(these, drop);
@@ -722,7 +724,8 @@ mod proofs {
     /// In place of `Ranges::has_all`: it says anything, and what it said of `one` is noted.
     fn has_all(_: &Ranges, r: Range<u64>) -> bool {
         let has = kani::any();
-        if matches!(one().what, What::Piece((at, len)) if r == (at..at + u64::from(len))) {
+        if matches!(one().what, What::Piece((at, len)) if r == (at..at.saturating_add(len.into())))
+        {
             unsafe { HAS = has };
         }
         has

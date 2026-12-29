@@ -589,6 +589,13 @@ impl Node {
         Some(t?.is_moving())
     }
 
+    pub(super) fn on_get_list(&self, ctx: &SessCtx, id: TransferId, page: u64) -> Result<()> {
+        match self.gives(ctx, &id) {
+            Some(_) => ctx.asked.add([(id, What::Page(page))]),
+            None => Ok(()),
+        }
+    }
+
     fn page(&self, peer: &PeerId, id: TransferId, page: u64) -> Result<Vec<Msg>> {
         let st = self.inner.st.lock().unwrap();
         let Some(t) = st.transfers.get(&id).filter(|t| t.sends_to(peer)) else {

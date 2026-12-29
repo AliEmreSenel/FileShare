@@ -66,6 +66,13 @@ first, and then that they do nothing but what the proof takes for granted
 | What's asked for is asked on a connection that answers, and what's stuck goes to another one | Up to three connections of any speed, with anything on its way | `engine/paths.rs` |
 | What's asked for, or waits for a slow disk or module, is never more than there's room for. Whatever a sender sends, also unasked or longer than asked for: what's kept is never more than half as much again, and two messages of each transfer | Any sizes, and any number of transfers | `engine/line.rs` |
 
+### What waits, and limits
+
+| Proven | Limits | Where |
+| --- | --- | --- |
+| What's asked for is sent once or taken back, never lost and never twice. Transfers take turns, and one that has to wait holds up no other | Up to three lines of up to three requests | `engine/asked.rs` |
+| Over any time no more goes than the limit allows, what's saved up at most, and what's on its way. Nothing is rounded, and a changed limit counts from then on. Relays and TURN count with the same | Small amounts, and some limits where it's multiplied or divided | `engine/limits.rs` |
+
 ### The disk
 
 Whenever the computer stops, and whichever of the system's calls fails. What was written is only
@@ -100,6 +107,8 @@ What each does by itself:
 | --- | --- | --- |
 | Groups | From any state of the one who made the group and of a member, whatever is lost, late, or comes twice: both stay in a valid one, and know the same in the end, also after a backup of either. Nobody else can say yes for someone | `fileshare-daemon`, `groups/rules.rs` |
 | Relays | Whatever is opened, taken and closed: a channel is between the same two connections until it's closed, and what goes in at one end comes out at the other one only | `fileshare-rendezvous`, `channels.rs` |
+| TURN server | Whatever is asked for, and whenever: something is only carried to and from whom the client allowed, as long as it's allowed, and never to the server itself, unless private addresses are. Nobody has more than they may. Up to three clients with three permissions and channels | `fileshare-nat`, `turn/table.rs` |
+| TURN client | However many answers are lost, and however long the computer slept: what the server may have forgotten isn't used, and there's time to renew it | `fileshare-nat`, `turn/client.rs` |
 | QUIC, ICE | They share a port. What one side sends to get through a router, or to connect, gets to the part of the other that it's for, and never to another one | `fileshare-nat`, `datagram.rs` |
 | ICE | Anything that anyone sends there is read without a crash, and the address one side writes is the one the other reads | `fileshare-nat`, `stun/codec.rs` |
 | Bluetooth, sending to other devices | A file arrives whole or not at all, and is only said to have arrived if it did. Anything the other side sends is read without a crash, and never more is kept than was allowed | `fileshare-bluetooth`, `obex.rs` |
@@ -171,7 +180,7 @@ a pairing code. The checks don't run them.
     back to a backup.
 * How the sender finds and reads what it's asked for. What's wrong with it is noticed by the
   receiver, which is proven. That it answers at all is tested.
-* How fast anything is, and that speed limits are kept: tested.
+* How fast anything is: tested.
 * That what the proven parts decide is done: reading, sending, and deleting what's left
   of a transfer. That's tested, also with everything happening at random (`engine/chaos.rs`).
 * That groups are as fast as they can be, and that everybody gets all of it with
