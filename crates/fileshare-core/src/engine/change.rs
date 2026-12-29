@@ -678,10 +678,18 @@ impl Node {
             index: at.0,
             name: of_it.entry.path,
         };
+        let by = it.by.join(", ");
         while let Some(name) = it.by.last() {
             let c = self.begun(ctx, &id, name).await?;
             let old = c.unpack(&piece, &it.data).await.map_err(of(&*c))?;
             it.undoes(&*c, old)?;
+        }
+        // It may have been changed by one that has another in its place now. Then it's right the next
+        // time. In any case that's not because of the file.
+        let hash = self.with(&id, |t| t.get.pieces.hash(at.0)).flatten();
+        if hash.is_some_and(|hash| hash != crate::manifest::chunk_hash(&it.data)) {
+            let why = "what it gave back isn't what was sent";
+            return Err(Error::Other(format!("{by}: {why}")));
         }
         Ok(it.data)
     }
@@ -1558,6 +1566,8 @@ mod tests {
         theirs: AtomicU32,
         /// It leaves this much out of what it opens.
         less: usize,
+        /// It makes something else of it.
+        wrong: u8,
         /// It's only told of a transfer once it may be.
         may: Semaphore,
         /// How often it was.
@@ -1570,6 +1580,7 @@ mod tests {
                 key,
                 theirs: AtomicU32::default(),
                 less: 0,
+                wrong: 0,
                 may: Semaphore::new(999),
                 told: AtomicU32::default(),
             }
@@ -1601,7 +1612,7 @@ mod tests {
             Ok(Some(data.iter().map(|b| b ^ self.key).collect()))
         }
         async fn unpack(&self, _: &Piece, data: &[u8]) -> Result<Vec<u8>> {
-            let key = self.theirs.load(Ordering::SeqCst) as u8;
+            let key = self.theirs.load(Ordering::SeqCst) as u8 ^ self.wrong;
             let data = &data[self.less.min(data.len())..];
             Ok(data.iter().map(|b| b ^ key).collect())
         }
@@ -1702,19 +1713,24 @@ mod tests {
         assert!(happens(|| some_came(&bob, id)).await);
     }
 
-    /// What isn't as long as it was can't be right: it says which module does that, and goes on
+    /// If one gives back something else, as long or not, it says which module does that, and goes on
     /// once that one works.
     #[tokio::test(flavor = "multi_thread")]
-    async fn it_says_which_one_leaves_something_out() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut less = Lock::new(2);
-        less.less = 1;
-        let locks = [Lock::new(1), less].map(|lock| Some(Arc::new(lock)));
-        let ([ann, bob], id) = sent(dir.path(), locks).await;
-        assert!(happens(|| waits(&bob, id)).await);
-        bob.changers().add(Arc::new(Lock::new(2)));
-        slowly(&ann, None);
-        assert!(happens(|| is(&bob, id, Status::Completed)).await);
+    async fn it_says_which_one_gives_back_something_else() {
+        for (less, wrong) in [(1, 0), (0, 9)] {
+            let dir = tempfile::tempdir().unwrap();
+            let bad = Lock {
+                less,
+                wrong,
+                ..Lock::new(2)
+            };
+            let locks = [Lock::new(1), bad].map(|lock| Some(Arc::new(lock)));
+            let ([ann, bob], id) = sent(dir.path(), locks).await;
+            assert!(happens(|| waits(&bob, id)).await);
+            bob.changers().add(Arc::new(Lock::new(2)));
+            slowly(&ann, None);
+            assert!(happens(|| is(&bob, id, Status::Completed)).await);
+        }
     }
 
     /// A connection may end long after the device at its other end was started anew, without one of

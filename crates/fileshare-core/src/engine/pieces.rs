@@ -88,6 +88,10 @@ impl<H: Ord + Copy> Pieces<H> {
         self.all.get(&at).map(|k| k.place)
     }
 
+    pub fn hash(&self, at: u64) -> Option<H> {
+        self.all.get(&at).map(|k| k.piece.hash)
+    }
+
     /// The last one that any of these bytes is in.
     pub fn last_in(&self, bytes: Range<u64>) -> Option<Range<u64>> {
         let (at, last) = self.all.range(..bytes.end).next_back()?;
