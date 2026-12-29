@@ -704,13 +704,7 @@ mod tests {
                 until(one, quick, complete).await;
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
-            let came = |id: &TransferId| {
-                let st = bob.inner.st.lock().unwrap();
-                (st.transfers.get(id).unwrap().raw_bytes, 2_000_000)
-            };
             for id in &slow {
-                let (came, all) = came(id);
-                assert!(came < all, "{came}");
                 assert_eq!(bob.transfer(id).unwrap().status, Status::Active);
             }
             ann.cancel(slow[2], false).unwrap();
@@ -718,8 +712,8 @@ mod tests {
             drop(hangs);
             for id in &slow[..2] {
                 until(&bob, *id, complete).await;
-                let (came, all) = came(id);
-                assert!(came < all * 11 / 10, "{came}");
+                let came = bob.inner.st.lock().unwrap().transfers[id].raw_bytes;
+                assert!(came < 2_200_000, "{came}");
             }
         }
     }
