@@ -409,6 +409,15 @@ async fn unpack<'a>(
     Ok(data)
 }
 
+impl Transfer {
+    /// What either side can do is different now: what was agreed on, or is being, no longer counts.
+    fn agrees_anew(&mut self) {
+        self.chain = None;
+        self.begun.clear();
+        self.anew += 1;
+    }
+}
+
 impl Node {
     pub fn changers(&self) -> &Arc<Changers> {
         &self.inner.changers
@@ -435,7 +444,7 @@ impl Node {
                 }
                 let peers: Vec<PeerId> = {
                     let mut st = node.inner.st.lock().unwrap();
-                    st.transfers.going_mut().for_each(|t| t.begun.clear());
+                    st.transfers.going_mut().for_each(Transfer::agrees_anew);
                     for s in st.sessions.values().flatten() {
                         s.ctl.send(node.hello());
                     }
@@ -507,7 +516,6 @@ impl Node {
 
     /// What changes the pieces of a transfer from here.
     pub(super) async fn chain(&self, id: &TransferId) -> Result<Vec<Arc<dyn Changer>>> {
-        let changed = self.inner.changers.watch();
         let all = self.inner.changers.all();
         // Only modules want to know about the files.
         let others = all
@@ -526,8 +534,7 @@ impl Node {
         let chain = self.agree(about, &names).await?;
         if let Some(t) = self.inner.st.lock().unwrap().transfers.get_mut(id) {
             // Unless it's out of date again.
-            let same = t.anew == anew && matches!(changed.has_changed(), Ok(false));
-            t.chain = same.then(|| chain.clone());
+            t.chain = (t.anew == anew).then(|| chain.clone());
         }
         Ok(chain)
     }
@@ -545,11 +552,7 @@ impl Node {
                 if t.rec.deal.mine.waits.has(Waits::MODULE) {
                     waits.push(t.rec.id);
                 }
-                if !t.sends() {
-                    continue;
-                }
-                t.chain = None;
-                t.anew += 1;
+                t.agrees_anew();
                 if there {
                     self.agree_now(t);
                 }
@@ -594,8 +597,7 @@ impl Node {
     pub(super) fn agree_once_more(&self, id: &TransferId) {
         let works = self.with(id, |t| {
             if !t.agreeing {
-                t.chain = None;
-                t.anew += 1;
+                t.agrees_anew();
                 self.agree_now(t);
             }
             !t.agreeing
@@ -667,7 +669,7 @@ impl Node {
         if name == ZSTD {
             return Ok(Arc::new(Zstd));
         }
-        let c = self.changer(name).await?;
+        let mut c = self.changer(name).await?;
         let begun = || self.with(id, |t| t.begun.contains(name)) == Some(true);
         if begun() {
             return Ok(c);
@@ -678,15 +680,21 @@ impl Node {
         let _one = begins.lock().await;
         let about = self.with(id, |t| {
             let new = !t.begun.contains(name);
-            new.then(|| About::of(t, true))
+            new.then(|| (About::of(t, true), t.anew))
         });
-        if let Some(mut about) = about.flatten() {
+        if let Some((mut about, anew)) = about.flatten() {
+            // One that takes its place from now on is told as well.
+            c = self.changer(name).await?;
             about.theirs = self.theirs(&ctx.peer).remove(name);
             if !c.begin(&about).await.map_err(of(&*c))? {
                 let why = "it doesn't take part here".into();
                 return Err(of(&*c)(Error::Unsupported(why)));
             }
-            self.with(id, |t| t.begun.insert(name.into()));
+            self.with(id, |t| {
+                if t.anew == anew {
+                    t.begun.insert(name.into());
+                }
+            });
         }
         Ok(c)
     }
@@ -1171,6 +1179,10 @@ mod tests {
         node.transfer(&id).is_some_and(|t| t.status == status)
     }
 
+    fn some_came(node: &Node, id: TransferId) -> bool {
+        node.transfer(&id).is_some_and(|t| t.bytes_done > 0)
+    }
+
     /// It waits for a module, and says that it's this one.
     fn waits(node: &Node, id: TransferId) -> bool {
         let t = node.transfer(&id).unwrap();
@@ -1185,6 +1197,38 @@ mod tests {
             }
         };
         timeout(Duration::from_secs(20), it).await.is_ok()
+    }
+
+    /// A module that's started anew may say something else. The other side hears of that before it
+    /// changes back what comes then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn both_are_told_when_one_says_something_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = [1, 2].map(|key| Some(Arc::new(Lock::new(key))));
+        let ([ann, bob], id) = sent(dir.path(), locks).await;
+        assert!(happens(|| some_came(&bob, id)).await);
+        ann.changers().add(Arc::new(Lock::new(3)));
+        slowly(&ann, None);
+        let done = happens(|| is(&bob, id, Status::Completed)).await;
+        assert!(done, "{:?}", bob.transfer(&id));
+    }
+
+    /// One that takes the place of another, while that one is told of a transfer, is told as well.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_one_is_told_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Lock::new(2);
+        old.may = Semaphore::new(0);
+        let old = Arc::new(old);
+        let locks = [Some(Arc::new(Lock::new(1))), Some(old.clone())];
+        let ([_ann, bob], id) = sent(dir.path(), locks).await;
+        assert!(happens(|| old.told.load(Ordering::SeqCst) > 0).await);
+        let new = Arc::new(Lock::new(2));
+        bob.changers().add(new.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        old.may.add_permits(999);
+        assert!(happens(|| new.told.load(Ordering::SeqCst) > 0).await);
+        assert!(happens(|| some_came(&bob, id)).await);
     }
 
     /// What isn't as long as it was can't be right: it says which module does that, and goes on
