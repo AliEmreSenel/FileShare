@@ -1122,3 +1122,72 @@ mod proofs {
         }
     }
 }
+
+/// What's asked is what the other side takes.
+#[cfg(kani)]
+mod questions {
+    use super::*;
+    use crate::engine::{
+        list::{self, known::may_start},
+        whole::{any_one, one},
+    };
+    use std::mem::ManuallyDrop;
+
+    /// The first file that's asked about.
+    static mut FIRST: Range<u64> = 0..0;
+
+    fn first() -> Range<u64> {
+        unsafe { (*std::ptr::addr_of!(FIRST)).clone() }
+    }
+
+    fn get(l: &List, index: u64) -> Result<Listed> {
+        let of = list::known::get(l, index)?;
+        unsafe { FIRST = of.bytes() };
+        Ok(of)
+    }
+
+    /// It's about any file, so it's about this one.
+    fn at(_: &List, byte: u64) -> Result<Listed> {
+        let Range { start, end } = one().bytes;
+        kani::assume(start <= byte && byte < end);
+        Ok(list::known::its(one().file, start..end))
+    }
+
+    /// From the first one on.
+    fn span(_: &List, files: Range<u64>) -> Result<Range<u64>> {
+        let end = kani::any_where(|end| may_start(files.end, *end) && first().end <= *end);
+        kani::assume(files.end - files.start > 1 || end == first().end);
+        Ok(first().start..end)
+    }
+
+    fn is_whole(_: &mut Get, _: &Listed) -> bool {
+        kani::any()
+    }
+
+    /// Whatever the list is, and whatever was asked about before: what's asked about next is never
+    /// more than the sender takes.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(Ranges::insert, crate::engine::ranges::known::insert)]
+    #[kani::stub(Ranges::has_all, crate::engine::ranges::known::has_all)]
+    #[kani::stub(Get::next_files, known::next_files)]
+    #[kani::stub(crate::engine::get::next_window, known::next_window)]
+    #[kani::stub(Get::whole, is_whole)]
+    #[kani::stub(List::files, crate::engine::list::known::files)]
+    #[kani::stub(List::bytes, crate::engine::list::known::bytes)]
+    #[kani::stub(List::get, get)]
+    #[kani::stub(List::at, at)]
+    #[kani::stub(List::span, span)]
+    #[kani::stub(List::some, crate::engine::list::known::some)]
+    fn what_is_asked_about_fits() {
+        any_one();
+        let mut it = ManuallyDrop::new(known::any(None));
+        let list = ManuallyDrop::new(list::known::any());
+        let Ok(Some(of)) = it.next_region(&list) else {
+            return;
+        };
+        assert!(of.fits());
+        kani::cover!(of.files.end - of.files.start == FILES, "many files");
+        kani::cover!(of.bytes.end - of.bytes.start == WINDOW, "a lot");
+    }
+}

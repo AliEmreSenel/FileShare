@@ -211,7 +211,7 @@ fn in_order(all: &[Range<u64>]) -> bool {
 }
 
 impl Region {
-    fn fits(&self) -> bool {
+    pub(crate) fn fits(&self) -> bool {
         let Self { files, bytes } = self;
         files.start < files.end
             && files.end - files.start <= MAX_FILES
@@ -271,7 +271,7 @@ impl Msg {
         }
     }
 
-    fn fits(&self) -> bool {
+    pub(crate) fn fits(&self) -> bool {
         let sum = |what: &[At]| what.iter().map(|(_, len)| u64::from(*len)).sum::<u64>();
         let some = |what: &[At]| {
             what.len() <= MAX_RANGES && what.iter().all(|(_, len)| *len <= MAX_CHUNK_SIZE)
@@ -423,6 +423,87 @@ mod tests {
                 assert!(said.len() <= MAX_MESSAGE, "{brief}");
                 assert_eq!(Msg::decode(&said).unwrap(), m, "{brief}");
             }
+        }
+    }
+
+    /// The longest that's ever said of each kind isn't longer than a message may be. There's no more to
+    /// count: a number is never longer than the largest.
+    #[test]
+    fn the_longest_can_be_said() {
+        const MOST: u64 = u64::MAX;
+        let said = Said {
+            n: MOST,
+            says: crate::engine::rules::Says::Takes,
+            waits: Default::default(),
+            wanted: crate::engine::rules::Wanted {
+                files: MOST,
+                bytes: MOST,
+                without: MOST,
+            },
+        };
+        let of = Region {
+            files: MOST - MAX_FILES..MOST,
+            bytes: MOST - MAX_WINDOW..MOST,
+        };
+        let not = |n: u64| {
+            let files = MOST - 1..MOST;
+            let (why, said) = (Why::Unsaved, MOST);
+            vec![Not { files, why, said }; n as usize]
+        };
+        let what = vec![(MOST, MAX_CHUNK_SIZE); MAX_RANGES];
+        let ranges = vec![MOST - 1..MOST; MAX_RANGES];
+        // More than fit into a group.
+        let with = vec![PeerId([7; 32]); 1000];
+        let all = [
+            Msg::Offer {
+                id: ID,
+                said,
+                note: Some("x".repeat(9000)),
+                share: Some(Share { id: ID, with }),
+                pages: MOST,
+                page: vec![7; MAX_PAGE],
+            },
+            Msg::List {
+                id: ID,
+                page: MOST,
+                data: vec![7; MAX_PAGE],
+            },
+            Msg::Cuts {
+                id: ID,
+                of,
+                cuts: vec![(MAX_CHUNK_SIZE, [7; 32]); MAX_CUTS],
+                not: not(MAX_FILES),
+            },
+            Msg::Get {
+                id: ID,
+                what: what.clone(),
+            },
+            Msg::Pieces {
+                id: ID,
+                what: vec![(MOST, MAX_CHUNK_SIZE / MAX_RANGES as u32); MAX_RANGES],
+                by: vec!["x".repeat(1000); 32],
+                data: vec![7; MAX_PACKED],
+            },
+            Msg::Without {
+                id: ID,
+                what,
+                not: not(MAX_RANGES as u64),
+            },
+            Msg::Got {
+                id: ID,
+                files: MOST,
+                bytes: MOST,
+                new: ranges.clone(),
+            },
+            Msg::Shares {
+                id: ID,
+                what: Sharing::Has { ranges },
+            },
+        ];
+        for m in all {
+            let brief = format!("{m:.20?}");
+            let said = m.encode().map(|said| Msg::decode(&said).is_ok());
+            assert!(matches!(said, Ok(true)), "{}", &brief[..20]);
         }
     }
 

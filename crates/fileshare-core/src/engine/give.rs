@@ -1190,16 +1190,8 @@ impl Node {
         let limit = [self.inner.policy.limits().upload, theirs, its];
         let limit = limit.into_iter().flatten().min();
         let limit = limit.map_or(usize::MAX, |l| l as usize);
-        let sum: usize = next.iter().map(|at| at.1 as usize).sum();
-        let all = sum / next.len().max(1) * waiting;
-        let mut size = first.1 as usize;
-        let room = ((size + all) / 4).max(64 << 10);
-        let room = room.min(self.inner.cfg.together).min(limit);
-        let fits = next.into_iter().take_while(|at| {
-            size += at.1 as usize;
-            size <= room
-        });
-        asked.take(id, fits.collect())
+        let most = self.inner.cfg.together.min(limit);
+        asked.take(id, those_that_fit(first, next, waiting, most))
     }
 
     /// A module doesn't do what it has to.
@@ -1246,6 +1238,19 @@ impl Node {
         let other = self.deals(&id, |t| t.looked_held(some, there));
         self.cannot(&id, other.unwrap_or_default());
     }
+}
+
+/// Those of the next pieces that go with the first one, if so many wait and `most` bytes may go.
+fn those_that_fit(first: At, next: Vec<At>, waiting: usize, most: usize) -> Vec<At> {
+    let sum: usize = next.iter().map(|at| at.1 as usize).sum();
+    let all = sum / next.len().max(1) * waiting;
+    let mut size = first.1 as usize;
+    let room = ((size + all) / 4).max(64 << 10).min(most);
+    let fits = next.into_iter().take_while(|at| {
+        size += at.1 as usize;
+        size <= room
+    });
+    fits.collect()
 }
 
 /// Those of these pieces that waited here don't any more. What to say of that.
@@ -1453,6 +1458,35 @@ mod proofs {
             write(&mut t.look_at, None);
         }
         t
+    }
+
+    crate::engine::crash::kept! {
+        /// Whatever waits, and however much of it: pieces that go together are the next ones in order,
+        /// and all of them are no longer than the longest may be.
+        #[kani::unwind(5)]
+        fn what_goes_together_fits() {
+            let len = || kani::any_where(|len| *len <= manifest::MAX_CHUNK_SIZE);
+            let (first, next) = ((kani::any(), len()), [(0, len()), (1, len()), (2, len())]);
+            let some = kani::any_where(|n| *n <= next.len());
+            let waiting = kani::any_where(|n| some <= *n && *n <= 1 << 14);
+            // That's what it is but in tests, if there's no limit.
+            let most = kani::any_where(|n| *n <= manifest::MAX_CHUNK_SIZE as usize);
+            let all = match some {
+                0 => Vec::new(),
+                1 => vec![next[0]],
+                2 => vec![next[0], next[1]],
+                _ => vec![next[0], next[1], next[2]],
+            };
+            let with = those_that_fit(first, all, waiting, most);
+            let mut sum = u64::from(first.1);
+            for (n, at) in with.iter().enumerate() {
+                assert!(at.0 == n as u64);
+                sum += u64::from(at.1);
+            }
+            assert!(with.len() <= some && sum <= manifest::MAX_CHUNK_SIZE.into());
+            kani::cover!(with.len() == 3, "all of them go");
+            kani::cover!(with.is_empty() && some > 0, "there's no room for another");
+        }
     }
 
     /// Whatever they ask for: only what's in one file, and of that nothing that's left out, and only

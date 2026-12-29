@@ -2118,11 +2118,15 @@ impl Node {
 
     fn signal(&self, to: PeerId, what: &serde_json::Value) -> Result<()> {
         let data = what.to_string().into_bytes();
+        let said = Msg::Signal { data };
+        if !said.fits() {
+            return Err(Error::protocol("that's too much to say at once"));
+        }
         let st = self.inner.st.lock().unwrap();
         let session = st.sessions(&to).iter().find(|s| s.feats.said_hello());
         let session = session.ok_or(Error::Closed)?;
         // It may well be an answer.
-        session.ctl.reply(Msg::Signal { data });
+        session.ctl.reply(said);
         Ok(())
     }
 

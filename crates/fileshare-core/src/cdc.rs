@@ -144,6 +144,18 @@ impl Cut {
 mod proofs {
     use super::*;
 
+    /// Only the last piece of a file is shorter than the shortest. So whatever is asked about at once,
+    /// it's never made of more pieces than are said at once.
+    #[kani::proof]
+    fn there_are_never_too_many() {
+        use crate::wire::{MAX_CUTS, MAX_FILES, MAX_WINDOW};
+        let cut = How::BySize.cut(kani::any());
+        assert!(0 < cut.least && cut.least <= cut.most && cut.most <= MAX_CHUNK_SIZE as usize);
+        let whole = MAX_WINDOW / cut.least as u64;
+        assert!(whole + MAX_FILES <= MAX_CUTS as u64);
+        kani::cover!(cut.least < cut.most, "it's cut by what's in it");
+    }
+
     /// Wherever the content says that pieces may end: they're all there is, none is too long, and
     /// only the last one is shorter than the shortest.
     #[kani::proof]
