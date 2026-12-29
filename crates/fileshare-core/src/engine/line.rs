@@ -545,7 +545,7 @@ mod tests {
         },
         store::RateLimits,
         transport::MemNetwork,
-        wire::Region,
+        wire::{Msg, Region},
         Identity,
     };
     use std::{
@@ -1068,6 +1068,39 @@ mod tests {
         bob.on_list(&ctx, id, 2, page("c"));
         let files = |t: &mut Transfer| t.list.as_ref().map(List::files);
         assert_eq!(bob.with(&id, files).flatten(), Some(2));
+    }
+
+    /// While Ann looks what's in some files their folder goes away: she doesn't say of any of them
+    /// that it's gone, and what's in it too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_folder_that_goes_while_it_is_read_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path()).await;
+        let from = dir.path().join("few");
+        std::fs::create_dir(&from).unwrap();
+        for n in 0..2u8 {
+            std::fs::write(from.join(n.to_string()), [n]).unwrap();
+        }
+        let sent = ann.send(bob.peer_id(), vec![from.clone()], SendOptions::default());
+        let id = sent.await.unwrap();
+        until(&bob, id, |s| *s == Status::AwaitingDecision).await;
+        let hangs = Hangs::new(&from.join("1"));
+        bob.accept(id, AcceptOptions::default()).unwrap();
+        assert!(happens(|| ann.with(&id, |t| t.is_moving()) == Some(true)).await);
+        let (files, bytes) = (0..2, 0..2);
+        let what = What::Cuts(Region { files, bytes });
+        let (node, bob) = (ann.clone(), bob.peer_id());
+        let asks = ServeReq { id, what };
+        let says = async move { node.serve(bob, asks, &Asked::default()).await };
+        let says = tokio::spawn(says);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        std::fs::rename(&from, dir.path().join("away")).unwrap();
+        drop(hangs);
+        let said = says.await.unwrap().said;
+        let [Msg::Cuts { cuts, not, .. }] = &said[..] else {
+            panic!("{said:?}");
+        };
+        assert_eq!((cuts.len(), &not[0].files), (0, &(0..2)));
     }
 
     /// Without her list Ann can't say what's in her files, however often Bob asks: it's over, and she

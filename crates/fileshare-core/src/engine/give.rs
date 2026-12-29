@@ -815,30 +815,28 @@ impl Node {
             }
         }
         let read = mine.unwrap_or_else(|| waiting(read));
-        let (mut cuts, mut not, mut bad) = (Vec::new(), Vec::new(), Vec::new());
-        let mut good = Vec::new();
+        let (mut good, mut not, mut bad) = (Vec::new(), Vec::new(), Vec::new());
         for (s, read) in sources.into_iter().zip(read) {
             match read {
                 None => note(&mut not, s.of.index..s.of.index + 1, (Why::Left, said)),
-                Some(Ok(some)) => {
-                    cuts.extend(some);
-                    good.push(s.of.index);
-                }
+                Some(Ok(some)) => good.push((s.of.index, some)),
                 Some(Err(e)) => bad.push((s, e)),
             }
         }
+        let gone = self.cannot(&id, bad);
+        // Those that were just read may be gone too, with all of their folder.
+        good.retain(|(file, _)| !gone.iter().any(|(files, _)| files.contains(file)));
         self.deals(&id, |t| {
-            if !t.give.held.is_empty() {
-                good.iter().for_each(|f| t.reads(*f));
-            }
+            good.iter().for_each(|(file, _)| t.reads(*file));
             for (file, now) in seen.into_inner().unwrap() {
                 t.give.seen.entry(file).or_insert(now);
             }
         });
-        for (files, why) in self.cannot(&id, bad) {
+        for (files, why) in gone {
             note(&mut not, files, (why, said));
         }
-        Ok((cuts, not))
+        let cuts = good.into_iter().flat_map(|(_, cuts)| cuts);
+        Ok((cuts.collect(), not))
     }
 
     /// These can't be read right now. What to say of that.
