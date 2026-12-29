@@ -12,6 +12,7 @@ mod book;
 #[cfg(not(target_os = "wasi"))]
 mod channels;
 pub mod client;
+mod links;
 pub mod open;
 pub mod pass;
 pub mod pool;

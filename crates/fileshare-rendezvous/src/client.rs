@@ -5,6 +5,7 @@
 //! backoff, and implements both [`fileshare_core::discovery::Discovery`] and
 //! [`fileshare_core::transport::Transport`].
 
+use crate::links::Links;
 use crate::open::{open, BoxHubStream, Opened, To};
 use crate::pass::{SignedRelayPass, MAX_PASSES_PER_AUTH};
 use crate::proto::{
@@ -28,7 +29,7 @@ use std::{
     pin::Pin,
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, Weak,
     },
     task::{Context, Poll},
@@ -136,8 +137,8 @@ struct ClientState {
     /// The interface the connection runs over.
     via: Option<String>,
     pending_reqs: HashMap<u64, oneshot::Sender<Result<ServerMsg>>>,
-    pending_dials: HashMap<u32, PendingDial>,
-    channels: HashMap<u32, ChannelEntry>,
+    /// None without a session.
+    links: Links<PendingDial, ChannelEntry>,
     inbound_links_tx: Option<mpsc::Sender<Link>>,
     last_record: Option<Vec<u8>>,
     active_nameplates: Vec<String>,
@@ -147,9 +148,9 @@ impl ClientState {
     /// This channel ends. After a new connection, another one may have its
     /// number.
     fn forget(&mut self, chan: u32, closed: &Arc<AtomicBool>) -> Option<ChannelEntry> {
-        let same = |e: &ChannelEntry| Arc::ptr_eq(&e.closed, closed);
-        self.channels.get(&chan).filter(|e| same(e))?;
-        self.channels.remove(&chan)
+        let same = |e: &&ChannelEntry| Arc::ptr_eq(&e.closed, closed);
+        self.links.get(chan).filter(same)?;
+        self.links.close(chan)
     }
 }
 
@@ -162,7 +163,6 @@ struct Inner {
     passes: Mutex<Vec<SignedRelayPass>>,
     state: Mutex<ClientState>,
     next_id: AtomicU64,
-    next_odd_chan: AtomicU32,
     /// Whether it's connected.
     up: watch::Sender<bool>,
     signals_tx: broadcast::Sender<(PeerId, serde_json::Value)>,
@@ -221,7 +221,6 @@ impl RendezvousClient {
             cfg,
             state: Mutex::new(ClientState::default()),
             next_id: AtomicU64::new(1),
-            next_odd_chan: AtomicU32::new(1),
             up: watch::channel(false).0,
             signals_tx: broadcast::channel(SIGNAL_BROADCAST_CAP).0,
             shutdown,
@@ -462,17 +461,6 @@ impl RendezvousClient {
         self.inner.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn alloc_odd_chan(&self) -> u32 {
-        let st = self.inner.state.lock().unwrap();
-        for _ in 0..65_536 {
-            let c = self.inner.next_odd_chan.fetch_add(2, Ordering::Relaxed);
-            if c % 2 == 1 && !st.pending_dials.contains_key(&c) && !st.channels.contains_key(&c) {
-                return c;
-            }
-        }
-        1
-    }
-
     /// Wait until there's a connection. If there's none, it's tried at once.
     pub async fn connected(&self, timeout: Duration) -> Result<()> {
         if !self.is_connected() {
@@ -483,8 +471,7 @@ impl RendezvousClient {
 
     /// Whether anything goes through it, or is about to.
     pub(crate) fn is_busy(&self) -> bool {
-        let st = self.inner.state.lock().unwrap();
-        !st.channels.is_empty() || !st.pending_dials.is_empty()
+        !self.inner.state.lock().unwrap().links.is_empty()
     }
 
     pub(crate) fn is_same(&self, other: &Self) -> bool {
@@ -870,14 +857,10 @@ impl RendezvousClient {
 
     fn cleanup_session_state(&self) {
         self.inner.up.send_replace(false);
-        let (pending_reqs, pending_dials, channels) = {
+        let (pending_reqs, (pending_dials, channels)) = {
             let mut st = self.inner.state.lock().unwrap();
             st.session = None;
-            (
-                std::mem::take(&mut st.pending_reqs),
-                std::mem::take(&mut st.pending_dials),
-                std::mem::take(&mut st.channels),
-            )
+            (std::mem::take(&mut st.pending_reqs), st.links.end())
         };
         for (_, tx) in pending_reqs {
             let _ = tx.send(Err(Error::Closed));
@@ -928,7 +911,7 @@ impl RendezvousClient {
                 self.handle_relay_incoming(from, chan).await;
             }
             ServerMsg::RelayReady { chan } => {
-                let pending = self.inner.state.lock().unwrap().pending_dials.remove(&chan);
+                let pending = self.inner.state.lock().unwrap().links.answer(chan);
                 if let Some(pending) = pending {
                     let remote = format!(
                         "{}://{}/{}",
@@ -956,7 +939,7 @@ impl RendezvousClient {
                     }
                     (Some(code), message) => map_server_err(code, &message),
                 };
-                let pending = self.inner.state.lock().unwrap().pending_dials.remove(&chan);
+                let pending = self.inner.state.lock().unwrap().links.answer(chan);
                 if let Some(p) = pending {
                     let _ = p.tx.send(Err(why));
                 }
@@ -968,7 +951,7 @@ impl RendezvousClient {
 
     /// Nothing comes over it any more.
     fn drop_channel(&self, chan: u32) {
-        let entry = self.inner.state.lock().unwrap().channels.remove(&chan);
+        let entry = self.inner.state.lock().unwrap().links.close(chan);
         if let Some(e) = entry {
             e.closed.store(true, Ordering::Release);
             e.forwarder.abort();
@@ -1002,11 +985,13 @@ impl RendezvousClient {
         // A link is as good as having the client.
         let held = self.inner.held.upgrade().ok_or(Error::Closed)?;
         let inner = self.inner.clone();
-        let (data_tx, via) = {
-            let st = self.inner.state.lock().unwrap();
-            let session = st.session.as_ref().ok_or(Error::Closed)?;
-            (session.data_tx.clone(), st.via.clone())
-        };
+        // Until it has its place, or the connection could end without it.
+        let mut st = self.inner.state.lock().unwrap();
+        let data_tx = st.session.as_ref().ok_or(Error::Closed)?.data_tx.clone();
+        let via = st.via.clone();
+        if st.links.get(chan).is_some() {
+            return Err(Error::Protocol("duplicate relay channel id".into()));
+        }
 
         let (in_tx, in_rx) = mpsc::channel::<Bytes>(DEFAULT_CHANNEL_IN_FRAMES);
         let (out_tx, mut out_rx) = fmpsc::channel::<Vec<u8>>(DEFAULT_CHANNEL_OUT_FRAMES);
@@ -1033,21 +1018,13 @@ impl RendezvousClient {
             drop(held);
         });
 
-        {
-            let mut st = self.inner.state.lock().unwrap();
-            if st.channels.contains_key(&chan) {
-                forwarder.abort();
-                return Err(Error::Protocol("duplicate relay channel id".into()));
-            }
-            st.channels.insert(
-                chan,
-                ChannelEntry {
-                    in_tx,
-                    closed: closed.clone(),
-                    forwarder,
-                },
-            );
-        }
+        let entry = ChannelEntry {
+            in_tx,
+            closed: closed.clone(),
+            forwarder,
+        };
+        st.links.open(chan, entry);
+        drop(st);
 
         let stream = RelayStream {
             chan,
@@ -1078,7 +1055,7 @@ impl RendezvousClient {
         };
         let in_tx = {
             let st = self.inner.state.lock().unwrap();
-            st.channels.get(&chan).map(|c| c.in_tx.clone())
+            st.links.get(chan).map(|c| c.in_tx.clone())
         };
         let Some(in_tx) = in_tx else {
             return;
@@ -1274,17 +1251,14 @@ impl Transport for RendezvousClient {
         let target_peer = self.parse_relay_addr(addr)?;
         self.connected(Duration::from_secs(3)).await?;
 
-        let chan = self.alloc_odd_chan();
         let (tx, rx) = oneshot::channel();
-        let ctl_tx = {
+        let (chan, ctl_tx) = {
             let mut st = self.inner.state.lock().unwrap();
             let Some(sess) = st.session.as_ref() else {
                 return Err(Error::Closed);
             };
             let ctl_tx = sess.ctl_tx.clone();
-            st.pending_dials
-                .insert(chan, PendingDial { target_peer, tx });
-            ctl_tx
+            (st.links.dial(PendingDial { target_peer, tx }), ctl_tx)
         };
 
         let open_json = ClientMsg::RelayOpen {
@@ -1321,7 +1295,7 @@ impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         let mut st = self.0.inner.state.lock().unwrap();
         let close = ClientMsg::RelayClose { chan: self.1 }.encode_json();
-        if st.pending_dials.remove(&self.1).is_some() {
+        if st.links.answer(self.1).is_some() {
             if let (Some(session), Ok(close)) = (&st.session, close) {
                 let _ = session.ctl_tx.try_send(HubFrame::Text(close));
             }
