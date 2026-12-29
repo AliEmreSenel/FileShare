@@ -1871,6 +1871,116 @@ mod proofs {
         kani::any()
     }
 
+    const DATA: [u8; 6] = [0, 1, 2, 3, 4, 5];
+    /// What was written: which bytes, and to where in the file.
+    static mut WROTE: ([Option<(u8, usize, u64)>; 4], usize) = ([None; 4], 0);
+    static mut RIGHT: bool = false;
+
+    fn writes(_: &Staged, data: &[u8], at: u64) -> io::Result<()> {
+        unsafe {
+            assert!(RIGHT, "nothing is written that isn't what it should be");
+            WROTE.0[WROTE.1] = Some((data[0], data.len(), at));
+            WROTE.1 += 1;
+        }
+        match kani::any() {
+            true => Ok(()),
+            false => Err(ErrorKind::Other.into()),
+        }
+    }
+
+    fn hash(_: &[u8]) -> manifest::Hash {
+        unsafe { [u8::from(RIGHT); 32] }
+    }
+
+    fn piece() -> get::Write {
+        let piece: Piece = Piece {
+            hash: [1; 32],
+            ..anything()
+        };
+        kani::assume(piece.start <= piece.at);
+        get::Write {
+            piece,
+            to: small::Arc::default(),
+            copied: kani::any(),
+        }
+    }
+
+    /// If it's what was asked for, all files that want it get it, each where it belongs in that one.
+    /// Otherwise none does.
+    #[kani::proof]
+    #[kani::unwind(33)]
+    #[kani::stub(Staged::write, writes)]
+    #[kani::stub(Node::is_shut_down, is_shut_down)]
+    #[kani::stub(crate::manifest::chunk_hash, hash)]
+    fn it_goes_to_all_who_want_it() {
+        unsafe { RIGHT = kani::any() };
+        let to = [piece(), piece()];
+        let at = to
+            .each_ref()
+            .map(|w| (w.piece.file, w.piece.at, w.piece.at - w.piece.start));
+        let done = node().write(to.into(), &DATA);
+        for (n, (file, its, at)) in at.into_iter().enumerate() {
+            let wrote = unsafe { WROTE.0[n] };
+            assert!(wrote.is_none_or(|wrote| wrote == (DATA[0], DATA.len(), at)));
+            let Some((w, how)) = done.get(n) else {
+                assert!(wrote.is_none());
+                continue;
+            };
+            assert!((w.piece.file, w.piece.at) == (file, its) && how.is_some() == wrote.is_some());
+            kani::cover!(matches!(how, Some(Ok(()))), "it's written");
+            kani::cover!(matches!(how, Some(Err(_))), "it can't be");
+            kani::cover!(how.is_none(), "it's something else");
+        }
+        std::mem::forget(done);
+    }
+
+    fn now<T: Work>(it: &Node, with: T, what: impl FnOnce(&Node, T) + Send + 'static) {
+        what(it, with);
+    }
+
+    fn later<T: Work>(_: &Node, with: T, what: impl FnOnce(&Node, T) + Send + 'static) {
+        std::mem::forget((with, what));
+    }
+
+    fn one_of_them(_: &Node, to: Vec<get::Write>, data: &[u8]) -> Vec<Wrote> {
+        unsafe {
+            let first = data.first().copied().unwrap_or_default();
+            WROTE.0[WROTE.1] = Some((first, data.len(), to[0].piece.at));
+            WROTE.1 += 1;
+        }
+        std::mem::forget(to);
+        Vec::new()
+    }
+
+    kept! {
+        /// Of pieces that came together each one is what's between the one before it and the next.
+        #[kani::unwind(5)]
+        #[kani::stub(Node::apart, now)]
+        #[kani::stub(Node::then, later)]
+        #[kani::stub(Node::write, one_of_them)]
+        fn each_gets_its_own_bytes() {
+            let len: [u32; 3] = kani::any();
+            kani::assume(len.iter().all(|len| 0 < *len && *len < 5));
+            kani::assume(len[0] + len[1] + len[2] == 6);
+            let to = [piece(), piece(), piece()];
+            let at = to.each_ref().map(|w| w.piece.at);
+            let mut to = to.into_iter();
+            let expected = [0, 1, 2].map(|n| (at[n], len[n], vec![to.next().unwrap()]));
+            let came = Came {
+                from: None,
+                expected: expected.into(),
+                data: DATA.into(),
+            };
+            node().write_out(TransferId([0; 16]), came);
+            let mut from = 0;
+            for n in 0..3 {
+                assert!(unsafe { WROTE.0[n] } == Some((from, len[n] as usize, at[n])));
+                from += len[n] as u8;
+            }
+            kani::cover!(from == 6);
+        }
+    }
+
     const ROOT: usize = 0;
     const HERE: usize = 1;
     const DEST: usize = 2;

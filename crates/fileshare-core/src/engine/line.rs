@@ -326,11 +326,11 @@ impl Node {
         self.apart(("write", id, expected), move |node, (_, id, expected)| {
             let mut rest = &data[..];
             let n = expected.len();
-            let write = |(_, len, to): Expected| {
+            let mut wrote = Vec::new();
+            for (_, len, to) in expected {
                 let piece = rest.split_off(..len as usize).unwrap_or_default();
-                node.write(to, piece)
-            };
-            let wrote: Vec<Wrote> = expected.into_iter().flat_map(write).collect();
+                wrote.extend(node.write(to, piece));
+            }
             let size = data.len() as u64;
             node.then(("wrote", id, wrote), move |node, (_, id, wrote)| {
                 let next = node.with(&id, |t| t.line.wrote(size, n)).flatten();
