@@ -1372,7 +1372,9 @@ fn read_source(
 /// can't be read just now, it's tried again.
 #[cfg(kani)]
 pub(super) fn is_answer(question: &ServeReq, answer: &Msg) -> bool {
-    let its = |id: &TransferId| *id == question.id;
+    // At once, not byte by byte.
+    let number = |id: &TransferId| u128::from_ne_bytes(id.0);
+    let its = |id: &TransferId| number(id) == number(&question.id);
     let once = |what: &[At], at: &At| what.iter().filter(|it| *it == at).count() == 1;
     match (&question.what, answer) {
         // They don't have it, or not any more.
@@ -1389,7 +1391,8 @@ pub(super) fn is_answer(question: &ServeReq, answer: &Msg) -> bool {
         // Neither: not now.
         (What::Cuts(about), Msg::Cuts { id, of, cuts, not }) => {
             let right = cuts.is_empty() && not.is_empty() || is_made_of(about, cuts, not);
-            its(id) && of == about && not.iter().all(is_said) && right
+            let some = cuts.iter().all(|(len, _)| *len > 0);
+            its(id) && of == about && not.iter().all(is_said) && some && right
         }
         _ => false,
     }
@@ -2403,9 +2406,11 @@ mod proofs {
             [(kani::any(), [0; 32]), (kani::any(), [0; 32])],
             [(kani::any(), [0; 32]), (kani::any(), [0; 32])],
         ];
-        let size = cuts[nth as usize].map(|(len, _)| u64::from(len));
-        kani::assume(its.bytes.end - its.bytes.start == size[0] + size[1]);
-        kani::assume(size[0] > 0 && size[1] > 0);
+        let size = cuts.map(|of| of.map(|(len, _)| u64::from(len)));
+        // None of them is: see `cdc`.
+        let empty = |of: [u64; 2]| of[0] == 0 || of[1] == 0;
+        kani::assume(!empty(size[0]) && !empty(size[1]));
+        kani::assume(its.bytes.end - its.bytes.start == size[nth as usize].iter().sum::<u64>());
         let mut it = Made::default();
         let second = (files.start + 1, cuts[1].to_vec(), None);
         if both {

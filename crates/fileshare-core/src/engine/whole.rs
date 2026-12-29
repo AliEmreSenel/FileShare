@@ -11,6 +11,7 @@ use super::{
     change::Packed,
     deal::{Folder, Transfer},
     get::{self, Choice, Get, Piece, Where, Write},
+    give::is_answer,
     line,
     list::{self, Entry, List, Listed},
     paths::Lane,
@@ -19,7 +20,7 @@ use super::{
     rules::{Says, Waits},
     shares, small,
     staged::{Found, Kept},
-    take::{is_answer, Asks},
+    take::Asks,
 };
 use crate::{
     id::PeerId,

@@ -1360,6 +1360,7 @@ pub(super) mod proofs {
     #[kani::stub(Ranges::is_full, crate::engine::ranges::known::is_full)]
     #[kani::stub(Ranges::note, crate::engine::ranges::known::note)]
     #[kani::stub(Ranges::unnote, crate::engine::ranges::known::unnote)]
+    #[kani::stub(Ranges::next, crate::engine::ranges::known::next)]
     fn a_promise_counts_once() {
         any_one();
         let mut o = Other {
