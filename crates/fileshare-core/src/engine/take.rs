@@ -178,7 +178,7 @@ pub(super) fn place_of(folder: &Path, got: &get::Got, of: &Listed) -> Option<Pat
     let path = match of.entry.path.split_once('/') {
         Some((top, rest)) => {
             let top = got.tops.get(top).map_or(top, |top| top);
-            format!("{top}/{rest}")
+            [top, rest].join("/")
         }
         None => of.entry.path.clone(),
     };

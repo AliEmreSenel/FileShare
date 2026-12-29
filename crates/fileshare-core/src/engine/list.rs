@@ -67,7 +67,9 @@ pub struct Child {
 
 /// Folder by folder: what's in one is never apart.
 pub(super) fn order(a: &str, b: &str) -> Ordering {
-    a.split('/').cmp(b.split('/'))
+    // So `/` is before anything else.
+    let one = |c: u8| (c != b'/', c);
+    a.bytes().map(one).cmp(b.bytes().map(one))
 }
 
 /// Whether that's the order of these two, and the second isn't in the first as if it were a folder.
@@ -88,6 +90,17 @@ struct Open {
     /// Where each begins, and where the last one ends.
     starts: Vec<u64>,
     all: Vec<Entry>,
+}
+
+impl Open {
+    fn new(first: u64, start: u64, all: Vec<Entry>) -> Self {
+        let ends = all.iter().scan(start, |at, e| {
+            *at += e.size;
+            Some(*at)
+        });
+        let starts = [start].into_iter().chain(ends).collect();
+        Self { first, starts, all }
+    }
 }
 
 pub struct List {
@@ -397,12 +410,7 @@ impl List {
         let raw = self.raw(n as u64)?;
         let all = Self::read(&raw.ok_or_else(|| Error::malformed("no such page"))?)?;
         let Page { first, start, .. } = self.pages[n];
-        let ends = all.iter().scan(start, |at, e| {
-            *at += e.size;
-            Some(*at)
-        });
-        let starts = [start].into_iter().chain(ends).collect();
-        let open = Arc::new(Open { first, starts, all });
+        let open = Arc::new(Open::new(first, start, all));
         seen.push_front((n, open.clone()));
         seen.truncate(KEPT);
         Ok(open)
@@ -448,18 +456,11 @@ impl List {
 
     /// The first `most` of these at once.
     pub fn some(&self, files: Range<u64>, most: usize) -> Result<Vec<Listed>> {
-        let end = files.end.min(self.files);
-        let mut all = Vec::new();
-        let mut at = files.start;
-        while at < end && all.len() < most {
-            let page = self.page(self.pages.partition_point(|p| p.first <= at) - 1)?;
-            let from = (at - page.first) as usize;
-            let to = page.all.len().min(from.saturating_add(most - all.len()));
-            let to = to.min((end - page.first) as usize);
-            all.extend((from..to).map(|i| Self::one(&page, i)));
-            at = page.first + to as u64;
+        let mut some = Vec::new();
+        for n in (files.start..files.end.min(self.files)).take(most) {
+            some.push(self.get(n)?);
         }
-        Ok(all)
+        Ok(some)
     }
 
     /// The first after `from` that doesn't come `before` something, as those after it don't.
@@ -664,6 +665,19 @@ mod tests {
             std::fs::write(&cut, &all[..len]).unwrap();
             let opened = List::open(cut.clone(), Some(files));
             assert_eq!(opened.is_ok(), len == all.len(), "{len}");
+        }
+    }
+
+    #[test]
+    fn folders_are_in_order() {
+        let mut all = vec![String::new()];
+        for n in 0..=3 {
+            let last = all.iter().filter(|p| p.len() == n);
+            let longer = last.flat_map(|p| ["/", "a", "!", "\0", "é"].map(|c| format!("{p}{c}")));
+            all.extend(longer.collect::<Vec<_>>());
+        }
+        for (a, b) in all.iter().flat_map(|a| all.iter().map(move |b| (a, b))) {
+            assert_eq!(order(a, b), a.split('/').cmp(b.split('/')), "{a:?} {b:?}");
         }
     }
 

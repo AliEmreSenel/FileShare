@@ -200,35 +200,39 @@ pub fn validate_rel_path(p: &str) -> Result<()> {
     if p.starts_with('/') || p.contains('\\') || p.contains('\0') {
         return bad("absolute or contains \\ or NUL");
     }
-    for comp in p.split('/') {
-        if comp.is_empty() || comp == "." || comp == ".." {
-            return bad("empty, . or .. component");
-        }
-        if comp.len() > MAX_COMPONENT_BYTES {
-            return bad("component too long");
-        }
-        if comp.chars().any(reserved) {
-            return bad("reserved character");
-        }
-        if comp.ends_with(' ') || comp.ends_with('.') {
-            return bad("trailing dot or space");
-        }
-        // Windows has devices by these names, whatever follows them.
-        let stem = comp.split('.').next().unwrap_or("").trim_end();
-        let stem = stem.to_ascii_uppercase();
-        let numbered = stem.strip_prefix("COM").or(stem.strip_prefix("LPT"));
-        let numbered = numbered.is_some_and(|n| {
-            let mut n = n.chars();
-            matches!(
-                (n.next(), n.next()),
-                (Some('1'..='9' | '¹' | '²' | '³'), None)
-            )
-        });
-        if numbered || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&&*stem) {
-            return bad("reserved device name");
-        }
+    match p.split('/').find_map(unfit) {
+        Some(why) => bad(why),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Why some system can't store a file or folder by this name, or takes it for something else.
+fn unfit(name: &str) -> Option<&'static str> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Some("empty, . or .. component");
+    }
+    if name.len() > MAX_COMPONENT_BYTES {
+        return Some("component too long");
+    }
+    if name.chars().any(reserved) {
+        return Some("reserved character");
+    }
+    if name.ends_with(' ') || name.ends_with('.') {
+        return Some("trailing dot or space");
+    }
+    // Windows has devices by these names, whatever follows them.
+    let stem = name.split('.').next().unwrap_or("").trim_end();
+    let stem = stem.to_ascii_uppercase();
+    let numbered = stem.strip_prefix("COM").or(stem.strip_prefix("LPT"));
+    let numbered = numbered.is_some_and(|n| {
+        let mut n = n.chars();
+        matches!(
+            (n.next(), n.next()),
+            (Some('1'..='9' | '¹' | '²' | '³'), None)
+        )
+    });
+    let device = numbered || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&&*stem);
+    device.then_some("reserved device name")
 }
 
 /// Join a validated relative path onto `base`.
