@@ -1,8 +1,12 @@
+#[cfg(kani)]
+use fileshare_core::engine::small::HashMap;
+#[cfg(not(kani))]
+use std::collections::HashMap;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime},
 };
 
@@ -25,6 +29,12 @@ use crate::{
 const MAX_PERMISSIONS: usize = 32;
 const MAX_PAYLOAD: usize = 16_384;
 const PERMISSION_LIFETIME: Duration = Duration::from_secs(300);
+/// How often it's looked whether something is to be renewed.
+const LOOK: Duration = Duration::from_secs(20);
+/// Permissions are renewed when there's less left: enough for a few tries.
+const SOON: Duration = Duration::from_secs(60);
+/// If it was used since.
+const IN_USE: Duration = Duration::from_secs(120);
 
 /// Credentials for one UDP TURN endpoint.
 #[derive(Clone)]
@@ -149,19 +159,91 @@ impl Control {
     }
 }
 
+/// While a computer sleeps the first clock stands still, and the server's doesn't. The other one may
+/// be set to another time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Now(Instant, SystemTime);
+
+impl Now {
+    fn look() -> Self {
+        Self(Instant::now(), SystemTime::now())
+    }
+
+    fn since(self, at: Self) -> Duration {
+        let date = self.1.duration_since(at.1).unwrap_or_default();
+        self.0.saturating_duration_since(at.0).max(date)
+    }
+
+    /// Whether the computer slept in between. Routers may have forgotten the way here then.
+    fn slept_since(self, at: Self) -> bool {
+        self.since(at) > self.0.saturating_duration_since(at.0) + Duration::from_secs(5)
+    }
+}
+
 struct Permission {
     peer: SocketAddr,
-    valid_until: Instant,
+    asked: Now,
+    /// Without the time it slept: it's needed again after that.
     last_used: Instant,
+}
+
+/// What the server knows. It's counted from when it was asked for, so whatever answers are late or
+/// lost, the server forgets nothing before it's forgotten here.
+struct Known {
+    asked: Now,
+    lifetime: Duration,
+    permissions: HashMap<IpAddr, Permission>,
+}
+
+impl Known {
+    fn has_address(&self, now: Now) -> bool {
+        now.since(self.asked) < self.lifetime
+    }
+
+    /// Whether this one may send something and be sent something. It's in use then.
+    fn uses(&mut self, peer: IpAddr, now: Now) -> bool {
+        let its = self.permissions.get_mut(&peer);
+        let its = its.filter(|p| now.since(p.asked) < PERMISSION_LIFETIME);
+        its.map(|p| p.last_used = now.0).is_some()
+    }
+
+    fn permitted(&mut self, peer: SocketAddr, asked: Now) {
+        let its = self.permissions.entry(peer.ip());
+        let its = its.or_insert_with(|| Permission {
+            peer,
+            asked,
+            last_used: asked.0,
+        });
+        its.asked = asked;
+    }
+
+    /// When to look again at the latest, and whether the address is to be renewed by now.
+    fn next(&self, now: Now) -> (Duration, bool) {
+        let left = (self.lifetime / 2).saturating_sub(now.since(self.asked));
+        let due = left.is_zero() || now.slept_since(self.asked);
+        (if due { Duration::ZERO } else { left.min(LOOK) }, due)
+    }
+
+    /// Those whose permission is to be renewed.
+    fn due(&self, now: Now) -> Vec<SocketAddr> {
+        let due = |p: &&Permission| {
+            let unused = now.0.saturating_duration_since(p.last_used);
+            now.since(p.asked) + SOON >= PERMISSION_LIFETIME && unused < IN_USE
+        };
+        self.permissions
+            .values()
+            .filter(due)
+            .map(|p| p.peer)
+            .collect()
+    }
 }
 
 struct Lease {
     control: Arc<Control>,
     address: SocketAddr,
-    expires: Mutex<Instant>,
+    known: Mutex<Known>,
     /// The server doesn't know it any more.
     gone: Notify,
-    permissions: Mutex<HashMap<IpAddr, Permission>>,
     permission_update: tokio::sync::Mutex<()>,
 }
 
@@ -176,23 +258,18 @@ impl Lease {
     ) -> Result<Vec<u8>> {
         let result = self.control.request(method, fields).await;
         if matches!(result, Err(Error::NotFound(_))) {
-            *self.expires.lock().expect("TURN lease lock") = Instant::now();
+            self.known().lifetime = Duration::ZERO;
             self.gone.notify_one();
         }
         result
     }
 
-    fn slept(&self, long: Duration) {
-        let earlier = |t: &mut Instant| *t = t.checked_sub(long).unwrap_or_else(Instant::now);
-        earlier(&mut self.expires.lock().expect("TURN lease lock"));
-        let mut permissions = self.permissions.lock().expect("TURN permissions lock");
-        permissions
-            .values_mut()
-            .for_each(|p| earlier(&mut p.valid_until));
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().expect("TURN lease lock")
     }
 
     fn available(&self) -> bool {
-        *self.expires.lock().expect("TURN lease lock") > Instant::now()
+        self.known().has_address(Now::look())
     }
 
     fn allowed_peer(&self, peer: SocketAddr) -> bool {
@@ -208,10 +285,10 @@ impl Lease {
         if !self.available() {
             return Err(Error::Closed);
         }
-        let now = Instant::now();
+        let now = Now::look();
         let peers = {
-            let mut known = self.permissions.lock().expect("TURN permissions lock");
-            known.retain(|_, entry| entry.valid_until > now);
+            let known = &mut self.known().permissions;
+            known.retain(|_, p| now.since(p.asked) < PERMISSION_LIFETIME);
             let mut new = HashSet::new();
             let peers: Vec<_> = peers
                 .iter()
@@ -243,36 +320,15 @@ impl Lease {
             Ok(())
         })
         .await?;
-        let valid_until = Instant::now() + PERMISSION_LIFETIME;
-        let mut known = self.permissions.lock().expect("TURN permissions lock");
-        for peer in peers {
-            known
-                .entry(peer.ip())
-                .and_modify(|permission| permission.valid_until = valid_until)
-                .or_insert(Permission {
-                    peer,
-                    valid_until,
-                    last_used: now,
-                });
-        }
+        let mut known = self.known();
+        peers
+            .into_iter()
+            .for_each(|peer| known.permitted(peer, now));
         Ok(())
     }
 
     fn permitted(&self, peer: SocketAddr) -> bool {
-        if !self.allowed_peer(peer) {
-            return false;
-        }
-        let now = Instant::now();
-        let mut permissions = self.permissions.lock().expect("TURN permissions lock");
-        if let Some(permission) = permissions
-            .get_mut(&peer.ip())
-            .filter(|p| p.valid_until > now)
-        {
-            permission.last_used = now;
-            true
-        } else {
-            false
-        }
+        self.allowed_peer(peer) && self.known().uses(peer.ip(), Now::look())
     }
 }
 
@@ -309,15 +365,17 @@ impl TurnClient {
             challenge: tokio::sync::Mutex::new(None),
         });
         let ask = || {
-            control.request(ALLOCATE, |request| {
+            let asked = Now::look();
+            let request = control.request(ALLOCATE, |request| {
                 request.field(REQUESTED_TRANSPORT, &[17, 0, 0, 0])?;
                 if ipv6_relay {
                     request.field(REQUESTED_ADDRESS_FAMILY, &[2, 0, 0, 0])?;
                 }
                 Ok(())
-            })
+            });
+            async move { Ok((asked, request.await?)) }
         };
-        let response = match ask().await {
+        let (asked, response) = match ask().await {
             // It gave this socket an address before, and its answer got lost.
             Err(Error::NotFound(_)) => {
                 control.request(REFRESH, no_longer).await?;
@@ -335,16 +393,19 @@ impl TurnClient {
         let lease = Arc::new(Lease {
             control,
             address,
-            expires: Mutex::new(Instant::now() + lifetime),
+            known: Mutex::new(Known {
+                asked,
+                lifetime,
+                permissions: HashMap::new(),
+            }),
             gone: Notify::new(),
-            permissions: Mutex::new(HashMap::new()),
             permission_update: tokio::sync::Mutex::new(()),
         });
         let (stop, closed) = oneshot::channel();
         let task_lease = lease.clone();
         tokio::spawn(async move {
             let _registration = registration;
-            maintain(&task_lease, lifetime, closed).await;
+            maintain(&task_lease, closed).await;
         });
         Ok(Self {
             inner: Arc::new(Client {
@@ -385,10 +446,9 @@ fn lifetime(msg: &Message<'_>) -> Result<Duration> {
         .ok_or_else(|| Error::malformed("invalid TURN lifetime"))
 }
 
-async fn maintain(lease: &Lease, initial: Duration, mut closed: oneshot::Receiver<()>) {
-    let mut refresh = Instant::now() + initial / 2;
+async fn maintain(lease: &Lease, mut closed: oneshot::Receiver<()>) {
+    let mut wait = lease.known().next(Now::look()).0;
     loop {
-        let (at, date) = (Instant::now(), SystemTime::now());
         tokio::select! {
             _ = &mut closed => {
                 let last = lease.control.request(REFRESH, no_longer);
@@ -396,47 +456,32 @@ async fn maintain(lease: &Lease, initial: Duration, mut closed: oneshot::Receive
                 return;
             }
             _ = lease.gone.notified() => return,
-            _ = time::sleep_until(refresh.min(Instant::now() + Duration::from_secs(20))) => {}
+            _ = time::sleep(wait) => {}
         }
-        // While a computer sleeps this clock stands still, and the server's doesn't.
-        let slept = date.elapsed().unwrap_or_default();
-        let slept = slept.saturating_sub(at.elapsed());
-        if slept > Duration::from_secs(5) {
-            lease.slept(slept);
-            refresh = Instant::now();
-        }
-        let now = Instant::now();
-        if refresh <= now {
+        let now = Now::look();
+        let mut failed = false;
+        if lease.known().next(now).1 {
             let renewed = lease
                 .request(REFRESH, |_| Ok(()))
                 .await
                 .and_then(|reply| lifetime(&Message::parse(&reply)?));
             match renewed {
-                Ok(life) => {
-                    let now = Instant::now();
-                    *lease.expires.lock().expect("TURN lease lock") = now + life;
-                    refresh = now + life / 2;
+                Ok(lifetime) => {
+                    let mut known = lease.known();
+                    (known.asked, known.lifetime) = (now, lifetime);
                 }
                 Err(_) if !lease.available() => return,
-                Err(_) => refresh = now + Duration::from_secs(1),
+                Err(_) => failed = true,
             }
         }
-        let soon = now + Duration::from_secs(60);
-        let peers: Vec<_> = lease
-            .permissions
-            .lock()
-            .expect("TURN permissions lock")
-            .values()
-            .filter(|permission| {
-                permission.valid_until <= soon
-                    && now.saturating_duration_since(permission.last_used)
-                        < Duration::from_secs(120)
-            })
-            .map(|permission| permission.peer)
-            .collect();
+        let peers = lease.known().due(Now::look());
         if !peers.is_empty() {
             let _ = lease.permit(&peers, true).await;
         }
+        wait = match failed {
+            true => Duration::from_secs(1),
+            false => lease.known().next(Now::look()).0,
+        };
     }
 }
 
