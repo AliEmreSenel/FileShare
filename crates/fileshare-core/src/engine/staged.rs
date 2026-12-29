@@ -381,9 +381,13 @@ pub fn keep(all: Vec<Unsafe>) -> Vec<Kept> {
         let how = of.secure(safe && is_on(of));
         how.map_err(|e| of.to.why(e))
     });
-    // They're only there if their folder says so as well.
+    // They're only there if their folder says so as well. What's made here is all on one file system,
+    // and if that was asked, so was the folder.
     let dir = all.first().and_then(|of| of.to.at.parent());
-    let named = dir.map_or(Ok(()), fsio::sync_dirs);
+    let named = match safe && on_it.len() == all.len() {
+        true => Ok(()),
+        false => dir.map_or(Ok(()), fsio::sync_dirs),
+    };
     for of in &all {
         let bytes = of.pieces.iter().map(|c| i64::from(c.len)).sum();
         of.volume.iter().for_each(|v| v.safe(bytes));
@@ -799,7 +803,8 @@ mod proofs {
             for (one, name) in all.iter().zip([ONE, TWO]) {
                 let had = !one.pieces.is_empty();
                 assert!(!safe || is_secure(name, had, one.whole));
-                assert!(!safe || !had || disk().after(name).is_some());
+                let some = had || one.whole.is_some();
+                assert!(!safe || !some || disk().after(name).is_some());
             }
             kani::cover!(safe && !all[1].pieces.is_empty(), "they're safe");
             kani::cover!(!safe && !disk().stopped, "they're not");

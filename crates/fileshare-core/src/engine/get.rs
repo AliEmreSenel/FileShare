@@ -591,6 +591,8 @@ impl Get {
         });
         let due = due.take(super::SAFE_TOGETHER);
         let one = |(&file, o): (&u64, &mut Open)| {
+            // Before it's opened again, if it was closed.
+            let volume = o.volume();
             let to = o.staged(file, folder, &self.staging);
             let whole = self.ready.contains(&file) && finished;
             let of = Unsafe {
@@ -598,7 +600,7 @@ impl Get {
                 to,
                 pieces: o.fresh.clone(),
                 again: o.again.into(),
-                volume: o.volume(),
+                volume,
                 whole: whole.then(|| o.bytes.end - o.bytes.start),
                 lost: o.lost,
             };
@@ -800,6 +802,32 @@ impl std::fmt::Debug for Write {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With more files than stay open, those that are closed are made safe together with the others: one
+    /// by one takes far longer.
+    #[test]
+    fn it_is_known_what_a_closed_file_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not every system says so.
+        let Some(volume) = Volume::of(dir.path()) else {
+            return;
+        };
+        let (mut get, volume) = (Get::default(), Arc::new(volume));
+        let closed = Open {
+            fresh: Fresh::from_iter([Span {
+                at: 0,
+                len: 1,
+                hash: [0; 32],
+            }]),
+            again: true,
+            volume: Some(volume.clone()),
+            ..Open::default()
+        };
+        get.open.insert(0, closed);
+        let some = get.unsafe_ones((true, false), 0, dir.path());
+        let on = some[0].volume.as_ref();
+        assert!(on.is_some_and(|on| Arc::ptr_eq(on, &volume)));
+    }
 
     #[test]
     fn a_folder_has_an_order_if_all_in_it_have_the_same() {
