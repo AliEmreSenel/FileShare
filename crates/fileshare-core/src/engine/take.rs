@@ -1839,3 +1839,137 @@ impl Transfer {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::engine::{
+        crash::{self, disk, files, how, kept, on_disk, Its, Name, OTHER, TORN},
+        small,
+        staged::Staged,
+        whole::anything,
+        Inner,
+    };
+    use std::mem::{ManuallyDrop, MaybeUninit};
+
+    /// One that nothing is asked of but whether it still writes.
+    fn node() -> ManuallyDrop<Node> {
+        let mut inner = Arc::<MaybeUninit<Inner>>::new_uninit();
+        let at = Arc::get_mut(&mut inner)
+            .unwrap()
+            .as_mut_ptr()
+            .cast::<Inner>();
+        ManuallyDrop::new(Node {
+            inner: unsafe {
+                std::ptr::addr_of_mut!((*at).writing).write(RwLock::new(()));
+                std::mem::transmute(inner)
+            },
+        })
+    }
+
+    fn is_shut_down(_: &Node) -> bool {
+        kani::any()
+    }
+
+    const ROOT: usize = 0;
+    const HERE: usize = 1;
+    const DEST: usize = 2;
+    const FROM: usize = 3;
+    const TO: usize = 4;
+    const NEW: u8 = 9;
+
+    fn nothing(_: &Path, _: Option<u32>, _: Option<i64>) {}
+
+    fn one_by_one<T: Sync, R: Send>(_: usize, all: &[T], it: impl Fn(&T) -> R + Sync) -> Vec<R> {
+        all.iter().map(it).collect()
+    }
+
+    fn all_of_them<T: Sync, R: Send>(all: &[T], it: impl Fn(&T) -> R + Sync) -> Vec<R> {
+        all.iter().map(it).collect()
+    }
+
+    fn drop_spot(_: &mut Spot) {}
+
+    /// There's only this one.
+    fn its_place(_: &Spot) -> &Path {
+        Path::new("/bb/to")
+    }
+
+    /// Whose fault it is makes no difference here.
+    fn whoever(e: io::Error, _: &Path, _: &Path) -> io::Error {
+        e
+    }
+
+    /// Two folders, a file that's to be moved from one to the other, and what may be there.
+    fn any() {
+        let d = disk();
+        how().called = &[
+            ("/", 9),
+            ("/a", ROOT),
+            ("/bb", ROOT),
+            ("/a/0", HERE),
+            ("/bb/to", DEST),
+        ];
+        for n in 0..5 {
+            let ours = n != TO;
+            let there = (ours || kani::any()).then_some(n);
+            let kept = there.filter(|_| n != DEST || kani::any());
+            d.names[n] = Name { now: there, kept };
+            files()[n] = Its {
+                has: if ours { NEW } else { OTHER },
+                synced: true,
+                len: 0,
+                tells: false,
+                ours,
+            };
+        }
+        how().theirs = kani::any::<bool>().then_some(TO);
+        how().across = kani::any();
+    }
+
+    on_disk! {
+        /// Whatever may be there or come in between: a file that's said to have its place is there
+        /// for good, any other is still where it was, or nobody wants it any more. Nothing else is
+        /// replaced or deleted.
+        #[kani::unwind(6)]
+        #[kani::stub(Node::is_shut_down, is_shut_down)]
+        #[kani::stub(if_its_folder, whoever)]
+        #[kani::stub(fsio::apply_metadata, nothing)]
+        #[kani::stub(Spot::fill, crash::fills)]
+        #[kani::stub(Spot::path, its_place)]
+        #[kani::stub(fsio::in_threads, one_by_one)]
+        #[kani::stub(fsio::as_it_waits, all_of_them)]
+        #[kani::stub(<Spot as std::ops::Drop>::drop, drop_spot)]
+        fn it_gets_its_place_or_stays() {
+            any();
+            let d = disk();
+            let moves = vec![Move {
+                of: crate::engine::list::known::its(0, 0..1),
+                from: "/a/0".into(),
+                to: Spot::known("/bb/to"),
+            }];
+            let staging: &staged::Staging = Box::leak(Box::default());
+            how().ends = Some(&staging.over);
+            let moved = node().move_all(moves, staging);
+            let over = staging.over.load(Ordering::SeqCst);
+            let its = Some(NEW);
+            match &moved[0].1 {
+                Ok(true) => {
+                    assert!(d.has(TO) == its && d.after(TO) == its);
+                    kani::cover!(!d.stopped, "it's there");
+                }
+                how => {
+                    // If it's not where it was, that shows when it's to be moved again.
+                    assert!(d.has(FROM) == its || d.has(TO) == its || over);
+                    kani::cover!(how.is_err() && !d.stopped, "it can't be moved");
+                    kani::cover!(how.is_ok() && d.has(TO) == Some(OTHER), "it's taken");
+                    kani::cover!(over && d.has(FROM).is_none(), "nobody wants it");
+                }
+            }
+            assert!(d.after(FROM) == its || d.after(TO) == its || over);
+            assert!([None, its, Some(OTHER)].contains(&d.after(TO)));
+            assert!(!d.harmed && moved.len() == 1);
+            std::mem::forget(moved);
+        }
+    }
+}

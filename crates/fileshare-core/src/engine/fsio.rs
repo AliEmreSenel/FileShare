@@ -758,4 +758,91 @@ mod proofs {
     );
     always!(it_is_always_somewhere_between_disks, true, false, true);
     always!(it_is_always_somewhere_between_plain_disks, true, true, true);
+
+    /// One name with a number for each time it's not free here, and one in capitals.
+    const NAMES: [&str; 6] = [
+        "/bb/to", "/bb/to1", "/bb/to2", "/bb/to3", "/bb/to4", "/bb/TO",
+    ];
+    const CAPITALS: usize = 5;
+
+    /// In place of [`nth`]: all that matters is that they're different ones.
+    fn numbered(_: &Path, n: u64) -> PathBuf {
+        NAMES[n as usize].into()
+    }
+
+    /// In place of [`Spot::key`]: the same for two that only differ in capitals.
+    fn key(at: &Path) -> String {
+        match at.as_os_str().as_encoded_bytes().last() {
+            Some(b'1') => "1",
+            Some(b'2') => "2",
+            Some(b'3') => "3",
+            Some(b'4') => "4",
+            _ => "to",
+        }
+        .into()
+    }
+
+    /// What the disk says each time it's asked: something is there, or not.
+    static mut SAYS: usize = 0;
+
+    fn says(_: &Path) -> bool {
+        unsafe {
+            let is = SAYS & 1 == 1;
+            SAYS >>= 1;
+            is
+        }
+    }
+
+    /// Whoever else has a name: nobody gets it a second time, and not one that differs only in
+    /// capitals either. The `other` has this one.
+    fn nobody_else_has_it(other: Option<usize>) {
+        let which: usize = kani::any();
+        // One after the other, as each of them is quick when it's known.
+        for n in 0..8 {
+            if which == n {
+                nobody_else_has(other, n & 1 == 1, n >> 1);
+                kani::assume(false);
+            }
+        }
+    }
+
+    /// Nor the second one, if someone has that.
+    fn nobody_else_has(first: Option<usize>, second: bool, says: usize) {
+        unsafe { SAYS = says };
+        let held = |name: usize| (key(Path::new(NAMES[name])), NAMES[name].into());
+        let others = [first.map(held), second.then(|| held(1)), None];
+        let count = usize::from(first.is_some()) + usize::from(second);
+        *Spot::given() = BTreeMap::of(others);
+        let one = Spot::at(Path::new(NAMES[0]));
+        if let Some(one) = &one {
+            let is = |name: usize| one.0.as_os_str() == NAMES[name];
+            assert!(!(is(0) && first.is_some()) && !(is(1) && second));
+            assert!(Spot::given().len() == count + 1);
+            kani::cover!(is(2) && second, "another one");
+        } else {
+            assert!(first == Some(CAPITALS));
+        }
+        kani::cover!(
+            one.is_none() || first != Some(CAPITALS),
+            "it may be the same one"
+        );
+        drop(one);
+        assert!(Spot::given().len() == count);
+    }
+
+    macro_rules! nobody {
+        ($name:ident, $other:expr) => {
+            #[kani::proof]
+            #[kani::unwind(9)]
+            #[kani::stub(nth, numbered)]
+            #[kani::stub(Spot::key, key)]
+            #[kani::stub(taken, says)]
+            fn $name() {
+                nobody_else_has_it($other);
+            }
+        };
+    }
+    nobody!(nobody_else_has_the_second_name, None);
+    nobody!(nobody_else_has_that_name, Some(0));
+    nobody!(nobody_else_has_it_in_capitals, Some(CAPITALS));
 }
