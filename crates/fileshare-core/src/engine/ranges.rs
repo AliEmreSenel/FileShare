@@ -287,10 +287,9 @@ mod proofs {
 
     /// None is empty or touches the next.
     fn are_apart(it: &Ranges) {
-        let mut last = None;
         for (from, to) in &it.all {
-            assert!(from < to && last.is_none_or(|end| end < from));
-            last = Some(to);
+            assert!(from < to);
+            assert!(it.all.range(from + 1..=*to).next().is_none());
         }
     }
 
