@@ -41,7 +41,7 @@ for all of them. A state is valid if, among other things:
 | It's only complete if every wanted file has its place, and every byte of it is there for good | `it_is_settled` |
 | As long as something is missing, there's something to do: something is on its way, or is asked for next, or it waits for a reason that's shown | `something_is_left_to_do`, `it_asks_about_files`, `engine/paths.rs`, `engine/line.rs` |
 | Whatever isn't over goes on: something is under way, or the loop does the next step when it's time, or it waits for the user or the other side and says so | `someone_wakes_it`, `engine/deal.rs` |
-| Nothing is asked for before someone said yes, or after it's over, whatever the other side says, and also after a restart. What the user left out isn't asked for either | `nothing_comes_without_a_yes`, `what_is_asked_about_fits` |
+| Nothing of its files is asked for before someone said yes, or after it's over, whatever the other side says, and also after a restart. What the user left out isn't asked for either. Only the rest of the list comes before a yes, from devices that the user knows | `nothing_comes_without_a_yes`, `what_is_asked_about_fits` |
 | Whatever worked takes nothing back: a byte only gets further, until its file is in its place. Only what failed is done again | `check_on` in most steps |
 | Whatever worked gets it further: what's asked about and answered is looked for or waits for its turn, then comes, is written, saved, and put in its place. Whatever has the same content comes with it, or instead | `it_is_known_what_they_are`, `it_is_found`, `it_is_asked_for`, `it_comes`, `it_is_written`, `it_is_safe`, `it_is_moved`, `engine/pieces.rs` |
 | If all that's left can't be had now, it waits, and says why | `it_waits_for_what_cannot_be_had` |
@@ -98,7 +98,8 @@ connected for long enough to get answers.
 6. **In the end nothing is missing.** Then it says that it's complete, and that's so
    (`it_is_settled`), and by 2. both say it. Or the sender can't read what's missing: then both say
    that it waits, and why (`it_waits_for_what_cannot_be_had`), and it's looked for again within about
-   a minute (`it_is_looked_at_again_soon`).
+   a minute (`it_is_looked_at_again_soon`). Or it can't be saved here under its name, or was something
+   else three times: then it waits for one of the users, and says why.
 
 With others who are sent the same, 4. holds too: what one of them doesn't send is asked of the sender
 in the end (`a_promise_counts_once`, `the_sender_is_asked_in_the_end`). Whoever isn't honest can keep
@@ -112,7 +113,7 @@ state is about, and what shows that it leads to another one.
 | --- | --- |
 | `Transfer::{new, read, restore}`, `Get::new` | `it_begins`, `it_starts_again` |
 | `accepts`, `choose` | `it_is_accepted`, `others_are_wanted` |
-| `on_list`, `hears_page`, `has_list` | `a_page_comes`, `more_of_its_list_comes`, `it_comes_into_the_list`, `all_of_its_list_is_here` |
+| `on_list`, `hears_page`, `is_listed`, `has_list` | `a_page_comes`, `more_of_its_list_comes`, `it_comes_into_the_list`, `all_of_its_list_is_here` |
 | `learns`, `asks_about_next`, `next_region`, `next_window` | `it_asks_about_files`, `what_is_asked_about_is_noted`, `what_nobody_answers_is_asked_elsewhere` |
 | `knows`, `known`, `asks_later`, `unseek` | `it_is_known_…`, `it_is_told_…` |
 | `not_these`, `hold`, `unhold`, `leave`, `leave_held`, `tries_all` | `some_are_gone`, `it_goes_on_without_some`, `all_is_tried_again` |
@@ -122,11 +123,24 @@ state is about, and what shows that it leads to another one.
 | `comes_not`, `hears_without`, `nothing_comes`, `they_lost` | `it_does_not_come`, `two_do_not_come`, `a_session_ends`, `another_…` |
 | `wrote`, `notes`, `not_written`, `is_wrong` | `it_is_written…`, `it_is_something_else`, `it_cannot_be_written`, `its_folder_is_not_there` |
 | `starts_keeping`, `unsafe_ones`, `kept`, `lose` | `it_is_made_safe`, `it_is_safe…`, `some_of_it_is_lost…`, `it_cannot_be_made_safe`, `what_came_meanwhile_is_not_safe_yet` |
-| `moved`, `has_place`, `has_no_place`, `placed`, `not_saved` | `it_is_being_moved`, `it_is_moved`, `it_cannot_be_moved`, `it_cannot_be_noted_where_it_goes`, `it_gets_its_place_once_it_is_over` |
+| `give_places`, `moved`, `has_place`, `has_no_place`, `placed`, `not_saved` | `it_is_being_moved`, `it_is_moved`, `it_cannot_be_moved`, `it_cannot_be_noted_where_it_goes`, `it_gets_its_place_once_it_is_over` |
 | `looks`, `looked`, `found`, `lose_files`, `closes`, `lost_track`, `starts_over` | `it_is_looked_for…`, `it_is_looked_at`, `it_cannot_be_looked_at`, `it_starts_over`, and every step in which the list fails |
 | `stops`, `nothing_waits`, `rests` | `it_stops…`, `it_rests` |
 | `settles`, `cancels`, `ends`, `let_go`, `close` | `it_is_settled`, `its_user_ends_it`, `it_ends_by_itself`, `it_is_let_go`, `fileshare_ends` |
 | `Pieces::…`, `Ranges::…` | in the steps above, and the real ones in `engine/pieces.rs` and `engine/ranges.rs` |
+
+That `is_listed`, `give_places` and `moved` do what their steps do was found by reading, too: they also
+ask the disk for something.
+
+**FileShare may start again at any time, with what was saved last.** That's a valid state too
+(`it_starts_again`), and what counts as safe in it is on the disk: whatever was, still is
+(`engine/staged.rs`). If someone deleted it, that's saved before anything comes again, as every step
+shows for the byte that it's about ("what isn't safe any more is saved as that before it comes again").
+
+**What's written stays as it was written.** A piece that's being written may not be wanted any more,
+and the same place be asked about again. Every step shows that the next one for that place has a later
+turn then. Nothing begins to be written after something of a later turn, and that waits for all that's
+older (`Staging::in_turn` in `engine/staged.rs`, tested with an older one that takes long).
 
 ### What it stands on
 
@@ -168,7 +182,7 @@ taken for being there after that if it was synced, and a file's name only if its
 | Proven | Limits | Where |
 | --- | --- | --- |
 | A saved record is the old or the new one, and all of it | Any state of its folders | `store.rs` |
-| A file that gets its place is always in one of the two, also on its way to another disk, and only whole under its last name. What anyone else has there stays, whenever they put it there | One file at a time. A disk that can neither rename safely nor give a file two names is only looked at just before | `engine/fsio.rs`, `engine/take.rs` |
+| A file that gets its place is always in one of the two, also on its way to another disk, and only whole under its last name. What anyone else has there stays, whenever they put it there | One file at a time. A disk that can neither rename safely nor give a file two names is only looked at just before, and nothing is moved if that can't be done | `engine/fsio.rs`, `engine/take.rs` |
 | No two files are given the same name, nor names that differ only in capitals | Up to two others that have a name | `engine/fsio.rs` |
 | What's said to be safe is on the disk, and there by its name | One file, or two at once on one file system | `engine/staged.rs` |
 | What's received is written to its own file, where it belongs in that one, and only if it's what was sent | Up to three pieces at once, each for up to two files | `engine/line.rs`, `engine/take.rs`, `engine/staged.rs` |
@@ -263,7 +277,7 @@ a pairing code. The checks don't run them.
   * Rust's own maps and sets work.
   * What was synced is on the disk, a rename is there after a crash as a whole or not at all,
     and a disk that lost something says so once. Nobody else writes into the folder for
-    unfinished files.
+    unfinished files. If someone deletes something there, it's only sent again.
   * Two pieces with the same BLAKE3 hash are the same, and a file that has the
     same size and time as before has the same content.
   * What's packed into a page of the list of files is what's unpacked from it, and a
@@ -278,7 +292,9 @@ a pairing code. The checks don't run them.
   * What's done with many files or parts one after the other is as many steps, so
     it's proven for any one of them.
   * No more than three files or parts of files are looked at for the same byte at once.
-  * One transfer changes fewer than 2^64 times.
+  * One transfer changes fewer than 2^64 times, and the other side doesn't say it heard more
+    than was said. One that does only spoils its own transfer.
+  * Locks work: who changes something under one waits for those who are still at it.
   * The clock of a device that made a group isn't behind what it said before it was set
     back to a backup.
 * How a sender picks the transfer and the connection that a message is about, how the proven

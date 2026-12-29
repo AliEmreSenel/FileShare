@@ -161,6 +161,13 @@ fn they_wait(t: &TransferSummary, reason: Reason) -> bool {
     t.waits.iter().any(|w| !w.mine && w.reason == reason)
 }
 
+fn updated(event: &Event) -> Option<&TransferSummary> {
+    match event {
+        Event::TransferUpdated { transfer } => Some(transfer),
+        _ => None,
+    }
+}
+
 fn one(file: u64) -> Ranges {
     let mut one = Ranges::default();
     one.insert(file..file + 1);
@@ -658,6 +665,44 @@ async fn unwritable_folder_pauses_with_a_clear_reason() {
     .await;
     assert!(t.waits.is_empty());
     check_received(&b, &files);
+}
+
+/// The list of what's to come can't be read any more: both sides say so, and it goes on once it can be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_that_cannot_be_read_is_waited_for() {
+    let (net, disc, a, mut b, ..) = setup(&[]).await;
+    let many = a.dir.join("many");
+    std::fs::create_dir_all(&many).unwrap();
+    for n in 0..2000 {
+        std::fs::write(many.join(format!("{n:0200}")), noise(500, n)).unwrap();
+    }
+    // The list of who isn't known is only asked for after a yes.
+    let first = accepted(&a, &b, "first", 9).await;
+    let done = |t: &TransferSummary| t.status == Status::Completed;
+    wait(&b.node, first, 10, "complete", done).await;
+    let id = offer(&a, &b, &many).await;
+    let list = |p: &Peer| p.dir.join(format!("state/transfers/{id}/list"));
+    let len = |p: &Peer| std::fs::metadata(list(p)).unwrap().len();
+    wait(&b.node, id, 10, "all of the list", |_| len(&b) == len(&a)).await;
+    let list = list(&b);
+    // None of it is remembered.
+    b.restart(&net, &disc).await;
+    wait(&a.node, id, 10, "a connection", |t| !t.paths.is_empty()).await;
+    let away = b.dir.join("away");
+    std::fs::rename(&list, &away).unwrap();
+    let (mut here, mut there) = (b.node.subscribe(), a.node.subscribe());
+    b.node.accept(id, AcceptOptions::default()).unwrap();
+    // Before it's looked at again.
+    let told = async {
+        let waits = |t: &TransferSummary| t.waits_for(Reason::Place);
+        while !updated(&here.recv().await.unwrap()).is_some_and(waits) {}
+        let waits = |t: &TransferSummary| they_wait(t, Reason::Place);
+        while !updated(&there.recv().await.unwrap()).is_some_and(waits) {}
+    };
+    let told = tokio::time::timeout(Duration::from_secs(1), told).await;
+    told.expect("nobody is told that it waits");
+    std::fs::rename(&away, &list).unwrap();
+    wait(&b.node, id, 30, "complete", done).await;
 }
 
 /// One file that can't be read, or not be saved, holds up none of the others.

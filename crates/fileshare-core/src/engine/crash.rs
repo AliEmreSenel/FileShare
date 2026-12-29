@@ -222,13 +222,6 @@ pub fn exists(path: &Path) -> bool {
     disk().does() && disk().at(path).is_some()
 }
 
-/// The same, but a disk that can't tell when it moves something is never asked in vain.
-pub fn taken(path: &Path) -> bool {
-    let answers = disk().does();
-    kani::assume(answers || disk().stopped || !how().plain || how().links);
-    answers && disk().at(path).is_some()
-}
-
 /// The folder it's in, as it's known here.
 pub fn parent(path: &Path) -> Option<&Path> {
     let (dir, _) = how().called.get(how().called[disk().name(path)].1)?;
@@ -683,7 +676,8 @@ macro_rules! on_disk {
         #[kani::stub(std::fmt::format, crate::engine::crash::text)]
         #[kani::stub(std::path::Path::parent, crate::engine::crash::parent)]
         #[kani::stub(std::path::Path::exists, crate::engine::crash::exists)]
-        #[kani::stub(crate::engine::fsio::taken, crate::engine::crash::taken)]
+        #[kani::stub(crate::engine::fsio::taken, crate::engine::crash::exists)]
+        #[kani::stub(std::fs::symlink_metadata, crate::engine::crash::metadata_at)]
         #[kani::stub(crate::engine::fsio::Turn::on, crate::engine::crash::turn)]
         #[kani::stub(<crate::engine::fsio::Turn as std::ops::Drop>::drop, crate::engine::crash::is_over)]
         #[kani::stub(crate::drives::disk, crate::engine::crash::which)]

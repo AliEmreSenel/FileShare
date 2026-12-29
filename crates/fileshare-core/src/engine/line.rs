@@ -277,7 +277,7 @@ impl Transfer {
             self.line.here -= came.data.len() as u64;
             self.line.count -= came.expected.len();
             let to = came.expected.iter().flat_map(|(.., to)| to);
-            to.for_each(|w| self.get.not_written(w.piece.at));
+            to.for_each(|w| self.get.not_written(&w.piece));
         }
     }
 }

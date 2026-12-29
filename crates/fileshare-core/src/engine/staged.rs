@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex, OnceLock, RwLock, Weak,
     },
 };
 
@@ -58,6 +58,8 @@ pub struct Staging {
     pub drives: Arc<Drives>,
     /// What its files are on, while one of them needs that.
     pub volume: Mutex<Weak<Volume>>,
+    /// The last [`Pieces::turn`](super::pieces::Pieces) that something was written in.
+    turn: RwLock<u64>,
 }
 
 impl Staging {
@@ -66,6 +68,23 @@ impl Staging {
             drives: drives.clone(),
             ..Self::default()
         })
+    }
+
+    /// Write something. If it's the first of its turn, that's once all that's older is written, and
+    /// what's older doesn't begin any more: it could end up on top of this.
+    fn in_turn(&self, turn: u64, write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let mut now = self.turn.read().unwrap_or_else(|e| e.into_inner());
+        if *now < turn {
+            drop(now);
+            let mut last = self.turn.write().unwrap_or_else(|e| e.into_inner());
+            *last = turn.max(*last);
+            drop(last);
+            now = self.turn.read().unwrap_or_else(|e| e.into_inner());
+        }
+        match *now == turn {
+            true => write(),
+            false => Err(io::ErrorKind::Interrupted.into()),
+        }
     }
 
     fn volume(&self, dir: &Path) -> Option<Arc<Volume>> {
@@ -206,9 +225,9 @@ impl Staged {
         Ok(file)
     }
 
-    pub fn write(&self, data: &[u8], at: u64) -> io::Result<()> {
-        let wrote = self.open().and_then(|file| fsio::write_at(file, data, at));
-        wrote.map_err(|e| self.why(e))?;
+    pub fn write(&self, data: &[u8], at: u64, turn: u64) -> io::Result<()> {
+        let write = || fsio::write_at(self.open()?, data, at).map_err(|e| self.why(e));
+        self.staging.in_turn(turn, write)?;
         self.volume().iter().for_each(|v| v.wrote(data.len()));
         meter().add(Io::DiskWrite, data.len());
         Ok(())
@@ -400,6 +419,38 @@ mod tests {
         assert!(found.parts.into_keys().eq(all));
     }
 
+    /// Someone is still at something that isn't wanted any more when it comes anew: that's written after
+    /// it, and what hadn't begun by then isn't written at all.
+    #[test]
+    fn nothing_older_ends_up_on_top() {
+        let (staging, said) = (Staging::default(), Mutex::new(Vec::new()));
+        let (began, goes_on) = (Barrier::new(2), Barrier::new(2));
+        let says = |what| {
+            said.lock().unwrap().push(what);
+            Ok(())
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let slow = || {
+                    began.wait();
+                    goes_on.wait();
+                    says("older")
+                };
+                staging.in_turn(1, slow).unwrap();
+            });
+            began.wait();
+            // Others of the same turn don't wait for it.
+            staging.in_turn(1, || says("same")).unwrap();
+            let newer = s.spawn(|| staging.in_turn(2, || says("newer")));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!newer.is_finished());
+            goes_on.wait();
+        });
+        let late = staging.in_turn(1, || says("late")).unwrap_err();
+        assert_eq!(late.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(*said.lock().unwrap(), ["same", "older", "newer"]);
+    }
+
     /// Its folder is made by who comes first, whoever else looks for it just then.
     #[test]
     fn all_can_begin_at_once() {
@@ -413,14 +464,14 @@ mod tests {
                     let all = &all;
                     s.spawn(move || {
                         all.wait();
-                        one.write(b"some", 0).unwrap();
+                        one.write(b"some", 0, 0).unwrap();
                     });
                 }
             });
             // Once it was there it isn't made again.
             std::fs::remove_dir_all(&at).unwrap();
             let late = Staged::new(at.join(part_name(4)), false, staging);
-            let gone = late.write(b"some", 0).unwrap_err();
+            let gone = late.write(b"some", 0, 0).unwrap_err();
             assert_eq!(gone.kind(), io::ErrorKind::NotFound);
             assert!(!at.exists());
         }
@@ -482,6 +533,7 @@ mod proofs {
         it.made.store(kani::any(), Ordering::SeqCst);
         it.there.store(kani::any(), Ordering::SeqCst);
         it.over.store(kani::any(), Ordering::SeqCst);
+        *it.turn.write().unwrap() = kani::any();
         stays(Arc::new(it))
     }
 
@@ -502,7 +554,7 @@ mod proofs {
     on_disk! {
         /// What's written goes to the file with that name, to where it was meant to go, and
         /// nowhere else. Its folder is only made if it wasn't there before, and what's over isn't
-        /// begun again.
+        /// begun again. Once something newer was written, nothing older is.
         #[kani::unwind(6)]
         #[kani::stub(Drives::away, away)]
         #[kani::stub(Staging::volume, no_volume)]
@@ -515,10 +567,13 @@ mod proofs {
             let staging = staging();
             let begun = staging.made.load(Ordering::SeqCst);
             let over = staging.over.load(Ordering::SeqCst);
+            let (last, turn) = (*staging.turn.read().unwrap(), kani::any());
             let old = kani::any();
             let it = Staged::new(NAMES[0].into(), old, staging);
             let at = kani::any();
-            let wrote = it.write(&[NEW], at);
+            let wrote = it.write(&[NEW], at, turn);
+            assert!(*it.staging.turn.read().unwrap() == last.max(turn));
+            assert!(d.wrote.is_none() || turn >= last);
             let its = d.names[ONE].now;
             if wrote.is_ok() {
                 assert!(d.wrote == Some((its.unwrap(), at, NEW)) && !over);

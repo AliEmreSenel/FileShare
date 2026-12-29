@@ -202,7 +202,10 @@ impl Get {
     pub fn starts_over(&mut self, list: &List) -> Result<()> {
         let got = std::mem::take(&mut self.got);
         let choice = got.choice.clone();
+        // Some may still be written.
+        let turn = self.pieces.turn + 1;
         *self = Self::new(got, self.staging.clone());
+        self.pieces.turn = turn;
         self.choose(choice, list)
     }
 
@@ -462,6 +465,9 @@ impl Get {
                     return Err(wrong());
                 }
                 if wanted && known.is_none() && !self.here.has_all(at..next) {
+                    if self.here.has_some(at..next) {
+                        return Err(wrong());
+                    }
                     let (file, start) = (of.index, of.start);
                     let piece = Piece {
                         at,
@@ -469,6 +475,7 @@ impl Get {
                         start,
                         len,
                         hash,
+                        turn: 0,
                     };
                     let is_new = self.pieces.add(piece, rank, !self.all_sent);
                     new.extend(is_new.then_some(piece));
@@ -525,6 +532,7 @@ impl Get {
             start,
             len,
             hash,
+            ..
         } = w.piece;
         // Somewhere else by now: it was started over.
         let same = |o: &&mut Open| o.handle.as_ref().is_some_and(|h| Arc::ptr_eq(h, &w.to));
@@ -542,16 +550,16 @@ impl Get {
         open.came += u64::from(len);
         open.since.get_or_insert_with(Instant::now);
         self.here.insert(at..at + u64::from(len));
-        self.pieces.forget(at);
+        self.pieces.done(at);
         let of = list.get(file)?;
         self.whole(&of);
         Ok(Some(of))
     }
 
     /// It couldn't be written, or read here: it has to come once more.
-    pub fn not_written(&mut self, at: u64) {
-        if self.pieces.place(at) == Some(Where::Writing) {
-            self.pieces.put(at, Where::Todo);
+    pub fn not_written(&mut self, piece: &Piece) {
+        if self.pieces.is_written(piece) {
+            self.pieces.put(piece.at, Where::Todo);
         }
     }
 

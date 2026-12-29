@@ -25,7 +25,7 @@ use super::{
 use crate::{
     id::PeerId,
     manifest::{Hash, TransferId},
-    store::{path, Record},
+    store::{path, FsStore, Record},
     wire::{At, Msg, Not, Region, Why},
     Error,
 };
@@ -193,6 +193,8 @@ struct Jobs {
     lists: bool,
     /// Its file is among those that are looked for.
     begun: bool,
+    /// The byte counts as safe in what was saved last.
+    saved: bool,
 }
 
 type Any = (ManuallyDrop<Transfer>, Jobs);
@@ -250,13 +252,40 @@ fn is_region(r: &Region) -> bool {
 fn any() -> Any {
     let all = some();
     kani::assume(all.0.takes());
-    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = valid(&all);
-    kani::assume(a && b && c && d && e && f && g && h && i && j && k && l && m && n && o && p);
+    kani::assume(is_valid(&all));
     // What's so for any byte of a file is so for all of them.
     let there = get::known::is_done(&all.0.get).0 || is_moving(&all.0) || all.1.moves;
     kani::assume(!there || get::known::is_safe(&all.0.get));
     unsafe { OTHERS = !is_done(&all) };
+    unsafe { WAS = Some((writes(&all.0), all.0.get.pieces.turn)) };
     all
+}
+
+/// When the piece with the byte is written, if it's being written. And which turn it is.
+static mut WAS: Option<(Option<u64>, u64)> = None;
+
+fn writes(t: &Transfer) -> Option<u64> {
+    let its = pieces::known::its(&t.get.pieces);
+    let its = its.filter(|(_, place)| *place == Where::Writing);
+    its.map(|(piece, _)| piece.turn)
+}
+
+/// In place of [`Transfer::save`].
+fn saves(t: &mut Transfer, _: &FsStore) -> crate::Result<()> {
+    if kani::any() {
+        return Err(Error::Closed);
+    }
+    unsafe { SAVED = Some(ranges::known::has_byte(&t.get.got.safe)) };
+    t.get.changed = false;
+    Ok(())
+}
+
+/// What was saved of the byte, if something was.
+static mut SAVED: Option<bool> = None;
+
+/// Nothing is asked of it: see the last one.
+fn store() -> &'static FsStore {
+    unsafe { std::ptr::NonNull::dangling().as_ref() }
 }
 
 /// How far the byte is.
@@ -395,7 +424,7 @@ fn is_done((t, jobs): &Any) -> bool {
 }
 
 /// What's so at any time while it's received.
-fn valid(all: &Any) -> [bool; 16] {
+fn valid(all: &Any) -> [bool; 18] {
     let (t, jobs) = all;
     let (get, of) = (&t.get, one());
     let known = pieces::known::its(&get.pieces);
@@ -436,7 +465,7 @@ fn valid(all: &Any) -> [bool; 16] {
         !ready || every && open && its && !placed && !left,
         !(here && some) || placed || left || safe || fresh,
         !(safe && some) || here,
-        within && (!(fresh && some) || here && !placed),
+        within && (!(fresh && some) || here && !placed && !safe),
         !(placed && some) || safe && every && !unsafe_ones,
         !(there && moving && !jobs.moves) && !(jobs.moves && !t.keeping),
         !(jobs.moves || moving) || !placed && every && (safe || !some) && !unsafe_ones,
@@ -444,18 +473,31 @@ fn valid(all: &Any) -> [bool; 16] {
             && !(jobs.looks && t.keeping)
             && !(jobs.begun && (placed || !jobs.looks))
             && !(jobs.looks && moving && !jobs.begun && wanted),
-        known.is_none() || !is_done(all),
+        known.is_none() || !is_done(all) && !here,
         get::known::is_by_parts(get),
         regions
             .iter()
             .fold(true, |all, one| all & one.is_none_or(|(r, _)| is_region(r))),
+        known.is_none_or(|(piece, place)| {
+            let its = piece.at..piece.at + u64::from(piece.len);
+            let bytes = get::known::window_of(of.byte);
+            let within = bytes.start <= its.start && its.end <= bytes.end;
+            within && (place != Where::Writing || piece.turn <= get.pieces.turn)
+        }),
+        !(there && jobs.saved) || safe,
     ]
+}
+
+fn is_valid(all: &Any) -> bool {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r] = valid(all);
+    let some = a && b && c && d && e && f && g && h && i;
+    some && j && k && l && m && n && o && p && q && r
 }
 
 /// It's still so.
 fn check(all: &Any) {
     kani::cover!(true, "it can get this far");
-    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = valid(all);
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r] = valid(all);
     assert!(
         a,
         "a missing byte is to be asked about, or was, or it's known what it belongs to"
@@ -481,15 +523,26 @@ fn check(all: &Any) {
         m,
         "nothing is moved while someone looks, and what may have been is looked for"
     );
-    assert!(
-        n,
-        "a byte is only in one piece, and in none if the file is all here"
-    );
+    assert!(n, "a byte is only in one piece, and in none if it's here");
     assert!(o, "small files are asked about at once");
     assert!(
         p,
         "what's asked about is some files, or a part of a large one"
     );
+    assert!(q, "a piece is part of what it was asked about with");
+    assert!(
+        r,
+        "what isn't safe any more is saved as that before it comes again"
+    );
+    if let Some((wrote, turn)) = unsafe { WAS } {
+        let (now, last) = (writes(&all.0), all.0.get.pieces.turn);
+        assert!(turn <= last);
+        let older = wrote.filter(|_| all.1.writes && now != wrote);
+        assert!(
+            older.is_none_or(|older| older < last),
+            "something older could be written over what comes now"
+        );
+    }
 }
 
 /// Proofs that take for granted what's proven elsewhere of the sets, the pieces and the list, and
@@ -503,6 +556,7 @@ macro_rules! step {
         #[kani::stub(Ranges::remove, crate::engine::ranges::known::remove)]
         #[kani::stub(Ranges::has, crate::engine::ranges::known::has)]
         #[kani::stub(Ranges::has_all, crate::engine::ranges::known::has_all)]
+        #[kani::stub(Ranges::has_some, crate::engine::ranges::known::has_some)]
         #[kani::stub(Ranges::next, crate::engine::ranges::known::next)]
         #[kani::stub(Ranges::next_missing, crate::engine::ranges::known::next_missing)]
         #[kani::stub(Ranges::count, crate::engine::ranges::known::count)]
@@ -519,6 +573,7 @@ macro_rules! step {
         #[kani::stub(Pieces::waiting, crate::engine::pieces::known::waiting)]
         #[kani::stub(Pieces::add, crate::engine::pieces::known::add)]
         #[kani::stub(Pieces::put, crate::engine::pieces::known::put)]
+        #[kani::stub(Pieces::done, crate::engine::pieces::known::done)]
         #[kani::stub(Pieces::forget, crate::engine::pieces::known::forget)]
         #[kani::stub(Pieces::forget_all, crate::engine::pieces::known::forget_all)]
         #[kani::stub(Pieces::comes, crate::engine::pieces::known::comes)]
@@ -539,6 +594,7 @@ macro_rules! step {
         #[kani::stub(crate::engine::list::known::its, crate::engine::whole::its)]
         #[kani::stub(crate::engine::get::Open::staged, crate::engine::get::known::staged)]
         #[kani::stub(Transfer::only_asked, crate::engine::whole::only_asked)]
+        #[kani::stub(Transfer::save, crate::engine::whole::saves)]
         #[kani::stub(Transfer::place_of, crate::engine::whole::place_of)]
         #[kani::stub(crate::drives::Drives::waited, crate::engine::whole::waited)]
         #[kani::stub(Transfer::staging_dir, staging_dir)]
@@ -693,6 +749,7 @@ impl Transfer {
         self.inflight = line::known::asked(None);
         self.line = Default::default();
         (self.keeping, self.looking) = (false, false);
+        unsafe { WAS = None };
     }
 }
 
@@ -703,6 +760,7 @@ const NOTHING: Jobs = Jobs {
     looks: false,
     lists: false,
     begun: false,
+    saved: false,
 };
 
 step! {
@@ -729,7 +787,7 @@ step! {
         let got = std::mem::take(&mut all.0.get.got);
         all.0.is_new(got);
         all.0.folder = Folder::New;
-        all.1 = NOTHING;
+        all.1 = Jobs { saved: kani::any(), ..NOTHING };
         check(&all);
         kani::cover!(stage(&all) == Stage::Unknown, "it has to come again");
         kani::cover!(stage(&all) == Stage::Safe && is_moving(&all.0), "it may have been moved");
@@ -1003,8 +1061,9 @@ step! {
         let not = [Not { files, why: why(), said: kani::any() }];
         let before = stage(&all);
         let gone = all.0.not_these(&not);
-        let is = gone.as_ref().is_ok_and(ranges::known::has_file) && before < Stage::Here;
+        let is = gone.as_ref().is_ok_and(ranges::known::has_file);
         assert!(!is || is_settled(&all));
+        let is = is && before < Stage::Here;
         let held = get::known::is_held(&all.0.get);
         kani::cover!(is && held, "it's this one");
         kani::cover!(is && before < Stage::Here && stage(&all) == Stage::Placed, "it goes on without");
@@ -1589,7 +1648,8 @@ fn looked(tried: io::Result<()>) {
     let begun = get::Begun::one(Some((file, kani::any())));
     let (before, right) = (stage(&all), tried.is_ok());
     let was = get::known::is_done(&all.0.get).0;
-    let done = all.0.looked((found, begun), tried, away);
+    let done = all.0.looked((found, begun), tried, away, store());
+    all.1.saved = unsafe { SAVED }.unwrap_or(all.1.saved);
     let twice = was && is_ours && !done.is_empty();
     assert!(!twice, "it had its place already");
     std::mem::forget(done);
@@ -1935,7 +1995,7 @@ step! {
                 placed: small::BTreeSet::of([some(), None, None]),
             };
             let begun = get::Begun::one(Some((file, kani::any())));
-            std::mem::forget(all.0.looked((found, begun), Ok(()), None));
+            std::mem::forget(all.0.looked((found, begun), Ok(()), None, store()));
             kani::cover!(all.0.folder == Folder::There, "others are");
             Ok(())
         });
@@ -2035,7 +2095,7 @@ step! {
         if !more {
             let got = std::mem::take(&mut all.0.get.got);
             all.0.is_new(got);
-            (all.0.folder, all.1) = (Folder::New, NOTHING);
+            (all.0.folder, all.1) = (Folder::New, Jobs { saved: kani::any(), ..NOTHING });
         }
         check(&all);
         kani::cover!(before == Stage::Here && more && after == Stage::Safe, "it's safe");
@@ -2171,7 +2231,7 @@ step! {
                 placed: small::BTreeSet::of([Some(file), None, None]),
             };
             let begun = get::Begun::one(Some((file, kani::any())));
-            let done = all.0.looked((found, begun), Ok(()), None);
+            let done = all.0.looked((found, begun), Ok(()), None, store());
             assert!(done.is_empty() && !all.0.looking);
             all.0.has_list(Ok(()));
             assert!(!all.0.looking);
@@ -2249,8 +2309,7 @@ step! {
         get::known::has_two(&mut all.0.get, [first, last]);
         let is = get::known::unsafe_parts(&all.0.get);
         let Some((.., lost)) = is else { return };
-        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = valid(&all);
-        kani::assume(a && b && c && d && e && f && g && h && i && j && k && l && m && n && o && p);
+        kani::assume(is_valid(&all));
         let (before, was) = (stage(&all), ranges::known::has_byte(&all.0.get.got.safe));
         let to = small::Arc::any();
         let whole = all.0.kept(Ok([Kept { file: of, to, count, lost, how: Ok(Vec::new()) }]));
@@ -2622,7 +2681,7 @@ pub(super) mod disk {
             maybe(Arc::any)
         }
 
-        pub fn write(&self, _: &[u8], _: u64) -> io::Result<()> {
+        pub fn write(&self, _: &[u8], _: u64, _: u64) -> io::Result<()> {
             unreachable!()
         }
     }

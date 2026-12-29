@@ -76,6 +76,11 @@ impl Ranges {
         r.is_empty() || self.around(r.start).is_some_and(|in_it| r.end <= in_it.end)
     }
 
+    /// Whether any of these is.
+    pub fn has_some(&self, r: Range<u64>) -> bool {
+        self.next(r.start).is_some_and(|some| some.start < r.end)
+    }
+
     /// The first at or after `from` that isn't in it.
     pub fn next_missing(&self, from: u64) -> u64 {
         self.around(from).map_or(from, |r| r.end)
@@ -398,6 +403,7 @@ mod proofs {
             let at = r.start;
             assert!(known::may_have(&was, at, it.has(at)));
             assert!(known::may_have_all(&was, &r, it.has_all(r.clone())));
+            assert!(known::may_have_some(&was, &r, it.has_some(r.clone())));
             assert!(known::may_miss(&was, at, it.next_missing(at)));
             assert!(known::may_be_next(&was, at, &it.next(at)));
             assert!(known::may_count(&was, it.count()));
@@ -660,6 +666,15 @@ pub(super) mod known {
 
     pub fn has_all(it: &Ranges, r: Range<u64>) -> bool {
         kani::any_where(|has| may_have_all(it, &r, *has))
+    }
+
+    pub fn may_have_some(it: &Ranges, r: &Range<u64>, has: bool) -> bool {
+        has || !(is_in(one().file, r) && is(it, FILE) || is_in(one().byte, r) && is(it, BYTE))
+    }
+
+    pub fn has_some(it: &Ranges, r: Range<u64>) -> bool {
+        let apart = unsafe { crate::engine::pieces::known::AS_BEFORE };
+        kani::any_where(|has| may_have_some(it, &r, *has) && !(*has && apart))
     }
 
     pub fn may_insert(was: &Ranges, r: &Range<u64>, new: &Ranges) -> bool {

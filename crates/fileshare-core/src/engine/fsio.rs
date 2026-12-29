@@ -245,14 +245,17 @@ fn rename_only(from: &Path, to: &Path) -> io::Result<()> {
 
 /// The same for disks that can't do that by themselves.
 fn link_only(from: &Path, to: &Path) -> io::Result<()> {
-    use io::ErrorKind::{AlreadyExists, CrossesDevices};
+    use io::ErrorKind::{AlreadyExists, CrossesDevices, NotFound};
     let linked = std::fs::hard_link(from, to);
     match linked.as_ref().map_err(|e| e.kind()) {
         Ok(()) => leave(from, to),
         Err(AlreadyExists | CrossesDevices) => linked,
         // A disk that can do neither, or it's a folder.
-        Err(_) if taken(to) => Err(AlreadyExists.into()),
-        Err(_) => std::fs::rename(from, to),
+        Err(_) => match std::fs::symlink_metadata(to) {
+            Ok(_) => Err(AlreadyExists.into()),
+            Err(e) if e.kind() == NotFound => std::fs::rename(from, to),
+            Err(e) => Err(e),
+        },
     }
 }
 

@@ -21,6 +21,8 @@ pub struct Piece<H = Hash> {
     pub start: u64,
     pub len: u32,
     pub hash: H,
+    /// When it's written: see [`Pieces::turn`].
+    pub turn: u64,
 }
 
 /// Where a piece is that's known and not here yet.
@@ -55,6 +57,9 @@ pub struct Pieces<H = Hash> {
     /// The first that came to those to ask for since this was last looked at, and whether some of
     /// them hadn't been there before.
     pub again: Option<(Key, bool)>,
+    /// Goes up whenever a piece that's being written isn't wanted any more. What comes after that is
+    /// only written once that's over, as it may be for the same place.
+    pub turn: u64,
 }
 
 impl<H> Default for Pieces<H> {
@@ -66,6 +71,7 @@ impl<H> Default for Pieces<H> {
             twins: Default::default(),
             come: Default::default(),
             again: None,
+            turn: 0,
         }
     }
 }
@@ -141,6 +147,9 @@ impl<H: Ord + Copy> Pieces<H> {
     /// Move it on, which makes it one that comes. None if it isn't known any more.
     pub fn put(&mut self, at: u64, to: Where) -> Option<Piece<H>> {
         let known = self.all.get_mut(&at)?;
+        if to == Where::Writing {
+            known.piece.turn = self.turn;
+        }
         let (piece, key) = (known.piece, (known.rank, at));
         let was = std::mem::replace(&mut known.place, to);
         self.is_twin(&piece, to == Where::Twin, Some(was == Where::Twin));
@@ -162,9 +171,14 @@ impl<H: Ord + Copy> Pieces<H> {
         }
     }
 
-    /// It isn't wanted any more, or is here. If it was the last of its content that comes, one that's
-    /// the same has to.
+    /// It isn't wanted any more.
     pub fn forget(&mut self, at: u64) {
+        self.turn += u64::from(self.place(at) == Some(Where::Writing));
+        self.done(at);
+    }
+
+    /// It's here. If it was the last of its content that comes, one that's the same has to.
+    pub fn done(&mut self, at: u64) {
         let Some(Known { piece, place, rank }) = self.all.remove(&at) else {
             return;
         };
@@ -240,6 +254,7 @@ mod proofs {
             start: 0,
             len: kani::any(),
             hash: kani::any(),
+            turn: kani::any(),
         }
     }
 
@@ -285,6 +300,7 @@ mod proofs {
             come: BTreeMap::of(both),
             all: BTreeMap::of([entry(a), entry(b), None]),
             again: None,
+            turn: kani::any_where(|n| *n < 1 << 60),
         };
         for one in it.all.each() {
             if let Some((_, k)) = one {
@@ -415,6 +431,7 @@ mod proofs {
             start: small_number(),
             len: kani::any::<u8>().into(),
             hash: kani::any(),
+            turn: kani::any(),
         };
         kani::assume(known::is_right(&it));
         it
@@ -443,7 +460,9 @@ mod proofs {
             let end = piece.at + u64::from(piece.len);
             let last = it.last_in(piece.at..end);
             kani::assume(last.is_none_or(|last| last == (piece.at..end)));
+            let turn = it.turn;
             let is_new = it.add(piece, kani::any(), twins);
+            assert!(known::may_turn(&was, &known::of(it), (turn, it.turn)));
             assert!(known::may_add(
                 &was,
                 (&piece, twins),
@@ -456,8 +475,11 @@ mod proofs {
     #[kani::unwind(4)]
     fn where_one_goes_is_known() {
         as_known(|it, was| {
-            let (at, to) = (small_number(), kani::any());
+            // See `Pieces::comes` for that.
+            let (at, to) = (small_number(), kani::any_where(|to| *to != Where::Writing));
+            let turn = it.turn;
             let piece = it.put(at, to);
+            assert_eq!(it.turn, turn);
             assert!(known::may_put(&was, (at, to), (&known::of(it), &piece)));
         });
     }
@@ -468,16 +490,24 @@ mod proofs {
         as_known(|it, was| {
             let (at, bytes) = (small_number(), small_number()..small_number());
             kani::assume(bytes.start <= bytes.end);
+            let turn = it.turn;
             match kani::any() {
-                true => {
+                0u8 => {
+                    it.done(at);
+                    assert!(known::may_forget(&was, &(at..at + 1), &known::of(it)));
+                    assert_eq!(it.turn, turn);
+                    return;
+                }
+                1 => {
                     it.forget(at);
                     assert!(known::may_forget(&was, &(at..at + 1), &known::of(it)));
                 }
-                false => {
+                _ => {
                     it.forget_all(bytes.clone());
                     assert!(known::may_forget(&was, &bytes, &known::of(it)));
                 }
             }
+            assert!(known::may_turn(&was, &known::of(it), (turn, it.turn)));
         });
     }
 
@@ -486,8 +516,14 @@ mod proofs {
     fn what_comes_is_known() {
         as_known(|it, was| {
             let (at, len) = (small_number(), kani::any::<u8>().into());
+            let turn = it.turn;
             let all = it.comes(at, len);
-            assert!(known::may_come(&was, (at, len), (&known::of(it), &all)));
+            assert!(known::may_come(
+                &was,
+                (at, len, turn),
+                (&known::of(it), &all)
+            ));
+            assert_eq!(it.turn, turn);
         });
     }
 }
@@ -507,6 +543,7 @@ pub(super) mod known {
         let its = piece.map(|(piece, place)| (piece.at, known(piece, place)));
         Pieces {
             all: BTreeMap::of([its, None, None]),
+            turn: kani::any_where(|n| *n < 1 << 60),
             ..Pieces::default()
         }
     }
@@ -571,8 +608,12 @@ pub(super) mod known {
         piece.at <= at && at - piece.at < u64::from(piece.len)
     }
 
-    /// A hash at once, not byte by byte.
     pub fn is_same<H>(a: &Piece<H>, b: &Piece<H>) -> bool {
+        is_alike(a, b) && a.turn == b.turn
+    }
+
+    /// Whenever it's written. A hash at once, not byte by byte.
+    fn is_alike<H>(a: &Piece<H>, b: &Piece<H>) -> bool {
         let same = match size_of::<H>() {
             32 => {
                 let all =
@@ -648,7 +689,8 @@ pub(super) mod known {
             && (is_its || its.as_ref() != Some(bytes))
     }
 
-    /// A sender cuts a file in the same way each time, unless it's another one by now.
+    /// A sender cuts a file in the same way each time, unless it's another one by now. So of each piece
+    /// all is here, or nothing.
     pub static mut AS_BEFORE: bool = false;
 
     pub fn last_in<H: Ord + Copy>(it: &Pieces<H>, bytes: Range<u64>) -> Option<Range<u64>> {
@@ -688,13 +730,31 @@ pub(super) mod known {
         are_same(was, new) || twin && are_same(&at_place(was, Where::Todo), new)
     }
 
-    pub fn forget<H: Ord + Copy>(it: &mut Pieces<H>, at: u64) {
+    /// If one isn't wanted any more that was being written, it's another turn after that.
+    pub fn may_turn<H: Copy>(was: &Its<H>, new: &Its<H>, (before, after): (u64, u64)) -> bool {
+        let writes = |its: &Its<H>| its.is_some_and(|(_, place)| place == Where::Writing);
+        before <= after && (!writes(was) || writes(new) || before < after)
+    }
+
+    fn turns<H: Ord + Copy>(it: &mut Pieces<H>, was: &Its<H>) {
+        it.turn = kani::any_where(|turn| may_turn(was, &its(it), (it.turn, *turn)));
+    }
+
+    pub fn done<H: Ord + Copy>(it: &mut Pieces<H>, at: u64) {
         becomes(it, |was, new| may_forget(was, &(at..at + 1), new));
+    }
+
+    pub fn forget<H: Ord + Copy>(it: &mut Pieces<H>, at: u64) {
+        let was = its(it);
+        done(it, at);
+        turns(it, &was);
     }
 
     pub fn forget_all<H: Ord + Copy>(it: &mut Pieces<H>, bytes: Range<u64>) {
         assert!(bytes.start <= bytes.end, "a range that runs backwards");
+        let was = its(it);
         becomes(it, |was, new| may_forget(was, &bytes, new));
+        turns(it, &was);
     }
 
     /// Where a new one is, after the one that began there was forgotten.
@@ -719,8 +779,9 @@ pub(super) mod known {
                 its(it).is_none_or(|(old, _)| old.at == piece.at),
                 "one byte is in two pieces"
             );
-            let place = if is_new { Where::Seeking } else { Where::Twin };
+            let (was, place) = (its(it), if is_new { Where::Seeking } else { Where::Twin });
             it.all = with(Some((piece, place))).all;
+            turns(it, &was);
         } else {
             forget(it, piece.at);
         }
@@ -742,6 +803,7 @@ pub(super) mod known {
     }
 
     pub fn put<H: Ord + Copy>(it: &mut Pieces<H>, at: u64, to: Where) -> Option<Piece<H>> {
+        assert!(to != Where::Writing);
         let was = its(it);
         if is(&was, at) {
             it.all = with(at_place(&was, to)).all;
@@ -753,7 +815,7 @@ pub(super) mod known {
     /// Those with the same content as one that came are written, and nothing else is.
     pub fn may_come<H: Copy>(
         was: &Its<H>,
-        (at, len): (u64, u32),
+        (at, len, turn): (u64, u32, u64),
         (new, all): (&Its<H>, &[Piece<H>]),
     ) -> bool {
         // It's something else, or it's being written already.
@@ -761,17 +823,16 @@ pub(super) mod known {
         let (ours, wrong) = (is(was, at), was.is_some_and(wrong));
         let mut comes = false;
         for (n, piece) in all.iter().enumerate() {
-            let its = was.is_some_and(|(its, _)| is_same(&its, piece));
-            if (n == 0) != (piece.at == at) || !its && !others(piece) {
+            let its = was.is_some_and(|(its, _)| is_alike(&its, piece));
+            if (n == 0) != (piece.at == at) || !its && !others(piece) || piece.turn != turn {
                 return false;
             }
             comes |= its;
         }
         let twin = was.is_some_and(|(_, place)| place == Where::Twin);
-        let now = if comes {
-            at_place(was, Where::Writing)
-        } else {
-            *was
+        let now = match was {
+            Some((its, _)) if comes => Some((Piece { turn, ..*its }, Where::Writing)),
+            was => *was,
         };
         are_same(&now, new) && if ours { comes != wrong } else { !comes || twin }
     }
@@ -780,10 +841,11 @@ pub(super) mod known {
     pub static mut PLACES: usize = 1;
 
     pub fn comes<H: Ord + Copy>(it: &mut Pieces<H>, at: u64, len: u32) -> Vec<Piece<H>> {
-        let was = its(it);
+        let (was, turn) = (its(it), it.turn);
+        let now = |piece| Piece { turn, ..piece };
         let mut some = |ours: bool, at: u64| match was.filter(|_| ours) {
-            Some((piece, _)) => piece,
-            None => other(at),
+            Some((piece, _)) => now(piece),
+            None => now(other(at)),
         };
         let first = some(is(&was, at), at);
         let all = match unsafe { PLACES } {
@@ -791,7 +853,12 @@ pub(super) mod known {
             1 => vec![first],
             _ => vec![first, some(!is(&was, at) && kani::any(), kani::any())],
         };
-        becomes(it, |was, new| may_come(was, (at, len), (new, &all)));
+        let new = match kani::any() {
+            true => was.map(|(piece, _)| (now(piece), Where::Writing)),
+            false => was,
+        };
+        kani::assume(may_come(&was, (at, len, turn), (&new, &all)));
+        it.all = with(new).all;
         all
     }
 

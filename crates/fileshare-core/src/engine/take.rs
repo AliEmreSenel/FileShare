@@ -262,14 +262,19 @@ impl Node {
         let at = self.with(&id, |t| {
             let new = !t.sends() && t.is_open() && !t.rec.listed && !t.looking && t.is_listed();
             t.looking |= new;
-            new.then(|| Some(t.list.as_ref()?.path().to_path_buf()))
+            new.then(|| Some((t.list.as_ref()?.path().to_path_buf(), t.begins.clone())))
         });
         let Some(at) = at.flatten() else { return };
         self.apart(("list", id, at), |node, (_, id, at)| {
-            let Some(at) = at else { return };
+            let Some((at, its)) = at else { return };
             let saved = File::options().write(true).open(at);
             let saved = saved.and_then(|list| list.sync_all());
-            node.deals(&id, |t| t.has_list(saved));
+            node.deals(&id, |t| {
+                // It may be another one by now, if it was withdrawn and is offered again.
+                if Arc::ptr_eq(&t.begins, &its) {
+                    t.has_list(saved);
+                }
+            });
             node.settle(&id);
             node.pump_of(&id);
         });
@@ -648,7 +653,7 @@ impl Node {
     /// any time.
     pub(super) fn pump_peer(&self, peer: &PeerId) {
         let limit = self.inner.policy.limits().download;
-        let mut ready = Vec::new();
+        let (mut ready, mut lost) = (Vec::new(), Vec::new());
         {
             let mut st = self.inner.st.lock().unwrap();
             // Those of others can't ask for anything if nothing is left of it.
@@ -697,22 +702,27 @@ impl Node {
                         }
                         continue;
                     }
-                    self.pump_from(st, &id, who, (&theirs, &mut lanes), &mut full);
+                    if self.pump_from(st, &id, who, (&theirs, &mut lanes), &mut full) {
+                        lost.push(id);
+                    }
                     // They may be asked for some of another transfer, too.
                     load.extend(lanes.iter().map(|l| (l.sess, (l.chunks, l.queued))));
                 }
-                if !sessions.is_empty() {
-                    self.pump_from(st, &id, peer, (sessions, lanes), &mut full);
+                let ours = (&sessions[..], &mut lanes[..]);
+                if !sessions.is_empty() && self.pump_from(st, &id, peer, ours, &mut full) {
+                    lost.push(id);
                 }
                 let quiet = |t: &Transfer| t.load() == 0 && t.regions.is_empty();
                 let done = |t: &Transfer| !t.keeping && (!t.get.ready.is_empty() || quiet(t));
                 ready.extend(st.transfers.get(&id).filter(|t| done(t)).map(|_| id));
             }
         }
+        lost.iter().for_each(|id| self.went_on(id));
         ready.iter().for_each(|id| self.settle(id));
     }
 
-    /// Ask the sender of one for more, or one of the others who are sent the same.
+    /// Ask the sender of one for more, or one of the others who are sent the same. Whether it waits now,
+    /// as its list can't be read.
     fn pump_from(
         &self,
         st: &mut State,
@@ -720,11 +730,11 @@ impl Node {
         peer: PeerId,
         (sessions, lanes): (&[Sess], &mut [Lane]),
         full: &mut Full,
-    ) {
+    ) -> bool {
         let (now, limit) = (Instant::now(), self.inner.policy.limits().download);
         let mut app = self.inner.policy.buckets.lock().unwrap();
         let Some(t) = st.transfers.get_mut(id) else {
-            return;
+            return false;
         };
         // They only send what was requested.
         let peer_limit = st.peers.get(&peer).and_then(|p| p.limits.download);
@@ -740,14 +750,14 @@ impl Node {
             true => (had == 0).into(),
             false => full.room(had),
         };
+        let before = t.rec.deal;
         let asks = t.asks(&self.inner.cfg, peer, lanes, budget, room);
         full.bytes += t.load() - had;
         let asks = asks.unwrap_or_else(|e| {
-            tracing::warn!("transfer {id}: {e}");
             t.lost_track(e);
-            t.stale = true;
             Asks::default()
         });
+        let waits = t.rec.deal != before;
         t.tells_asked(&asks.said, |who, m| {
             let mut all = st.sessions.get(who).into_iter().flatten();
             if let Some(s) = all.find(|s| s.feats.said_hello()) {
@@ -779,6 +789,10 @@ impl Node {
                 s.speed.lock().unwrap().asked(now);
             }
         }
+        if waits {
+            self.changed(st, id, &before);
+        }
+        waits
     }
 
     /// Ask for more of it.
@@ -913,7 +927,7 @@ impl Node {
         let right = manifest::chunk_hash(data) == first.piece.hash;
         let write = |w: get::Write| {
             let at = w.piece.at - w.piece.start;
-            let done = right.then(|| w.to.write(data, at));
+            let done = right.then(|| w.to.write(data, at, w.piece.turn));
             (w, done)
         };
         to.into_iter().map(write).collect()
@@ -1122,7 +1136,7 @@ impl Transfer {
                 Some(Ok(())) => {
                     if self.get.wrote(&w, list)?.is_none() {
                         // Into what was closed or deleted meanwhile.
-                        self.get.not_written(at);
+                        self.get.not_written(&w.piece);
                         continue;
                     }
                     let bytes = at..at + u64::from(len);
@@ -1132,13 +1146,17 @@ impl Transfer {
                     self.news.insert(bytes);
                     self.looked = 0;
                 }
+                // Something newer was written before it.
+                Some(Err(e)) if e.kind() == ErrorKind::Interrupted => {
+                    self.get.not_written(&w.piece)
+                }
                 Some(Err(e)) => {
-                    self.get.not_written(at);
+                    self.get.not_written(&w.piece);
                     // It may never work again, though a new one would.
                     self.get.open.entry(file).or_default().close();
                     wrong.get_or_insert((file, e));
                 }
-                None if w.copied || others => self.get.not_written(at),
+                None if w.copied || others => self.get.not_written(&w.piece),
                 None => {
                     let name = list.get(file)?.entry.path;
                     out.said = Some(format!("A part of \"{name}\" arrived damaged."));
@@ -1288,7 +1306,7 @@ impl Transfer {
     /// Or it's still where it was.
     pub(super) fn has_no_place(&mut self, file: u64) {
         if self.is_open() {
-            self.get.got.moving.remove(&file);
+            self.get.changed |= self.get.got.moving.remove(&file).is_some();
         }
     }
 
@@ -1733,7 +1751,7 @@ impl Node {
         tried: io::Result<()>,
         away: Option<PathBuf>,
     ) {
-        let done = self.deals(&id, |t| t.looked(found, tried, away));
+        let done = self.deals(&id, |t| t.looked(found, tried, away, &self.inner.store));
         for (of, path) in done.unwrap_or_default() {
             fsio::apply_metadata(&path, of.entry.mode, of.entry.mtime);
             let index = of.index;
@@ -1787,6 +1805,7 @@ impl Transfer {
         (found, begun): (Found, get::Begun),
         tried: io::Result<()>,
         away: Option<PathBuf>,
+        store: &FsStore,
     ) -> Vec<(Listed, PathBuf)> {
         self.looking = false;
         // It was about something else if it's to be started over by now.
@@ -1816,6 +1835,11 @@ impl Transfer {
         self.rec.drives = self.get.staging.drives.waited();
         let waits = [Waits::FULL, Waits::PLACE, Waits::MODULE];
         waits.iter().for_each(|w| _ = self.rec.deal.wait(*w, false));
+        // Before any of what's gone comes again: it would count as safe after a restart, and only some
+        // of it be there.
+        if self.get.changed {
+            self.save(store).unwrap_or_else(|e| self.lost_track(e));
+        }
         done
     }
 
@@ -1847,8 +1871,8 @@ impl Transfer {
             self.get.placed(of.index, other.then(|| at.clone()));
         }
         // Nothing moves while it's looked at.
+        self.get.changed |= !self.get.got.moving.is_empty();
         self.get.got.moving.clear();
-        self.get.changed = true;
         self.stale = true;
         Ok(done)
     }
@@ -2026,15 +2050,11 @@ mod tests {
         assert_eq!((t.inflight.len(), t.load()), (0, 0));
     }
 
-    /// Someone was making some of it safe when FileShare ended. The disk may have said to them that
-    /// it's lost, and doesn't say so again: only what they said is safe is saved as that.
-    #[test]
-    fn nothing_is_safe_at_the_end_that_someone_else_asked_for() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = FsStore::open(dir.path().join("state"))?;
+    /// One file with two pieces that are the same, which someone looks for here.
+    fn begun(dir: &Path, store: &FsStore) -> Result<Transfer> {
         let mut rec = Record::new(TransferId([1; 16]), PeerId([1; 32]), Deal::give());
         rec.deal = Deal::take(rec.deal.mine).unwrap();
-        (rec.dest, rec.listed) = (Some(dir.path().into()), true);
+        (rec.dest, rec.listed) = (Some(dir.into()), true);
         let mut t = Transfer::new(rec, &Drives::default());
         let mut list = List::new(store.list(&t.rec.id))?;
         list.push(list::Entry {
@@ -2047,21 +2067,30 @@ mod tests {
         (t.rec.files, t.rec.bytes) = (list.files(), list.bytes());
         (t.list, t.folder) = (Some(list), Folder::There);
         t.rec.deal.say(Says::Takes);
+        knows(&mut t)?;
+        Ok(t)
+    }
+
+    fn knows(t: &mut Transfer) -> Result<()> {
         let of = Region {
             files: 0..1,
             bytes: 0..8,
         };
         let hash = manifest::chunk_hash(b"some");
-        t.knows(&of, vec![(4, hash), (4, hash)], &Ranges::default())?;
-        t.not_here(&[0, 4].map(|at| Piece {
-            at,
-            file: 0,
-            start: 0,
-            len: 4,
-            hash,
-        }));
+        let new = t.knows(&of, vec![(4, hash), (4, hash)], &Ranges::default())?;
+        t.not_here(&new);
+        Ok(())
+    }
+
+    /// Someone was making some of it safe when FileShare ended. The disk may have said to them that
+    /// it's lost, and doesn't say so again: only what they said is safe is saved as that.
+    #[test]
+    fn nothing_is_safe_at_the_end_that_someone_else_asked_for() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = FsStore::open(dir.path().join("state"))?;
+        let mut t = begun(dir.path(), &store)?;
         for w in t.places(0, 4) {
-            w.to.write(b"some", w.piece.at)?;
+            w.to.write(b"some", w.piece.at, w.piece.turn)?;
             t.wrote([(w, Some(Ok(())))], u64::MAX, false);
         }
         assert!(t.get.here.has(0));
@@ -2069,6 +2098,46 @@ mod tests {
         assert!(theirs.is_some());
         t.close(&store);
         assert_eq!(store.load_got(&t.rec.id)?.safe, Ranges::default());
+        Ok(())
+    }
+
+    /// Someone deleted what was here of a file. It's noted that it isn't safe any more before any of it
+    /// comes again: or after a crash it would be taken for being there, as the file is.
+    #[test]
+    fn what_was_deleted_is_not_safe_after_a_crash() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = FsStore::open(dir.path().join("state"))?;
+        let mut t = begun(dir.path(), &store)?;
+        t.get.got.safe.insert(0..4);
+        t.get.here.insert(0..4);
+        t.get.changed = true;
+        t.save(&store)?;
+        assert_eq!(store.load_got(&t.rec.id)?.safe.count(), 4);
+        let look = t.looks().unwrap();
+        let found = Found::at(&Drives::default(), &look.staging, &look.moving);
+        t.looked((found, look.begun), Ok(()), None, &store);
+        assert!(t.folder == Folder::There && t.get.here.is_empty());
+        assert_eq!(store.load_got(&t.rec.id)?.safe.count(), 0);
+        Ok(())
+    }
+
+    /// Some of it is asked about again while a piece of it is still being written. That one counts for
+    /// nothing any more, also if the same comes again, and what comes is written after it.
+    #[test]
+    fn what_comes_again_is_not_what_is_still_written() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = FsStore::open(dir.path().join("state"))?;
+        let mut t = begun(dir.path(), &store)?;
+        let older = t.places(0, 4).remove(0);
+        let list = List::open(store.list(&t.rec.id), Some(1))?;
+        t.get.is_wrong(&older.piece, &list)?;
+        knows(&mut t)?;
+        let newer = t.places(0, 4).remove(0);
+        assert!(newer.piece.turn > older.piece.turn);
+        t.wrote([(older, Some(Ok(())))], u64::MAX, false);
+        assert!(!t.get.here.has(0));
+        t.wrote([(newer, Some(Ok(())))], u64::MAX, false);
+        assert!(t.get.here.has(0));
         Ok(())
     }
 }
@@ -2109,7 +2178,7 @@ mod proofs {
     static mut WROTE: ([Option<(u8, usize, u64)>; 4], usize) = ([None; 4], 0);
     static mut RIGHT: bool = false;
 
-    fn writes(_: &Staged, data: &[u8], at: u64) -> io::Result<()> {
+    fn writes(_: &Staged, data: &[u8], at: u64, _: u64) -> io::Result<()> {
         unsafe {
             assert!(RIGHT, "nothing is written that isn't what it should be");
             WROTE.0[WROTE.1] = Some((data[0], data.len(), at));

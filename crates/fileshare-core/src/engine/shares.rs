@@ -1751,6 +1751,7 @@ mod tests {
                 start: 0,
                 len: LEN,
                 hash: [0; 32],
+                turn: 0,
             };
             get.pieces.add(piece, 1, false);
             get.pieces.put(at, Where::Todo);

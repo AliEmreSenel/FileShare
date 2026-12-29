@@ -603,7 +603,7 @@ impl Node {
     }
 
     /// What's said of it is something else than `before`.
-    fn changed(&self, st: &mut State, id: &TransferId, before: &Deal) {
+    pub(super) fn changed(&self, st: &mut State, id: &TransferId, before: &Deal) {
         let Some(t) = st.transfers.get_mut(id) else {
             return;
         };
@@ -636,7 +636,7 @@ impl Node {
         }
     }
 
-    fn went_on(&self, id: &TransferId) {
+    pub(super) fn went_on(&self, id: &TransferId) {
         // What waits is saved, and its drive can be taken out.
         if self.with(id, |t| t.takes() && !t.rec.deal.runs()) == Some(true) {
             self.keep(*id, true);
