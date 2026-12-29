@@ -2019,6 +2019,52 @@ mod tests {
         assert!(t.comes_packed(packed, &all).is_none());
         assert_eq!((t.inflight.len(), t.load()), (0, 0));
     }
+
+    /// Someone was making some of it safe when FileShare ended. The disk may have said to them that
+    /// it's lost, and doesn't say so again: only what they said is safe is saved as that.
+    #[test]
+    fn nothing_is_safe_at_the_end_that_someone_else_asked_for() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = FsStore::open(dir.path().join("state"))?;
+        let mut rec = Record::new(TransferId([1; 16]), PeerId([1; 32]), Deal::give());
+        rec.deal = Deal::take(rec.deal.mine).unwrap();
+        (rec.dest, rec.listed) = (Some(dir.path().into()), true);
+        let mut t = Transfer::new(rec, &Drives::default());
+        let mut list = List::new(store.list(&t.rec.id))?;
+        list.push(list::Entry {
+            path: "a".into(),
+            size: 8,
+            mtime: None,
+            mode: None,
+        })?;
+        list.save()?;
+        (t.rec.files, t.rec.bytes) = (list.files(), list.bytes());
+        (t.list, t.folder) = (Some(list), Folder::There);
+        t.rec.deal.say(Says::Takes);
+        let of = Region {
+            files: 0..1,
+            bytes: 0..8,
+        };
+        let hash = manifest::chunk_hash(b"some");
+        t.knows(&of, vec![(4, hash), (4, hash)], &Ranges::default())?;
+        t.not_here(&[0, 4].map(|at| Piece {
+            at,
+            file: 0,
+            start: 0,
+            len: 4,
+            hash,
+        }));
+        for w in t.places(0, 4) {
+            w.to.write(b"some", w.piece.at)?;
+            t.wrote([(w, Some(Ok(())))], u64::MAX, false);
+        }
+        assert!(t.get.here.has(0));
+        let theirs = t.starts_keeping(true, 0);
+        assert!(theirs.is_some());
+        t.close(&store);
+        assert_eq!(store.load_got(&t.rec.id)?.safe, Ranges::default());
+        Ok(())
+    }
 }
 
 #[cfg(kani)]

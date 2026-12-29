@@ -347,9 +347,11 @@ impl Transfer {
         saved
     }
 
-    /// FileShare ends: what's here is to stay.
+    /// FileShare ends: what's here is to stay. Unless someone is still at it: the disk may have said
+    /// only to them that some of it is lost.
     pub fn close(&mut self, store: &FsStore) {
-        let dir = self.staging_dir().filter(|_| self.folder == Folder::There);
+        let there = self.folder == Folder::There && !self.keeping;
+        let dir = self.staging_dir().filter(|_| there);
         if let (Some(dir), Some(list)) = (dir, &self.list) {
             loop {
                 let some = self.get.unsafe_ones((true, false), 0, &dir);
