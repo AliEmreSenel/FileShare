@@ -62,7 +62,7 @@ pub(super) struct Asks {
 pub(super) struct Outcome {
     progress: Option<(u64, u64)>,
     keep: bool,
-    said: Option<String>,
+    pub(super) said: Option<String>,
 }
 
 // ----- the list of files, and what's wanted of it --------------------------------

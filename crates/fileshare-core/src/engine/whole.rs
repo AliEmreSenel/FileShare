@@ -16,7 +16,7 @@ use super::{
     pieces::{self, Pieces},
     ranges::{self, Ranges},
     rules::{Says, Waits},
-    small,
+    shares, small,
     staged::{Found, Kept},
     take::Asks,
 };
@@ -28,6 +28,7 @@ use crate::{
     Error,
 };
 use std::{
+    cmp::PartialEq as Same,
     io::{self, ErrorKind},
     mem::{ManuallyDrop, MaybeUninit},
     ops::Range,
@@ -952,6 +953,88 @@ fn wrote(how: Option<io::Result<()>>) {
     // Only what's right is ever taken for being here, and what's here stays.
     let has = get::known::is_here(&all.0.get).0;
     assert!(has == had || has && right);
+}
+
+step! {
+    /// One of the others sent something else than what was asked for: the sender has nothing to do with
+    /// that, and nobody goes without the file because of it.
+    fn others_send_something_else() {
+        let mut all = any();
+        let known = pieces::known::its(&all.0.get.pieces);
+        kani::assume(known.is_some_and(|(_, place)| place == Where::Writing));
+        let piece = known.unwrap().0;
+        let says = |t: &Transfer| {
+            let wrong = t.get.open.get(&one().file).map(|open| open.wrong);
+            (t.rec.deal, get::known::is_done(&t.get), get::known::is_held(&t.get), wrong)
+        };
+        let before = says(&all.0);
+        let w = Write { piece, to: small::Arc::any(), copied: kani::any() };
+        let out = all.0.wrote(Some((w, None)), kani::any(), true);
+        assert!(out.said.is_none());
+        std::mem::forget(out);
+        all.1.writes = false;
+        check(&all);
+        assert!(says(&all.0) == before);
+        let place = pieces::known::its(&all.0.get.pieces).map(|(_, place)| place);
+        assert!(place == Some(Where::Todo), "it's asked for again");
+    }
+}
+
+/// Two of the others.
+const WHO: [PeerId; 2] = [PeerId([1; 32]), PeerId([2; 32])];
+
+/// The first of them says or does something. Only what was asked of them on their own session isn't on
+/// its way any more, and waits for someone else. All that's here, what the user and the sender
+/// said, and what's known of the other one stays as it is.
+fn another(does: impl FnOnce(&mut Transfer, u64)) {
+    let mut all = any();
+    let theirs: u64 = kani::any();
+    let t = &mut all.0;
+    // Only the sender is asked what files are made of.
+    let asked = t.regions.values();
+    kani::assume(asked.fold(true, |all, asked| all & (asked.sess != theirs)));
+    t.swarm = Some(shares::proofs::with_others(WHO));
+    let at = pieces::known::its(&t.get.pieces).map(|(piece, _)| piece.at);
+    let asked = |t: &Transfer| at.and_then(|at| t.inflight.get(&at).map(|of| of.sess));
+    let says = |t: &Transfer| {
+        let other = t.swarm.as_ref().map(|s| shares::proofs::knows(s, &WHO[1]));
+        let done = get::known::is_done(&t.get);
+        (
+            t.rec.deal,
+            done,
+            get::known::is_held(&t.get),
+            t.folder,
+            other,
+        )
+    };
+    let (before, was, on) = (says(t), stage(&all), asked(&all.0));
+    does(&mut all.0, theirs);
+    assert!(says(&all.0) == before);
+    let (is, now) = (stage(&all), asked(&all.0));
+    let gone = (is, now) != (was, on);
+    if gone {
+        assert!(on == Some(theirs) && now.is_none());
+        assert!(is == was || was == Stage::Comes && is == Stage::Waits);
+    }
+    kani::cover!(gone, "it was asked of them");
+    kani::cover!(!gone && now.is_some(), "it was asked of someone else");
+    std::mem::forget(all.0.swarm.take());
+}
+
+step! {
+    /// They don't have some of it any more.
+    #[kani::stub(<PeerId as Same>::eq, crate::engine::shares::proofs::is_who)]
+    fn another_does_not_have_it() {
+        another(|t, on| t.they_lost(&WHO[0], on, &[kani::any()]));
+    }
+}
+
+step! {
+    /// They're gone, take no part any more, or sent something else.
+    #[kani::stub(<PeerId as Same>::eq, crate::engine::shares::proofs::is_who)]
+    fn another_is_gone() {
+        another(|t, on| t.nothing_comes(|sess| sess == on));
+    }
 }
 
 step! { fn it_is_written() { wrote(Some(Ok(()))) } }

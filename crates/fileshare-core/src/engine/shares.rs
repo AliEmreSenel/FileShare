@@ -9,6 +9,8 @@
 //! Each begins with other parts of it (see [`rank`]), says what it has as it comes, and asks the
 //! sender only for what none of those it's connected to has.
 
+#[cfg(kani)]
+use super::small::HashMap as Others;
 use super::{
     asked::Asked,
     deal::Transfer,
@@ -27,6 +29,8 @@ use crate::{
     store::Record,
     wire::{At, Sharing, MAX_RANGES},
 };
+#[cfg(not(kani))]
+use std::collections::HashMap as Others;
 use std::{io, ops::Range};
 
 /// Each asks for such parts of the tape before others: large ones, but many of them.
@@ -75,7 +79,7 @@ pub(super) struct Swarm {
     near: Vec<PeerId>,
     /// What to ask the sender for.
     far: Far,
-    others: HashMap<PeerId, Other>,
+    others: Others<PeerId, Other>,
     /// Whether the others know that this device takes part.
     here: bool,
     /// When what they've asked for was looked through last.
@@ -324,7 +328,7 @@ impl Swarm {
             turn: None,
             near: Vec::new(),
             far: Far::default(),
-            others: HashMap::new(),
+            others: Others::new(),
             here: false,
             looked: Instant::now(),
             told: 0,
@@ -628,6 +632,22 @@ impl Transfer {
                 past: o.past,
                 ..Default::default()
             };
+        }
+    }
+
+    /// They don't have these any more, as they say on this session.
+    pub fn they_lost(&mut self, who: &PeerId, sess: u64, what: &[At]) {
+        what.iter().for_each(|(at, _)| self.comes_not(sess, *at));
+        let Some(s) = &mut self.swarm else { return };
+        s.lost_some();
+        if let Some(o) = s.others.get_mut(who) {
+            for (at, len) in what {
+                o.has.remove(*at..at.saturating_add(u64::from(*len)));
+            }
+            // Some say again and again that they have it.
+            if o.past.moods > 1 {
+                o.rest = Some(Instant::now() + REST);
+            }
         }
     }
 
@@ -1081,18 +1101,7 @@ impl Node {
         let Some(t) = st.transfers.get_mut(own) else {
             return;
         };
-        what.iter().for_each(|(at, _)| t.comes_not(ctx.sid, *at));
-        let Some(s) = &mut t.swarm else { return };
-        s.lost_some();
-        if let Some(o) = s.others.get_mut(&ctx.peer) {
-            for (at, len) in what {
-                o.has.remove(*at..at.saturating_add(u64::from(*len)));
-            }
-            // Some say again and again that they have it.
-            if o.past.moods > 1 {
-                o.rest = Some(Instant::now() + REST);
-            }
-        }
+        t.they_lost(&ctx.peer, ctx.sid, what);
     }
 
     /// Someone new is there.
@@ -1255,7 +1264,7 @@ impl Node {
 }
 
 #[cfg(kani)]
-mod proofs {
+pub(super) mod proofs {
     use super::*;
     use crate::engine::{
         pieces::Piece,
@@ -1269,6 +1278,43 @@ mod proofs {
         static mut SKIPS: bool = false;
         let skips = unsafe { std::mem::replace(&mut *std::ptr::addr_of_mut!(SKIPS), true) };
         kani::any_where(|n| *n <= 2 && (!skips || *n == 0))
+    }
+
+    /// Two of the others, who may have said anything so far.
+    pub fn with_others(who: [PeerId; 2]) -> Box<Swarm> {
+        let other = || Other {
+            has: any(),
+            soon: [any(), any()],
+            broken: any(),
+            here: kani::any(),
+            past: Past {
+                fails: kani::any_where(|n| *n < 1 << 30),
+                moods: kani::any(),
+                ..Past::default()
+            },
+            ..Other::default()
+        };
+        Box::new(Swarm {
+            id: TransferId([0; 16]),
+            me: PeerId([0; 32]),
+            with: who.to_vec(),
+            part: 1,
+            turn: None,
+            near: Vec::new(),
+            far: Far::default(),
+            others: Others::of([Some((who[0], other())), Some((who[1], other())), None]),
+            here: true,
+            looked: crate::engine::whole::now(),
+            told: 0,
+            got: 0,
+            given: 0,
+        })
+    }
+
+    /// Whether they're still among those who take part, and are said to have the byte.
+    pub fn knows(s: &Swarm, who: &PeerId) -> (bool, Option<bool>) {
+        let has = s.others.get(who).map(|o| has_byte(&o.has));
+        (s.with.contains(who), has)
     }
 
     /// Whatever the others say that they have, and don't send: a piece that waits is asked of the
@@ -1488,7 +1534,7 @@ mod proofs {
         kani::any()
     }
 
-    fn is_who(a: &PeerId, b: &PeerId) -> bool {
+    pub fn is_who(a: &PeerId, b: &PeerId) -> bool {
         let [a, b] = [a, b].map(|it| unsafe { std::mem::transmute::<_, [u128; 2]>(it.0) });
         a[0] == b[0] && a[1] == b[1]
     }
