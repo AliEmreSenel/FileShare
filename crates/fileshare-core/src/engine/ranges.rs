@@ -89,25 +89,8 @@ impl Ranges {
         self.all.range(from..).next().map(|(from, to)| *from..*to)
     }
 
-    #[cfg(not(kani))]
     pub fn iter(&self) -> impl Iterator<Item = Range<u64>> + '_ {
-        self.all.iter().map(|(from, to)| *from..*to)
-    }
-
-    /// The same, by what's proven of it. What's done with one part after the other is as many steps,
-    /// so any one part is enough.
-    #[cfg(kani)]
-    pub fn iter(&self) -> impl Iterator<Item = Range<u64>> + '_ {
-        let mut end = None;
-        std::iter::from_fn(move || {
-            if let Some(end) = end {
-                known::is_last(self, end);
-                return None;
-            }
-            let next = known::part(self, 0);
-            end = Some(next.as_ref().map_or(0, |next| next.end));
-            next
-        })
+        self.within(0..u64::MAX)
     }
 
     /// Those of these that are in it.
@@ -120,7 +103,7 @@ impl Ranges {
         })
     }
 
-    /// Those of these that aren't. For the proofs one of them is enough, as with [`Self::iter`].
+    /// Those of these that aren't. For the proofs one of them is enough: see [`known::next`].
     pub fn missing(&self, r: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
         #[cfg(kani)]
         return known::gap(self, r).into_iter();
@@ -281,7 +264,7 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
-    use crate::engine::whole::{any_one, any_small_one, small_number};
+    use crate::engine::whole::{any_small_one, small_number};
 
     /// Any set of two parts, one or none. What's done with one never looks further than the next, but
     /// where a range covers several.
@@ -483,19 +466,45 @@ mod proofs {
         }
     }
 
+    /// The same as [`Ranges::next_missing`] and [`Ranges::next`] of [`one`], in fewer words.
+    fn missing_after(it: &Ranges, at: u64) -> u64 {
+        match it.all.each()[0] {
+            Some(&(from, to)) if from <= at && at < to => to,
+            _ => at,
+        }
+    }
+
+    fn next_after(it: &Ranges, at: u64) -> Option<Range<u64>> {
+        let (from, to) = *it.all.each()[0]?;
+        (at < to).then_some(from.max(at)..to)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn one_part_is_as_simple() {
+        let (it, at) = (one(kani::any), kani::any());
+        assert!(
+            it.next_missing(at) == missing_after(&it, at) && it.next(at) == next_after(&it, at)
+        );
+        kani::cover!(it.next(at).is_some_and(|r| r.start > at));
+    }
+
+    /// Only their order matters, and there are fewer of them.
+    fn few() -> u64 {
+        (kani::any::<u8>() % 32).into()
+    }
+
     /// None that should be found is passed over, and all that's found should be: whichever number is
-    /// looked at.
-    fn the_first_is_found(of: Option<&Ranges>) {
-        any_one();
-        let (a, b, end) = (one(kani::any), one(kani::any), kani::any());
-        let at: u64 = kani::any();
-        let is = at < end && !a.has(at) && !b.has(at) && of.is_none_or(|of| of.has(at));
-        let first = first_in_none(&[&a, &b], of, end);
-        let known = (known::of(&a), known::of(&b), of.map(known::of));
-        let known = (&[&known.0, &known.1][..], known.2.as_ref(), end);
-        assert!(known::may_be_first(known, &first));
+    /// looked at. Of `N` sets: with fewer it's as if some were empty.
+    fn the_first_is_found<const N: usize>(of: Option<&Ranges>) {
+        let (all, end, at): ([_; N], _, _) = (std::array::from_fn(|_| one(few)), few(), few());
+        let not = all.each_ref();
+        let is = at < end && !not.iter().any(|set| set.has(at)) && of.is_none_or(|of| of.has(at));
+        let first = first_in_none(&not, of, end);
+        kani::cover!(first.is_none());
         match first {
             Some(r) => {
+                kani::cover!(r.start > 0 && r.end < end);
                 assert!(r.start < r.end && r.end <= end);
                 assert!(!is || at >= r.start);
                 assert!(!r.contains(&at) || is);
@@ -504,16 +513,33 @@ mod proofs {
         }
     }
 
+    /// That's the same for two numbers, and how many sets there are doesn't matter to it.
     #[kani::proof]
-    #[kani::unwind(4)]
-    fn the_first_in_no_set_is_found() {
-        the_first_is_found(None);
+    #[kani::unwind(6)]
+    fn what_is_found_first_is_known() {
+        any_small_one();
+        let [a, b, of] = [(); 3].map(|_| one(small_number));
+        let (of, end) = (kani::any::<bool>().then_some(&of), small_number());
+        let first = first_in_none(&[&a, &b], of, end);
+        let (a, b, of) = (known::of(&a), known::of(&b), of.map(known::of));
+        assert!(known::may_be_first((&[&a, &b], of.as_ref(), end), &first));
+        kani::cover!(first.is_some());
     }
 
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(9)]
+    #[kani::stub(Ranges::next_missing, missing_after)]
+    #[kani::stub(Ranges::next, next_after)]
+    fn the_first_in_no_set_is_found() {
+        the_first_is_found::<7>(None);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    #[kani::stub(Ranges::next_missing, missing_after)]
+    #[kani::stub(Ranges::next, next_after)]
     fn the_first_of_one_in_no_other_is_found() {
-        the_first_is_found(Some(&one(kani::any)));
+        the_first_is_found::<5>(Some(&one(few)));
     }
 }
 
@@ -739,19 +765,19 @@ pub(super) mod known {
         })
     }
 
-    /// Which set is gone through part by part: no more than one in each step.
+    /// Which set is being gone through part by part.
     static mut WALK: Option<*const Ranges> = None;
-
-    pub fn is_last(it: &Ranges, from: u64) {
-        kani::assume(may_be_next(it, from, &None));
-    }
 
     /// Whatever is done with one part after the other, each time that's a step of its own from any
     /// state to the next: so any one part is enough.
     pub fn next(it: &Ranges, from: u64) -> Option<Range<u64>> {
-        if let Some(was) = unsafe { WALK } {
-            assert!(std::ptr::eq(was, it), "it isn't the only one");
-            is_last(it, from);
+        if unsafe { WALK }.is_some_and(|was| std::ptr::eq(was, it)) {
+            unsafe { WALK = None };
+            assert!(
+                from > 0,
+                "it's gone through once more, and wasn't to its end"
+            );
+            kani::assume(may_be_next(it, from, &None));
             return None;
         }
         unsafe { WALK = Some(it) };
