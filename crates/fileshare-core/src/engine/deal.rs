@@ -1124,3 +1124,108 @@ pub(super) struct Offer {
     pub pages: u64,
     pub page: Vec<u8>,
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::engine::{
+        crash::kept,
+        rules::proofs::two,
+        whole::{anything, now},
+        Step,
+    };
+    use std::{mem::ManuallyDrop, ptr::write};
+
+    /// Any one that isn't received here, or of which only what's said matters.
+    fn any(deal: Deal) -> ManuallyDrop<Transfer> {
+        let mut t = ManuallyDrop::new(anything::<Transfer>());
+        // Whatever was in it is nothing.
+        unsafe {
+            write(&mut t.rec.deal, deal);
+            write(&mut t.rec.listed, kani::any());
+            write(&mut t.rec.updated_at, kani::any_where(|at| *at < 1 << 40));
+            write(&mut t.give, Give::default());
+            write(&mut t.looking, kani::any());
+            write(&mut t.looked, kani::any_where(|n| *n < 1 << 30));
+            write(&mut t.look_at, kani::any::<bool>().then(now));
+        }
+        t
+    }
+
+    /// Always the same.
+    fn just_now() -> Instant {
+        unsafe { std::mem::transmute([1u64, 0]) }
+    }
+
+    fn at_some_time() -> u64 {
+        kani::any_where(|at| *at < 1 << 40)
+    }
+
+    kept! {
+        /// A sender that nothing goes on with. Then the loop does something about it once it's time, or
+        /// its user paused it, or it's up to the receiver, who has heard of it.
+        #[kani::unwind(4)]
+        #[kani::stub(Instant::now, now)]
+        fn a_sender_is_woken_or_was_heard() {
+            let mut t = any(kani::any());
+            kani::assume(t.sends() && t.is_open() && !t.looking);
+            let waits = t.rec.deal.mine.waits;
+            if t.rec.listed {
+                // Only what lists its files says that some are missing, until it can.
+                kani::assume(!waits.has(Waits::FILES));
+                if kani::any() {
+                    t.give.held.insert(0, (1, crate::wire::Why::Away, None));
+                }
+            }
+            let at = t.look_at.unwrap_or_else(now);
+            match t.next_step(at) {
+                Some(step) => {
+                    kani::cover!(matches!(step, Step::Lists), "it's to be listed");
+                    kani::cover!(matches!(step, Step::Agrees), "a module may work by now");
+                    kani::cover!(matches!(step, Step::LooksForHeld), "some may be back");
+                    kani::cover!(matches!(step, Step::Offers), "nobody has answered");
+                }
+                None => {
+                    let heard = t.rec.listed && t.rec.deal.theirs.n > 0;
+                    let up_to_them = !waits.has(Waits::MODULE) && t.give.held.is_empty();
+                    assert!(waits.has(Waits::PAUSED) || heard && up_to_them);
+                    kani::cover!(!waits.any(), "it's up to them");
+                }
+            }
+        }
+    }
+
+    kept! {
+        /// However often it was of no use to look at what's wrong: the next time is about a minute
+        /// away at most, and never at once.
+        #[kani::unwind(4)]
+        #[kani::stub(Instant::now, just_now)]
+        fn it_is_looked_at_again_soon() {
+            let mut t = any(kani::any());
+            t.look_later();
+            let wait = t.look_at.unwrap() - just_now();
+            assert!(Duration::from_secs(2) <= wait && wait <= Duration::from_secs(64));
+            kani::cover!(wait == Duration::from_secs(64), "it was of no use many times");
+        }
+    }
+
+    kept! {
+        /// Two that aren't connected, and that it isn't over for: one of them looks for the other, or
+        /// each waits for something of its own and the other has heard of that. The sender may still
+        /// be about to find out what's in it.
+        #[kani::unwind(4)]
+        #[kani::stub(crate::store::now_secs, at_some_time)]
+        fn one_of_them_looks_for_the_other() {
+            let (s, r) = two();
+            kani::assume(s.end().is_none() && r.end().is_none());
+            let (from, to) = (any(s), any(r));
+            let looks = from.wants_connection() || to.wants_connection();
+            let waits = |t: &Transfer| t.rec.deal.mine.waits.any() || t.is_offer();
+            assert!(looks || waits(&from) && waits(&to));
+            assert!(looks || !from.rec.listed || r.theirs == s.mine);
+            assert!(looks || s.theirs == r.mine);
+            kani::cover!(!looks && from.rec.listed, "both wait");
+            kani::cover!(looks && s.mine.waits.any() && r.mine.waits.any(), "one hasn't heard it");
+        }
+    }
+}

@@ -15,7 +15,7 @@ use super::{
     paths::Lane,
     pieces::{self, Pieces},
     ranges::{self, Ranges},
-    rules::Says,
+    rules::{Says, Waits},
     small,
     staged::{Found, Kept},
     take::Asks,
@@ -542,6 +542,54 @@ step! {
         let asks = get::known::is_unsought(get).1;
         let comes = matches!(place, Some(Where::Todo | Where::Twin));
         assert!(placed || left || skipped || asks || comes || get.ready.contains(&of.file));
+    }
+}
+
+step! {
+    /// Nothing is under way, so nothing ends that would wake it. Then the loop does something about it
+    /// once it's time, or says what it waits for, or asks for more. Or it has everything.
+    fn someone_wakes_it() {
+        let mut all = any();
+        kani::assume(is_quiet(&all) && !all.0.keeping && all.0.rec.deal.mine.n < MOST);
+        let t = &mut all.0;
+        t.line = Default::default();
+        let at = t.look_at.unwrap_or_else(now);
+        if t.next_step(at).is_some() {
+            kani::cover!(t.folder == Folder::There, "it's made safe, or looked for");
+            kani::cover!(t.folder == Folder::New, "it's looked at");
+            return;
+        }
+        let paused = t.rec.deal.mine.waits.has(Waits::PAUSED);
+        if paused || !t.rec.listed {
+            // The loop asks for the next pages.
+            assert!(paused || !t.is_listed());
+            kani::cover!(paused, "its user has to go on");
+            kani::cover!(!paused, "more of the list has to come");
+            return;
+        }
+        assert!(t.folder == Folder::There);
+        t.settles();
+        if !t.takes() {
+            kani::cover!(true, "it has everything");
+            return;
+        }
+        let deal = t.rec.deal;
+        let get = &t.get;
+        let out = !get::known::is_wanted(get) || get::known::is_held(get);
+        if deal.mine.waits.has(Waits::FILES) {
+            assert!(out, "it waits for others although this one could come");
+            assert!(t.rec.why.is_some());
+            kani::cover!(true, "nothing is left but what can't be had");
+        } else if !deal.mine.waits.any() && !deal.theirs.waits.any() {
+            // That's when the loop asks for more.
+            assert!(t.is_moving() && t.load() == 0 && t.regions.is_empty());
+            let known = pieces::known::its(&get.pieces).map(|(_, place)| place);
+            let asks = get::known::is_unsought(get).1 || known.is_some();
+            let (here, every) = get::known::is_here(get);
+            // If any of its bytes is missing, it's about one of those.
+            assert!(out || asks || here && !every);
+            kani::cover!(!out, "there's more to ask for");
+        }
     }
 }
 

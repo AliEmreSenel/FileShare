@@ -309,7 +309,7 @@ impl Deal {
 }
 
 #[cfg(kani)]
-mod proofs {
+pub(super) mod proofs {
     use super::*;
 
     /// Something said earlier or just now, on its way.
@@ -369,7 +369,7 @@ mod proofs {
             && knows(r, s)
     }
 
-    fn two() -> (Deal, Deal) {
+    pub fn two() -> (Deal, Deal) {
         let (s, r) = (kani::any(), kani::any());
         kani::assume(may_be(&s, &r));
         (s, r)
