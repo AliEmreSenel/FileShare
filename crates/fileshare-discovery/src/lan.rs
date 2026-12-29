@@ -263,17 +263,16 @@ impl<K: Clone + Eq + std::hash::Hash, T> Heard<K, T> {
         });
     }
 
-    /// Keep `it`, and of all others at most `max`: those heard of last.
-    fn add(&mut self, about: K, it: T, now: u64, until: u64, max: usize) {
+    /// Keep `it`, and `max` at most: those heard of last. Gives the one that had to go.
+    fn add(&mut self, about: K, it: T, now: u64, until: u64, max: usize) -> Option<T> {
         self.prune(now);
         self.0.insert(about.clone(), Entry { it, at: now, until });
-        while self.0.len() > max.max(1) {
-            let oldest = self.0.iter().min_by_key(|(k, e)| (e.at, **k == about));
-            let Some(oldest) = oldest.map(|(k, _)| k.clone()) else {
-                return;
-            };
-            self.0.remove(&oldest);
+        if self.0.len() <= max.max(1) {
+            return None;
         }
+        let oldest = self.0.iter().min_by_key(|(k, e)| (e.at, **k == about));
+        let oldest = oldest.map(|(k, _)| k.clone())?;
+        self.0.remove(&oldest).map(|e| e.it)
     }
 }
 
@@ -357,19 +356,28 @@ impl LanState {
     }
 
     /// mDNS has a device, until it says otherwise.
-    fn list(&mut self, name: String, peer: PeerId, now: u64, max: usize) {
-        self.listed.add(name, peer, now, u64::MAX, max);
+    fn list(&mut self, name: String, peer: PeerId, now: u64, cfg: &LanConfig) {
+        // The name may have been another's.
+        self.unlist(&name, cfg.peer_ttl_secs);
+        let max = cfg.max_cached_peers;
+        if let Some(other) = self.listed.add(name, peer, now, u64::MAX, max) {
+            self.unlisted(other, cfg.peer_ttl_secs);
+        }
         if let Some(known) = self.peers.0.get_mut(&peer) {
-            known.until = now.saturating_add(LISTED_SECS);
+            (known.at, known.until) = (now, now.saturating_add(LISTED_SECS));
         }
     }
 
-    /// mDNS doesn't have it any more: it's there as long as it's heard.
+    /// mDNS doesn't have it any more.
     fn unlist(&mut self, name: &str, ttl: u64) {
         self.unknown.0.remove(name);
-        let Some(Entry { it: peer, .. }) = self.listed.0.remove(name) else {
-            return;
-        };
+        if let Some(was) = self.listed.0.remove(name) {
+            self.unlisted(was.it, ttl);
+        }
+    }
+
+    /// Unless it's listed by another name, it's there as long as it's heard.
+    fn unlisted(&mut self, peer: PeerId, ttl: u64) {
         if self.is_listed(&peer) {
             return;
         }
@@ -387,7 +395,7 @@ impl LanState {
             let peer = record.peer;
             let heard = DecodedBeacon::Announce { signed, record };
             self.hear(heard, me, circle, cfg, now, Instant::now());
-            self.list(name, peer, now, cfg.max_cached_peers);
+            self.list(name, peer, now, cfg);
         }
     }
 
@@ -1127,7 +1135,7 @@ fn handle_txt<'a>(
         }
     }
     if let Some(name) = listed {
-        g.list(name.into(), peer, now, cfg.max_cached_peers);
+        g.list(name.into(), peer, now, cfg);
     }
 }
 
@@ -1332,6 +1340,24 @@ mod tests {
         assert_eq!(state.peers.0.len(), 1);
         state.prune(right + cfg.peer_ttl_secs + 1);
         assert!(state.peers.0.is_empty() && state.nameplates.0.len() == 1);
+    }
+
+    /// Whoever isn't listed any more, because another has that name or there are too many, says no
+    /// goodbye: only as long as it's heard it's there.
+    #[test]
+    fn who_is_not_listed_is_not_kept_for_long() {
+        let (now, id) = (1_000_000, Identity::generate());
+        let other = Identity::generate().peer_id();
+        for name in ["a", "b"] {
+            let (mut state, mut cfg) = heard_at(now, &id, now);
+            cfg.max_cached_peers = 1;
+            state.list("a".into(), id.peer_id(), now, &cfg);
+            state.prune(now + LISTED_SECS);
+            assert_eq!(state.peers.0.len(), 1);
+            state.list(name.into(), other, now, &cfg);
+            state.prune(now + cfg.peer_ttl_secs + 1);
+            assert!(state.peers.0.is_empty(), "{name}");
+        }
     }
 
     #[test]
