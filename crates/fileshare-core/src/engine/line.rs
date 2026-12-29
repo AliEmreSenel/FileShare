@@ -1070,7 +1070,7 @@ mod tests {
         };
         bob.with(&id, asked).unwrap();
         let only = AcceptOptions {
-            files: Some([0..1].into_iter().collect()),
+            files: Some(std::iter::once(0..1).collect()),
             ..Default::default()
         };
         bob.accept(id, only).unwrap();

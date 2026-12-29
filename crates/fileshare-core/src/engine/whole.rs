@@ -593,6 +593,65 @@ step! {
     }
 }
 
+fn asks_what_they_are(_: &mut Transfer, _: &mut [Lane], _: &mut Asks) -> crate::Result<()> {
+    panic!("it's asked what the files are made of")
+}
+
+fn asks_for_some(
+    _: &mut Transfer,
+    _: &PeerId,
+    _: (usize, u64),
+    _: Instant,
+) -> (get::Few<At>, bool) {
+    panic!("some of it is asked for")
+}
+
+fn asks_once_more(_: &mut Transfer, _: Instant, _: (PeerId, &mut [Lane]), _: &mut [Vec<At>]) {
+    panic!("some of it is asked for again")
+}
+
+step! {
+    /// Nobody has said yes, or it's over by now, also because its sender was blocked. Then nothing that
+    /// the other side says makes it one that's wanted, nor anything that goes on by itself. And
+    /// nothing is asked for, whoever else could give it.
+    #[kani::stub(Transfer::learns, asks_what_they_are)]
+    #[kani::stub(Transfer::next_pieces, asks_for_some)]
+    #[kani::stub(Transfer::rescue, asks_once_more)]
+    fn nothing_comes_without_a_yes() {
+        let mut all = some();
+        let t = &mut all.0;
+        kani::assume(!t.sends() && !t.takes());
+        let was = t.rec.deal;
+        match kani::any::<u8>() {
+            0 => _ = t.rec.deal.hear(kani::any(), kani::any()),
+            1 => t.rec.deal.over(kani::any()),
+            2 => t.tries_all(),
+            3 => _ = t.settles(),
+            4 => t.wants(),
+            5 => t.lost_track(Error::Closed),
+            6 => {
+                let files: Range<u64> = kani::any()..kani::any();
+                kani::assume(files.start <= files.end);
+                _ = t.not_these(&[Not { files, why: why(), said: kani::any() }]);
+            }
+            // It's saved, and FileShare starts again.
+            _ => {
+                let got = std::mem::take(&mut t.get.got);
+                t.is_new(got);
+            }
+        }
+        assert!(!t.takes());
+        kani::cover!(t.is_offer(), "it's still an offer");
+        kani::cover!(was.end().is_none() && !t.is_open(), "they took it back");
+        kani::cover!(was.mine.says == Says::Takes, "it was wanted once");
+        t.folder = Folder::There;
+        let whose = PeerId([kani::any(); 32]);
+        let cfg: ManuallyDrop<super::NodeConfig> = anything();
+        let asks = t.asks(&cfg, whose, &mut [lane()], None, kani::any());
+        assert!(asks.is_ok_and(|asks| asks.said.is_empty()));
+    }
+}
+
 impl Transfer {
     /// Nothing goes on with it.
     fn is_new(&mut self, got: get::Got) {
@@ -1126,6 +1185,12 @@ step! {
         let mut out = Asks::default();
         let next = all.0.asks_about_next(&[lane()], &mut out);
         let more = !matches!(next, Ok(None));
+        if let Ok(Some(of)) = &next {
+            let its = of.files.contains(&one().file);
+            assert!(!its || is && !held, "nobody wants it");
+            kani::cover!(its, "it's asked about");
+            kani::cover!(!its, "others are");
+        }
         if next.is_err() {
             all.0.lost_track(Error::Closed);
         }
