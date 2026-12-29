@@ -440,11 +440,18 @@ async fn unpack<'a>(
 }
 
 impl Transfer {
-    /// What either side can do is different now: what was agreed on, or is being, no longer counts.
-    fn agrees_anew(&mut self) {
+    /// What either side can do is different now, or may be: what was agreed on, or is being, no
+    /// longer counts. Whether someone has to find out, if the other device is `there`.
+    fn agrees_anew(&mut self, there: bool) -> bool {
         self.chain = None;
         self.begun.clear();
         self.anew += 1;
+        let asks = there && self.has_to_agree();
+        // Whoever finds out says so. If nobody does, it's one of those that needn't.
+        if !self.agreeing {
+            self.rec.deal.wait(Waits::MODULE, false);
+        }
+        asks
     }
 
     /// Sender: that was found out `anew`, unless it's out of date again.
@@ -512,13 +519,12 @@ impl Node {
                     _ = shutdown.wait_for(|s| *s) => return,
                     c = changed.changed() => if c.is_err() { return },
                 }
-                let peers: Vec<PeerId> = {
-                    let mut st = node.inner.st.lock().unwrap();
-                    st.transfers.going_mut().for_each(Transfer::agrees_anew);
+                let peers: BTreeSet<PeerId> = {
+                    let st = node.inner.st.lock().unwrap();
                     for s in st.sessions.values().flatten() {
                         s.ctl.send(node.hello());
                     }
-                    st.sessions.keys().copied().collect()
+                    st.transfers.going().map(|t| t.rec.peer).collect()
                 };
                 peers.into_iter().for_each(|p| node.agree_anew(p));
                 node.hand_over_owed();
@@ -581,34 +587,36 @@ impl Node {
 
     /// What either side can do is different now, or just became known.
     pub(super) fn agree_anew(&self, peer: PeerId) {
-        let mut waits = Vec::new();
-        {
-            let mut st = self.inner.st.lock().unwrap();
-            let there = st.knows(&peer);
-            let its = |t: &&mut Transfer| t.rec.peer == peer && t.is_open();
-            for t in st.transfers.going_mut().filter(its) {
-                t.agrees_anew();
-                if there {
-                    self.agree_now(t);
-                }
-                // Whoever finds out says so.
-                if t.rec.deal.mine.waits.has(Waits::MODULE) && !t.agreeing {
-                    waits.push(t.rec.id);
-                }
+        let (there, all) = {
+            let st = self.inner.st.lock().unwrap();
+            let all = st.transfers.going();
+            let all = all.filter(|t| t.rec.peer == peer && t.is_open());
+            (st.knows(&peer), all.map(|t| t.rec.id).collect::<Vec<_>>())
+        };
+        for id in all {
+            if self.deals(&id, |t| t.agrees_anew(there)) == Some(true) {
+                self.find_out(id);
             }
         }
-        for id in waits {
-            self.deals(&id, |t| t.rec.deal.wait(Waits::MODULE, false));
+    }
+
+    /// What a module wouldn't do may work by now.
+    pub(super) fn agree_once_more(&self, id: &TransferId) {
+        if self.deals(id, |t| !t.agreeing && t.agrees_anew(true)) == Some(true) {
+            self.find_out(*id);
         }
     }
 
     /// Say so before it's accepted there, or as soon as possible, if the other
     /// device lacks what it takes.
     pub(super) fn agree_now(&self, t: &mut Transfer) {
-        if !t.has_to_agree() {
-            return;
+        if t.has_to_agree() {
+            self.find_out(t.rec.id);
         }
-        let (node, id) = (self.clone(), t.rec.id);
+    }
+
+    fn find_out(&self, id: TransferId) {
+        let node = self.clone();
         tokio::spawn(async move {
             while let Some(anew) = node.with(&id, |t| t.anew) {
                 let agreed = node.chain(&id).await.map(drop);
@@ -617,21 +625,6 @@ impl Node {
                 }
             }
         });
-    }
-
-    /// What a module wouldn't do may work by now.
-    pub(super) fn agree_once_more(&self, id: &TransferId) {
-        let works = self.with(id, |t| {
-            if !t.agreeing {
-                t.agrees_anew();
-                self.agree_now(t);
-            }
-            !t.agreeing
-        });
-        if works == Some(true) {
-            // None has to: it's one of those that needn't.
-            self.deals(id, |t| t.rec.deal.wait(Waits::MODULE, false));
-        }
     }
 
     /// A piece that changers have to undo. They may take their time.
@@ -1086,6 +1079,468 @@ fn check(new: &[SourceFile], given: &[SourceFile], out: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::engine::{
+        rules::{Deal, Says},
+        whole, Step,
+    };
+    use std::{
+        future::Future,
+        mem::ManuallyDrop,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    const NAMES: [&str; 3] = ["a", "b", "c"];
+
+    /// A piece, or what someone made of one: which one it is and how long, as nobody here looks at
+    /// what's in it. So it's told apart by where it would be, and nothing is there.
+    type What = (usize, usize);
+
+    fn data((which, len): What) -> Vec<u8> {
+        unsafe { Vec::from_raw_parts(which as *mut u8, len, 0) }
+    }
+
+    fn what(data: &[u8]) -> What {
+        (data.as_ptr() as usize, data.len())
+    }
+
+    fn anything() -> What {
+        let len = kani::any_where(|len| *len <= 2 * MAX_PACKED);
+        (kani::any_where(|which| 0 < *which && *which < 1 << 20), len)
+    }
+
+    /// What one of them did to the piece, and how it is where that's undone.
+    #[derive(Clone, Copy)]
+    struct Did {
+        was: What,
+        /// If it did anything.
+        made: Option<What>,
+        gone: bool,
+        /// It's another one there, with another key, say: it makes of it what it likes.
+        other: bool,
+        fails: bool,
+    }
+
+    static mut DID: [Option<Did>; 3] = [None; 3];
+    /// The one whose name was asked for last: what goes wrong is said with it.
+    static mut NAMED: usize = 3;
+
+    fn did(n: usize) -> &'static mut Option<Did> {
+        unsafe { &mut (*std::ptr::addr_of_mut!(DID))[n] }
+    }
+
+    fn named(n: usize) {
+        unsafe { NAMED = n };
+    }
+
+    struct One(usize);
+
+    #[async_trait]
+    impl Changer for One {
+        fn name(&self) -> &str {
+            named(self.0);
+            NAMES[self.0]
+        }
+        fn does(&self) -> Does {
+            Does {
+                pack: true,
+                ..Does::default()
+            }
+        }
+        async fn pack(&self, _: &Piece, data: &[u8]) -> Result<Option<Vec<u8>>> {
+            if kani::any() {
+                return Err(Error::Closed);
+            }
+            let made = kani::any::<bool>().then(anything);
+            *did(self.0) = Some(Did {
+                was: what(data),
+                made,
+                gone: kani::any(),
+                other: kani::any(),
+                fails: kani::any(),
+            });
+            Ok(made.map(self::data))
+        }
+        // Nobody asks for these. Without them there would be more for Kani to go through.
+        fn before<'a, 'b, 'c, 'd>(
+            &'a self,
+            _: &'b About,
+            _: Vec<SourceFile>,
+            _: &'c Path,
+        ) -> BoxFuture<'d, Result<Vec<SourceFile>>>
+        where
+            'a: 'd,
+            'b: 'd,
+            'c: 'd,
+            Self: 'd,
+        {
+            unreachable!()
+        }
+        fn after<'a, 'b, 'c, 'd>(
+            &'a self,
+            _: &'b About,
+            _: Vec<PathBuf>,
+            _: &'c Path,
+        ) -> BoxFuture<'d, Result<Vec<PathBuf>>>
+        where
+            'a: 'd,
+            'b: 'd,
+            'c: 'd,
+            Self: 'd,
+        {
+            unreachable!()
+        }
+        async fn unpack(&self, _: &Piece, data: &[u8]) -> Result<Vec<u8>> {
+            let Some(did) = *did(self.0) else {
+                unreachable!("nobody asked it to change that")
+            };
+            match did {
+                _ if did.fails => Err(Error::Closed),
+                _ if !did.other && did.made == Some(what(data)) => Ok(self::data(did.was)),
+                _ => Ok(self::data(anything())),
+            }
+        }
+    }
+
+    /// Nothing anyone here waits for takes time.
+    fn now<T>(it: impl Future<Output = T>) -> T {
+        match pin!(it).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(it) => it,
+            Poll::Pending => unreachable!(),
+        }
+    }
+
+    fn text(_: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    fn piece() -> Piece {
+        Piece {
+            id: TransferId([0; 16]),
+            file: 0,
+            index: 0,
+            name: String::new(),
+        }
+    }
+
+    fn at(name: &str) -> usize {
+        usize::from(name.as_bytes()[0] - b'a')
+    }
+
+    /// The one that undoes it, if it's there.
+    fn there(name: &str) -> BoxFuture<'_, Result<Arc<dyn Changer>>> {
+        let n = at(name);
+        let gone = did(n).is_some_and(|did| did.gone);
+        let c: Arc<dyn Changer> = Arc::new(One(n));
+        std::future::ready(match gone {
+            true => {
+                named(n);
+                Err(Error::Closed)
+            }
+            false => Ok(c),
+        })
+        .boxed()
+    }
+
+    /// Whatever some do to a piece, and in whatever order they're asked: it's what it was once
+    /// that's undone. If one is gone meanwhile, is another one, or doesn't work, it says which.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::stub(std::fmt::format, text)]
+    fn what_is_changed_is_changed_back() {
+        // Which name is which doesn't matter, and one that isn't there is one that leaves it alone.
+        let chain: [Arc<dyn Changer>; 3] = [Arc::new(One(0)), Arc::new(One(1)), Arc::new(One(2))];
+        let sent = anything();
+        kani::assume(0 < sent.1 && sent.1 <= MAX_CHUNK_SIZE as usize);
+        let packed = now(pack(&chain, &piece(), data(sent), true));
+        let Ok((packed, by)) = packed else {
+            kani::cover!(true, "one couldn't change it");
+            return;
+        };
+        assert!(packed.len() <= MAX_PACKED);
+        if by.is_empty() {
+            assert!(what(&packed) == sent);
+            return;
+        }
+        let back = now(unpack(&by, &piece(), sent.1 as u32, packed, there));
+        let of = |n: usize| did(n).filter(|did| did.made.is_some());
+        let all = [of(0), of(1), of(2)];
+        let bad = |did: Option<Did>| did.is_some_and(|did| did.gone || did.other || did.fails);
+        match back {
+            Ok(back) => {
+                assert!(back.len() == sent.1);
+                let right = !all.into_iter().any(bad);
+                assert!(!right || what(&back) == sent);
+                kani::cover!(right && by.len() == 3, "three of them");
+                kani::cover!(what(&back) != sent, "one is another");
+            }
+            Err(_) => {
+                let named = of(unsafe { NAMED });
+                // Or it was given something else than what it made.
+                assert!(named.is_some());
+                assert!(bad(named) || all.into_iter().flatten().any(|did| did.other));
+                kani::cover!(named.is_some_and(|did| did.gone), "one is gone");
+            }
+        }
+    }
+
+    /// Someone finds out whether both have what it takes, or a module is told of the transfer.
+    #[derive(Clone, Copy, kani::Arbitrary)]
+    struct Asks {
+        /// When it began, and when it looked at what both can do.
+        anew: u64,
+        since: u64,
+        saw: u8,
+        /// What came of it.
+        works: bool,
+    }
+
+    /// A transfer, as far as modules go, and what goes on around it.
+    struct Agreeing {
+        t: ManuallyDrop<Transfer>,
+        /// What this device and, as it knows, the other one can do: another number each time that
+        /// changes. And whether that's what this transfer takes.
+        can: u8,
+        works: bool,
+        /// That it changed is yet to be told to the transfer.
+        news: bool,
+        /// The other device is connected and said what it can do.
+        there: bool,
+        /// With what the chain was agreed on, and with what the module was told.
+        chain: u8,
+        told: u8,
+        asks: Option<Asks>,
+        tells: Option<Asks>,
+    }
+
+    impl Agreeing {
+        /// It needn't take any, or isn't listed yet.
+        fn takes(&self) -> bool {
+            self.t.rec.listed && !self.t.rec.packs.is_empty()
+        }
+
+        fn waits(&self) -> bool {
+            self.t.rec.deal.mine.waits.has(Waits::MODULE)
+        }
+
+        /// What was found out with this is so now, or it's about to be done again.
+        fn counts(&self, saw: u8, since: u64) -> bool {
+            saw == self.can || self.news || !self.there || since < self.t.anew
+        }
+
+        fn valid(&self) -> bool {
+            let t = &self.t;
+            let sound = |asks: &Asks| {
+                asks.anew <= asks.since
+                    && asks.since <= t.anew
+                    && self.counts(asks.saw, asks.since)
+                    && (asks.saw != self.can || asks.works == self.works)
+            };
+            let known = !self.news && self.there && !t.agreeing;
+            t.is_open()
+                && t.agreeing == self.asks.is_some()
+                && self.asks.iter().chain(&self.tells).all(sound)
+                // It's only changed by what both have now.
+                && (t.chain.is_none() || self.counts(self.chain, t.anew))
+                && (t.chain.is_none() || self.chain != self.can || self.works)
+                && (!t.begun.contains(NAMES[0]) || self.counts(self.told, t.anew))
+                // If they don't, it waits and says why.
+                && (!known || !self.takes() || self.works || self.waits())
+                && (!self.waits() || t.rec.why.is_some())
+        }
+    }
+
+    /// One with anything in it. The rest of it has nothing to do with modules.
+    fn transfer() -> ManuallyDrop<Transfer> {
+        let mut t: ManuallyDrop<Transfer> = whole::anything();
+        let packs = match kani::any() {
+            true => vec![String::new()],
+            false => Vec::new(),
+        };
+        let begun = kani::any::<bool>().then(|| NAMES[0].to_string());
+        macro_rules! is {
+            ($($at:ident).+, $what:expr) => {
+                unsafe { std::ptr::addr_of_mut!(t.$($at).+).write($what) }
+            };
+        }
+        is!(rec.deal, kani::any());
+        is!(rec.listed, kani::any());
+        is!(rec.packs, packs);
+        is!(rec.why, kani::any::<bool>().then(String::new));
+        is!(looked, kani::any_where(|n| *n < 1 << 30));
+        is!(look_at, kani::any::<bool>().then(whole::now));
+        is!(looking, kani::any());
+        is!(list, None);
+        is!(folder, kani::any());
+        is!(chain, kani::any::<bool>().then(Vec::new));
+        is!(anew, kani::any());
+        is!(agreeing, kani::any());
+        is!(begun, super::super::small::HashSet::of([begun, None, None]));
+        // Neither says what only the other one can.
+        let Deal { sends, mine, .. } = t.rec.deal;
+        kani::assume(sends == (mine.says == Says::Gives));
+        // It doesn't change that often.
+        kani::assume(mine.n < 1 << 60 && t.anew < 1 << 60);
+        t
+    }
+
+    fn agreeing() -> Agreeing {
+        let it = Agreeing {
+            t: transfer(),
+            can: kani::any(),
+            works: kani::any(),
+            news: kani::any(),
+            there: kani::any(),
+            chain: kani::any(),
+            told: kani::any(),
+            asks: kani::any(),
+            tells: kani::any(),
+        };
+        kani::assume(it.valid());
+        it
+    }
+
+    /// Whatever comes, goes or fails on either side, and whenever: a transfer is only changed by
+    /// what both have now, and each module knows what the other side says now. If they don't have
+    /// what it takes, it waits and says why, or it's about to.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(std::fmt::format, text)]
+    #[kani::stub(tokio::time::Instant::now, crate::engine::whole::now)]
+    fn both_agree_on_what_is_there_now() {
+        let mut it = agreeing();
+        match kani::any() {
+            0u8 => {
+                // A module comes, goes, or says something else, here or there. Or they connect.
+                let before = it.can;
+                it.can = kani::any_where(|can| *can != before);
+                (it.works, it.there, it.news) = (kani::any(), kani::any(), true);
+                // It's another number than any before.
+                let new = |asks: &Asks| asks.saw != it.can;
+                kani::assume(it.asks.iter().chain(&it.tells).all(new));
+                kani::assume(it.chain != it.can && it.told != it.can);
+            }
+            1 => it.there = false,
+            2 => {
+                it.news = false;
+                if it.t.agrees_anew(it.there) {
+                    it.begins();
+                }
+                kani::cover!(!it.waits(), "it goes on");
+            }
+            3 => {
+                // It's tried again after a while.
+                if !it.t.agreeing && it.t.agrees_anew(true) {
+                    it.begins();
+                }
+            }
+            4 => {
+                // Its files are known now.
+                kani::assume(it.t.sends() && !it.t.rec.listed);
+                it.t.rec.listed = true;
+                it.t.rec.deal.wait(Waits::MODULE, false);
+                if it.there && it.t.has_to_agree() {
+                    it.begins();
+                }
+            }
+            5 => {
+                let Some(asks) = &mut it.asks else { return };
+                // If it's known, that's what comes of it.
+                (asks.since, asks.saw, asks.works) = match it.t.chain {
+                    Some(_) => (it.t.anew, it.chain, true),
+                    None => (it.t.anew, it.can, it.works),
+                };
+            }
+            6 => {
+                let Some(asks) = it.asks.filter(|asks| asks.works) else {
+                    return;
+                };
+                it.t.agrees_on(asks.since, &[]);
+                it.chain = asks.saw;
+                kani::cover!(it.t.chain.is_some(), "it's agreed");
+                kani::cover!(it.t.chain.is_none(), "it's too late for that");
+            }
+            7 => {
+                let Some(asks) = it.asks else { return };
+                let how = if asks.works {
+                    Ok(())
+                } else {
+                    Err(Error::Closed)
+                };
+                if it.t.is_agreed(asks.anew, how) {
+                    it.begins();
+                } else {
+                    it.asks = None;
+                }
+                kani::cover!(!it.t.agreeing && it.waits(), "one is missing");
+                kani::cover!(it.t.agreeing, "it's done again");
+            }
+            8 => it.t.lacks(Error::Closed),
+            9 => {
+                it.tells = Some(Asks {
+                    anew: it.t.anew,
+                    since: it.t.anew,
+                    saw: it.can,
+                    works: it.works,
+                });
+            }
+            _ => {
+                let Some(tells) = it.tells else { return };
+                let before = it.t.begun.contains(NAMES[0]);
+                it.t.was_told(tells.since, NAMES[0]);
+                if it.t.anew == tells.since {
+                    it.told = tells.saw;
+                }
+                kani::cover!(!before && it.t.begun.contains(NAMES[0]), "it was told");
+            }
+        }
+        assert!(it.valid());
+    }
+
+    impl Agreeing {
+        fn begins(&mut self) {
+            self.asks = Some(Asks {
+                anew: self.t.anew,
+                since: self.t.anew,
+                saw: self.can,
+                works: self.works,
+            });
+        }
+    }
+
+    /// A transfer that waits for a module is looked at again before long, on both sides, whatever
+    /// else it waits for. Then it goes on, or someone finds out whether it can.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(std::fmt::format, text)]
+    #[kani::stub(tokio::time::Instant::now, crate::engine::whole::now)]
+    fn who_waits_for_a_module_tries_again() {
+        let mut t = transfer();
+        kani::assume(t.is_open());
+        t.lacks(Error::Closed);
+        assert!(t.rec.deal.mine.waits.has(Waits::MODULE) && t.rec.why.is_some());
+        let at = t.look_at.unwrap();
+        // Unless its user paused it, or hasn't said yet that they want it.
+        kani::assume(!t.rec.deal.mine.waits.has(Waits::PAUSED) && !t.looking);
+        kani::assume(t.sends() || t.rec.deal.mine.says == Says::Takes);
+        let step = t.next_step(at);
+        match t.sends() {
+            true if t.rec.listed => {
+                assert!(matches!(step, Some(Step::Agrees)));
+                let asks = !t.agreeing && t.agrees_anew(true);
+                assert!(asks || t.agreeing || !t.rec.deal.mine.waits.has(Waits::MODULE));
+                kani::cover!(asks, "it's found out");
+                kani::cover!(!t.agreeing, "it goes on");
+            }
+            true => assert!(matches!(step, Some(Step::Lists))),
+            false => assert!(matches!(step, Some(Step::Looks))),
+        }
+    }
 }
 
 #[cfg(test)]

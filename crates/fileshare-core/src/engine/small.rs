@@ -399,7 +399,10 @@ impl<K: Ord> BTreeSet<K> {
         self.0.len()
     }
 
-    pub fn contains(&self, k: &K) -> bool {
+    pub fn contains<Q: ?Sized + Eq>(&self, k: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
         self.0.get(k).is_some()
     }
 
