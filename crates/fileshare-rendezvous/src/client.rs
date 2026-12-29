@@ -144,16 +144,6 @@ struct ClientState {
     active_nameplates: Vec<String>,
 }
 
-impl ClientState {
-    /// This channel ends. After a new connection, another one may have its
-    /// number.
-    fn forget(&mut self, chan: u32, closed: &Arc<AtomicBool>) -> Option<ChannelEntry> {
-        let same = |e: &&ChannelEntry| Arc::ptr_eq(&e.closed, closed);
-        self.links.get(chan).filter(same)?;
-        self.links.close(chan)
-    }
-}
-
 struct Inner {
     ws_url: Url,
     relay_scheme: String,
@@ -1014,7 +1004,8 @@ impl RendezvousClient {
                     let _ = data_tx.send(HubFrame::Text(json)).await;
                 }
             }
-            inner.state.lock().unwrap().forget(chan, &closed_fwd);
+            let same = |e: &ChannelEntry| Arc::ptr_eq(&e.closed, &closed_fwd);
+            inner.state.lock().unwrap().links.forget(chan, same);
             drop(held);
         });
 

@@ -128,6 +128,32 @@ impl Channels {
 }
 
 #[cfg(kani)]
+impl Channels {
+    /// With these: who opened it, to whom, and whether that one took it.
+    pub fn with(these: [Option<(End, End, bool)>; 2]) -> Self {
+        let of = |n: usize| these[n].map(|it| (n as u64 + 1, it));
+        let channel = |(id, (opener, target, active))| {
+            let unasked = None;
+            let channel = Channel {
+                opener,
+                target,
+                active,
+                unasked,
+            };
+            (id, channel)
+        };
+        let opened = |n| of(n).map(|(id, (end, ..))| (end.key(), id));
+        let taken = |n| of(n).map(|(id, (_, end, _))| (end.key(), id));
+        Self {
+            last: 2,
+            all: HashMap::of([of(0).map(channel), of(1).map(channel), None]),
+            opened: HashMap::of([opened(0), opened(1), None]),
+            taken: HashMap::of([taken(0), taken(1), None]),
+        }
+    }
+}
+
+#[cfg(kani)]
 mod proofs {
     use super::*;
 
