@@ -173,15 +173,13 @@ impl<S> Table<S> {
     /// isn't for them.
     fn is_ours(&self, client: &Client, peer: SocketAddr, now: Instant) -> bool {
         let config = &self.config;
-        let ours = [
-            client.local_ip,
-            config.relay_advertise_ip,
-            config.relay_bind_ip,
-        ];
-        let given = |a: &Allocation<S>| a.expires > now && a.address.port() == peer.port();
-        ours.contains(&peer.ip())
+        let relays = [config.relay_advertise_ip, config.relay_bind_ip].contains(&peer.ip());
+        let given = |(its, a): (&Client, &Allocation<S>)| {
+            relays && its != client && a.expires > now && a.address.port() == peer.port()
+        };
+        (relays || peer.ip() == client.local_ip)
             && (peer.port() == self.control_port
-                || !config.allow_private_peers && !self.allocations.values().any(given))
+                || !config.allow_private_peers && !self.allocations.iter().any(given))
     }
 
     /// From which socket so many bytes go where, if they may.
@@ -232,5 +230,49 @@ impl<S> Table<S> {
         let its =
             |(_, (to, expires)): &(&u16, &(SocketAddr, Instant))| *to == peer && *expires > now;
         may.then(|| a.channels.iter().find(its).map(|(channel, _)| *channel))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::turn::Credentials;
+
+    /// A server with several addresses may run something at the same port of another one.
+    #[test]
+    fn only_the_address_itself_is_another_clients() {
+        let ip = |last| IpAddr::from([9, 9, 9, last]);
+        let mut config = TurnConfig::new("test", Credentials::default(), ip(1));
+        config.relay_bind_ip = ip(3);
+        let (mut table, now) = (Table::new(config, 3479), Instant::now());
+        let client = |port| Client {
+            remote: ([8, 8, 8, 8], port).into(),
+            local_ip: ip(2),
+        };
+        for port in [5000, 6000] {
+            let new = Allocation {
+                id: Default::default(),
+                grant: 600,
+                expires: now + Duration::from_secs(600),
+                user: "a".into(),
+                account: "a".into(),
+                socket: (),
+                address: (ip(1), port).into(),
+                permissions: HashMap::new(),
+                channels: HashMap::new(),
+                quota: Bucket::default(),
+            };
+            table.insert(client(port), new);
+        }
+        let me = client(5000);
+        let all = [1, 2, 3].map(|last| (ip(last), 6000).into());
+        table.permit(&me, &all, None, now).unwrap();
+        let mut reaches = |last, port| {
+            let to = To::Peer((ip(last), port).into());
+            table.carry_out(&me, to, 1, now).is_some()
+        };
+        assert!(reaches(1, 6000) && reaches(3, 6000));
+        assert!(!reaches(2, 6000), "that's another address of the server");
+        assert!(!reaches(1, 5000) && !reaches(3, 5000), "that's its own");
     }
 }
