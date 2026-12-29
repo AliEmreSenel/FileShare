@@ -1237,7 +1237,8 @@ fn wrote(how: Option<io::Result<()>>) {
     );
     let (written, wrong) = (kind == Some(None), kind.is_none());
     let gone = kind == Some(Some(ErrorKind::NotFound));
-    let fails = !written && !wrong && !gone;
+    let late = kind == Some(Some(ErrorKind::Interrupted));
+    let fails = !written && !wrong && !gone && !late;
     kani::cover!(!written || its && now >= Stage::Here, "it's here");
     kani::cover!(!written || waits, "it was closed meanwhile");
     kani::cover!(
@@ -1255,6 +1256,7 @@ fn wrote(how: Option<io::Result<()>>) {
         "it can wait"
     );
     kani::cover!(!fails || held, "it's only this file");
+    kani::cover!(!late || waits, "it's asked for again");
     // Only what's right is ever taken for being here, and what's here stays.
     let has = get::known::is_here(&all.0.get).0;
     assert!(has == had || has && right);
@@ -1347,16 +1349,24 @@ step! { fn it_is_written() { wrote(Some(Ok(()))) } }
 step! { fn it_is_something_else() { wrote(None) } }
 step! { fn it_cannot_be_written() { wrote(Some(Err(ErrorKind::Other.into()))) } }
 step! { fn its_folder_is_not_there() { wrote(Some(Err(ErrorKind::NotFound.into()))) } }
+step! {
+    /// Something newer was written before it.
+    fn it_comes_too_late_to_be_written() { wrote(Some(Err(ErrorKind::Interrupted.into()))) }
+}
 
 /// It doesn't go on for now, when something waits to be written, or nothing does.
 fn stops(waits: bool) {
     let mut all = any();
     if waits {
-        let its = pieces::known::its(&all.0.get.pieces).map(|(piece, _)| piece);
-        let its = its.filter(|_| kani::any());
+        let known = pieces::known::its(&all.0.get.pieces).map(|(piece, _)| piece);
+        let its = known.filter(|_| kani::any());
         // It isn't being written yet.
         all.1.writes &= its.is_none();
-        line::known::waits(&mut all.0.line, write(its.unwrap_or_else(anything)));
+        let one = its.unwrap_or_else(anything);
+        // Or it's another one, or from an earlier turn: what's written already isn't taken once more.
+        let is = known.is_some_and(|known| pieces::known::is_same(&known, &one));
+        kani::assume(its.is_some() || !is);
+        line::known::waits(&mut all.0.line, write(one));
     }
     let before = stage(&all);
     all.0.nothing_waits();
@@ -1893,19 +1903,28 @@ fn any_how() -> Option<io::Result<()>> {
         0u8 => Some(Ok(())),
         1 => Some(Err(ErrorKind::Other.into())),
         2 => Some(Err(ErrorKind::NotFound.into())),
+        3 => Some(Err(ErrorKind::Interrupted.into())),
         _ => None,
     }
 }
 
+fn writes_others(how: Option<io::Result<()>>) {
+    it_stays_unknown(|all| {
+        let out = all
+            .0
+            .wrote([(write(one_listed().1), how)], kani::any(), kani::any());
+        kani::cover!(all.0.folder == Folder::There, "others are");
+        std::mem::forget(out);
+        Ok(())
+    });
+}
+
+step! { fn it_stays_unknown_if_others_are_written() { writes_others(Some(Ok(()))) } }
+step! { fn it_stays_unknown_if_others_are_wrong() { writes_others(None) } }
 step! {
-    fn it_stays_unknown_if_others_are_written() {
-        it_stays_unknown(|all| {
-            let w = write(one_listed().1);
-            let out = all.0.wrote([(w, any_how())], kani::any(), kani::any());
-            kani::cover!(all.0.folder == Folder::There, "others are");
-            std::mem::forget(out);
-            Ok(())
-        });
+    fn it_stays_unknown_if_others_cannot_be_written() {
+        let kinds = [ErrorKind::Other, ErrorKind::NotFound, ErrorKind::Interrupted];
+        writes_others(Some(Err(kinds[kani::any_where(|n: &usize| *n < 3)].into())))
     }
 }
 

@@ -137,7 +137,7 @@ state is about, and what shows that it leads to another one.
 | `asks_for`, `ask`, `rescue` | `it_is_asked_for`, `what_is_late_is_asked_for_elsewhere` |
 | `comes`, `expects`, `expects_one`, `places`, `comes_packed`, `stays_packed` | `it_comes…`, `another_sends_it`, `something_comes_packed`, `it_stays_packed` |
 | `comes_not`, `hears_without`, `they_lost`, and `nothing_comes` for `lanes`, `brings_nothing` and `gone` | `it_does_not_come`, `two_do_not_come`, `a_session_ends`, `another_…` |
-| `wrote`, `notes`, `not_written`, `is_wrong` | `it_is_written…`, `it_is_something_else`, `it_cannot_be_written`, `its_folder_is_not_there` |
+| `wrote`, `notes`, `not_written`, `is_wrong` | `it_is_written…`, `it_is_something_else`, `it_cannot_be_written`, `its_folder_is_not_there`, `it_comes_too_late_to_be_written` |
 | `starts_keeping`, `unsafe_ones`, `kept`, `lose` | `it_is_made_safe`, `it_is_safe…`, `some_of_it_is_lost…`, `it_cannot_be_made_safe`, `what_came_meanwhile_is_not_safe_yet` |
 | `give_places`, `moved`, `has_place`, `has_no_place`, `placed`, `not_saved` | `it_is_being_moved`, `it_is_moved`, `it_cannot_be_moved`, `it_cannot_be_noted_where_it_goes`, `it_gets_its_place_once_it_is_over` |
 | `looks`, `looked`, `found`, `lose_files`, `closes`, `lost_track`, `starts_over` | `it_is_looked_for…`, `it_is_looked_at`, `it_cannot_be_looked_at`, `it_starts_over`, and every step in which the list fails |

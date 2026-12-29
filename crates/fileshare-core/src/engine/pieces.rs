@@ -730,10 +730,12 @@ pub(super) mod known {
         are_same(was, new) || twin && are_same(&at_place(was, Where::Todo), new)
     }
 
-    /// If one isn't wanted any more that was being written, it's another turn after that.
+    /// If one isn't wanted any more that was being written, it's another turn after that. That's one
+    /// for each, and never are more forgotten at a time than there's memory for.
     pub fn may_turn<H: Copy>(was: &Its<H>, new: &Its<H>, (before, after): (u64, u64)) -> bool {
         let writes = |its: &Its<H>| its.is_some_and(|(_, place)| place == Where::Writing);
-        before <= after && (!writes(was) || writes(new) || before < after)
+        let later = before < after && after - before < 1 << 32;
+        later || before == after && (!writes(was) || writes(new))
     }
 
     fn turns<H: Ord + Copy>(it: &mut Pieces<H>, was: &Its<H>) {
