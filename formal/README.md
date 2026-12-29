@@ -110,6 +110,9 @@ What each does by itself:
 | --- | --- | --- |
 | Groups | From any state of the one who made the group and of a member, whatever is lost, late, or comes twice: both stay in a valid one, and know the same in the end, also after a backup of either. Nobody else can say yes for someone | `fileshare-daemon`, `groups/rules.rs` |
 | Relays | Whatever is opened, taken and closed: a channel is between the same two connections until it's closed, and what goes in at one end comes out at the other one only | `fileshare-rendezvous`, `channels.rs` |
+| Relays | What's written into a link comes out of the one it was opened with, in order and without a gap, or whoever has it hears that it ended. Whoever dials is told if it's refused. Two clients and the relay between them, with any two channels: what's on its way, and which message follows which call, is written down in the proof | `fileshare-rendezvous`, `links.rs`, `channels.rs` |
+| Relays | One that's known to be another is never taken for the one asked for. One that's wanted, used, or was just taken isn't closed for another, and what nobody uses ends. Up to three relays | `fileshare-rendezvous`, `book.rs` |
+| Relays, Bluetooth LE | However it's cut, what's read is what was sent, in order, and it only ends after all of it | `fileshare-rendezvous`, `client.rs`; `fileshare-bluetooth`, `l2cap.rs` |
 | TURN server | Whatever is asked for, and whenever: something is only carried to and from whom the client allowed, as long as it's allowed, and never to the server itself, unless private addresses are. Nobody has more than they may. Up to three clients with three permissions and channels | `fileshare-nat`, `turn/table.rs` |
 | TURN client | However many answers are lost, and however long the computer slept: what the server may have forgotten isn't used, and there's time to renew it | `fileshare-nat`, `turn/client.rs` |
 | QUIC, ICE | They share a port. What one side sends to get through a router, or to connect, gets to the part of the other that it's for, and never to another one | `fileshare-nat`, `datagram.rs` |
@@ -175,6 +178,8 @@ a pairing code. The checks don't run them.
     saved list was cut at most, not changed.
   * A folder that gets a new name gets one that nothing else has. That's tested
     (`engine/fsio.rs`).
+  * Connections and queues keep what's in them in order. A relay's number for a channel is
+    only used again, 2^31 channels later, once nothing is on its way for the last one.
   * Whatever is begun ends at some time, well or not: writing, saving, moving, and
     what a module was asked to do.
   * What's done with many files or parts one after the other is as many steps, so
