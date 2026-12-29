@@ -1035,6 +1035,53 @@ mod tests {
         assert!(happens(|| bob.with(&id, placed) == Some((3, 1))).await);
     }
 
+    /// A page of the list with a file of a byte.
+    fn page(dir: &Path, name: &str) -> Vec<u8> {
+        let mut list = List::new(dir.join(name)).unwrap();
+        let entry = Entry {
+            path: name.into(),
+            size: 1,
+            mtime: None,
+            mode: None,
+        };
+        list.push(entry).unwrap();
+        list.save().unwrap();
+        list.raw(0).unwrap().unwrap()
+    }
+
+    /// Ann offers one file, and says that her list has another page. Bob takes that file, but then more
+    /// are in the list: he said yes to none of those, so it's over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nothing_comes_that_was_not_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path()).await;
+        let from = dir.path().join("a");
+        std::fs::write(&from, "1").unwrap();
+        let sent = ann.send(bob.peer_id(), vec![from], SendOptions::default());
+        let id = sent.await.unwrap();
+        until(&bob, id, |s| *s == Status::AwaitingDecision).await;
+        let ctx = told(&ann, &bob, id, &[], 0).await;
+        ann.pause(id).unwrap();
+        let paused = |t: &mut Transfer| t.rec.deal.theirs.waits.any();
+        assert!(happens(|| bob.with(&id, paused) == Some(true)).await);
+        let asked = |t: &mut Transfer| {
+            t.pages = 2;
+            t.page_from = Some((u64::MAX, tokio::time::Instant::now()));
+        };
+        bob.with(&id, asked).unwrap();
+        let only = AcceptOptions {
+            files: Some([0..1].into_iter().collect()),
+            ..Default::default()
+        };
+        bob.accept(id, only).unwrap();
+        bob.on_list(&ctx, id, 1, page(dir.path(), "b"));
+        let its = bob.transfer(&id).unwrap();
+        let Status::Cancelled { by_local, reason } = its.status else {
+            panic!("{:?}", its.status);
+        };
+        assert!(by_local && reason.contains("more than they offered"));
+    }
+
     /// A page may come twice, or late, by another session than the last that was asked for it: the list
     /// that's shown to Bob still doesn't get longer than Ann said it is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1047,20 +1094,10 @@ mod tests {
         let id = sent.await.unwrap();
         until(&bob, id, |s| *s == Status::AwaitingDecision).await;
         let ctx = told(&ann, &bob, id, &[], 0).await;
-        let page = |name: &str| {
-            let mut list = List::new(dir.path().join(name)).unwrap();
-            let entry = Entry {
-                path: name.into(),
-                size: 1,
-                mtime: None,
-                mode: None,
-            };
-            list.push(entry).unwrap();
-            list.save().unwrap();
-            list.raw(0).unwrap().unwrap()
-        };
+        let page = |name: &str| page(dir.path(), name);
         let asked = |t: &mut Transfer| {
             t.pages = 2;
+            (t.rec.files, t.rec.bytes) = (2, 2);
             t.page_from = Some((u64::MAX, tokio::time::Instant::now()));
         };
         bob.with(&id, asked).unwrap();

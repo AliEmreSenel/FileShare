@@ -157,7 +157,8 @@ of about 64 KiB (postcard, compressed with zstd). The first one comes with the
 offer, all others when they're asked for. So there can be any number of files, and
 neither side has all of them in memory. The receiver checks that each path stays
 in the folder and can be stored on every system, and that they're in order: none
-is there twice.
+is there twice. If there are more files or bytes than the offer said, it's over:
+nobody said yes to those.
 
 **What a file is made of** is only read when the receiver asks for it, so an offer
 is there at once, whatever its size. Files are cut where their content says so

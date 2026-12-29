@@ -192,7 +192,13 @@ impl Node {
             // Once it has all of them, nothing is added.
             let its = t.rec.peer == ctx.peer && t.page_from.is_some() && !t.is_listed();
             let list = t.list.as_mut().filter(|list| its && list.pages() == page)?;
-            match list.add(&data) {
+            // The user said yes to what they were offered, and to nothing else.
+            let more = |l: &List| l.files() > t.rec.files || l.bytes() > t.rec.bytes;
+            let added = list.add(&data).and_then(|()| match more(list) {
+                true => Err(Error::protocol("it's more than they offered")),
+                false => Ok(()),
+            });
+            match added {
                 Ok(()) => {}
                 Err(Error::Io(e)) => {
                     t.page_from = None;
