@@ -157,6 +157,7 @@ pub struct RelayHealthSnapshot {
 }
 
 impl Conn for RendezvousClient {
+    type Key = PeerId;
     fn key(&self) -> Option<PeerId> {
         self.server_peer_id()
     }
