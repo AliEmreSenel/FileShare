@@ -293,7 +293,8 @@ a pairing code. The checks don't run them.
     same way each time. One that doesn't can only keep it waiting.
   * Rust's own maps and sets work.
   * What was synced is on the disk, a rename is there after a crash as a whole or not at all,
-    and a disk that lost something says so once. Nobody else writes into the folder for
+    and a disk that lost something says so once. If a whole file system was synced, so are its
+    folders. Nobody else writes into the folder for
     unfinished files. If someone deletes something there, it's only sent again.
   * Two pieces with the same BLAKE3 hash are the same, and a file that has the
     same size and time as before has the same content.
