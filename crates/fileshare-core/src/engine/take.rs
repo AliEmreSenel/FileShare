@@ -83,8 +83,8 @@ impl Transfer {
             Some(_) => {}
             None => self.pages_asked = here,
         }
-        let to = self.pages.min(here + PAGES);
-        for page in self.pages_asked.max(here)..to {
+        let (from, to) = (self.pages_asked.max(here), self.pages.min(here + PAGES));
+        for page in from..to {
             let id = self.rec.id;
             ctl.send(Msg::GetList { id, page });
         }
@@ -104,6 +104,42 @@ impl Transfer {
             .clone()
             .find(|s| self.page_from.is_none_or(|(on, _)| on == s.id));
         other.or(on)
+    }
+
+    /// A page of the list came on this session: whether that's all of them now. None if it's of no use.
+    fn hears_page(&mut self, (sess, ctl): (u64, &Ctl), page: u64, data: &[u8]) -> Option<bool> {
+        // Once it has all of them, nothing is added.
+        let its = self.page_from.is_some() && !self.is_listed();
+        let list = self.list.as_mut().filter(|_| its)?;
+        if page > list.pages() {
+            // One before it is missing: it has to come again after that.
+            self.pages_asked = self.pages_asked.min(page);
+        }
+        if page != list.pages() {
+            return None;
+        }
+        // The user said yes to what they were offered, and to nothing else.
+        let more = |l: &List| l.files() > self.rec.files || l.bytes() > self.rec.bytes;
+        let added = list.add(data).and_then(|()| match more(list) {
+            true => Err(Error::protocol("it's more than they offered")),
+            false => Ok(()),
+        });
+        match added {
+            Ok(()) => {}
+            Err(Error::Io(e)) => {
+                self.page_from = None;
+                self.lost_track(e.into());
+                return None;
+            }
+            // They can't say it another way the next time.
+            Err(e) => {
+                self.rec.deal.say(Says::Stops);
+                self.rec.why = Some(format!("Their list of files can't be used: {e}."));
+                return None;
+            }
+        }
+        self.next_pages(sess, ctl);
+        Some(self.is_listed())
     }
 
     /// All files it has are known here.
@@ -189,31 +225,8 @@ impl Node {
     /// The next page of the list came.
     pub(super) fn on_list(&self, ctx: &SessCtx, id: TransferId, page: u64, data: Vec<u8>) {
         let all = self.deals(&id, |t| {
-            // Once it has all of them, nothing is added.
-            let its = t.rec.peer == ctx.peer && t.page_from.is_some() && !t.is_listed();
-            let list = t.list.as_mut().filter(|list| its && list.pages() == page)?;
-            // The user said yes to what they were offered, and to nothing else.
-            let more = |l: &List| l.files() > t.rec.files || l.bytes() > t.rec.bytes;
-            let added = list.add(&data).and_then(|()| match more(list) {
-                true => Err(Error::protocol("it's more than they offered")),
-                false => Ok(()),
-            });
-            match added {
-                Ok(()) => {}
-                Err(Error::Io(e)) => {
-                    t.page_from = None;
-                    t.lost_track(e.into());
-                    return None;
-                }
-                // They can't say it another way the next time.
-                Err(e) => {
-                    t.rec.deal.say(Says::Stops);
-                    t.rec.why = Some(format!("Their list of files can't be used: {e}."));
-                    return None;
-                }
-            }
-            t.next_pages(ctx.sid, &ctx.ctl);
-            Some(t.is_listed())
+            let its = t.rec.peer == ctx.peer;
+            its.then(|| t.hears_page((ctx.sid, &ctx.ctl), page, &data))?
         });
         match all.flatten() {
             Some(true) => self.is_listed(id),
@@ -1852,7 +1865,11 @@ impl Transfer {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::{drives::Drives, engine::rules::Deal, store::Record};
+    use crate::{
+        drives::Drives,
+        engine::{asked::What, list::Entry, rules::Deal},
+        store::Record,
+    };
 
     /// It waits for files, and the disk with their list just fails: it's still said that it waits.
     #[test]
@@ -1873,6 +1890,59 @@ mod tests {
         t.list = Some(List::open(at.clone(), Some(1))?);
         std::fs::remove_file(at)?;
         assert!(!t.why_held().is_empty());
+        Ok(())
+    }
+
+    fn received(pages: u64) -> Transfer {
+        let deal = Deal::take(Deal::give().mine).unwrap();
+        let rec = Record::new(TransferId([1; 16]), PeerId([1; 32]), deal);
+        let mut t = Transfer::new(rec, &Drives::default());
+        (t.pages, t.rec.files, t.rec.bytes) = (pages, 99, 99);
+        t
+    }
+
+    /// Their next page couldn't be saved, or came while it was paused. By the time that all are asked
+    /// for once more, some of the others still wait to be sent, and come before it. They're of no use
+    /// then, so they have to be asked for again, or it would wait for them for ever.
+    #[test]
+    fn pages_that_come_too_early_are_asked_for_again() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut theirs = List::new(dir.path().join("theirs"))?;
+        for n in 0..20 {
+            theirs.push(Entry {
+                path: format!("{n:0200}"),
+                size: 1,
+                mtime: None,
+                mode: None,
+            })?;
+        }
+        theirs.save()?;
+        let mut t = received(theirs.pages());
+        let mut list = List::new(dir.path().join("ours"))?;
+        list.add(&theirs.raw(0)?.unwrap())?;
+        t.list = Some(list);
+        let (ctl, mut said) = Ctl::new();
+        let asked = Asked::default();
+        let mut asks = |t: &mut Transfer| {
+            t.next_pages(1, &ctl);
+            while let Ok((Msg::GetList { id, page }, _)) = said.try_recv() {
+                asked.add([(id, What::Page(page))]).unwrap();
+            }
+        };
+        let sends = || match asked.next(|_| Duration::ZERO).ok()?.what {
+            What::Page(page) => Some((page, theirs.raw(page).unwrap().unwrap())),
+            _ => None,
+        };
+        asks(&mut t);
+        let (first, data) = sends().unwrap();
+        t.nothing_comes(|_| true);
+        assert_eq!(t.hears_page((1, &ctl), first, &data), None);
+        asks(&mut t);
+        while let Some((page, data)) = sends() {
+            t.hears_page((1, &ctl), page, &data);
+            asks(&mut t);
+        }
+        assert!(theirs.pages() > PAGES && t.is_listed());
         Ok(())
     }
 }
