@@ -66,6 +66,19 @@ first, and then that they do nothing but what the proof takes for granted
 | What's asked for is asked on a connection that answers, and what's stuck goes to another one | Up to three connections of any speed, with anything on its way | `engine/paths.rs` |
 | What's asked for, or waits for a slow disk or module, is never more than there's room for. Whatever a sender sends, also unasked or longer than asked for: what's kept is never more than half as much again, and two messages of each transfer | Any sizes, and any number of transfers | `engine/line.rs` |
 
+### The disk
+
+Whenever the computer stops, and whichever of the system's calls fails. What was written is only
+taken for being there after that if it was synced, and a file's name only if its folder was.
+
+| Proven | Limits | Where |
+| --- | --- | --- |
+| A saved record is the old or the new one, and all of it | Any state of its folders | `store.rs` |
+| A file that gets its place is always in one of the two, also on its way to another disk, and only whole under its last name. What anyone else has there stays, whenever they put it there | One file at a time. A disk that can neither rename safely nor give a file two names is only looked at just before | `engine/fsio.rs`, `engine/take.rs` |
+| No two files are given the same name, nor names that differ only in capitals | Up to two others that have a name | `engine/fsio.rs` |
+| What's said to be safe is on the disk, and there by its name | One file, or two at once on one file system | `engine/staged.rs` |
+| What's received is written to its own file, where it belongs in that one, and only if it's what was sent | Up to three pieces at once, each for up to two files | `engine/line.rs`, `engine/take.rs`, `engine/staged.rs` |
+
 ## Modules
 
 Whatever a module does, or the lack of one on either side, reaches a transfer only as
@@ -141,7 +154,8 @@ a pairing code. The checks don't run them.
 * That it always finishes with modules: one can always keep a transfer waiting.
 * What the proofs above take for granted:
   * Rust's own maps and sets work.
-  * What was synced is on the disk, and nobody else writes into the folder for
+  * What was synced is on the disk, a rename is there after a crash as a whole or not at all,
+    and a disk that lost something says so once. Nobody else writes into the folder for
     unfinished files.
   * Two pieces with the same BLAKE3 hash are the same, and a file that has the
     same size and time as before has the same content.
@@ -158,9 +172,8 @@ a pairing code. The checks don't run them.
 * How the sender finds and reads what it's asked for. What's wrong with it is noticed by the
   receiver, which is proven. That it answers at all is tested.
 * How fast anything is, and that speed limits are kept: tested.
-* That what the proven parts decide is done: reading, writing, saving, moving
-  files to their place, and sending. That's tested, also with everything
-  happening at random (`engine/chaos.rs`).
+* That what the proven parts decide is done: reading, sending, and deleting what's left
+  of a transfer. That's tested, also with everything happening at random (`engine/chaos.rs`).
 * That groups are as fast as they can be, and that everybody gets all of it with
   the sender gone: the others only know what files are made of as far as the
   sender had said so.
