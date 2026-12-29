@@ -11,7 +11,6 @@
 
 use super::{
     asked::Asked,
-    change,
     deal::Transfer,
     get::{Few, Get, Got, Key},
     give::Served,
@@ -852,12 +851,19 @@ impl Node {
     /// The transfer that `peer` may speak of with this id, as one of the others who are sent the
     /// same: both have agreed to that, with the sender.
     fn shared(&self, st: &State, peer: &PeerId, id: &TransferId) -> Option<TransferId> {
-        let theirs = |t: &&Transfer| t.swarm.as_ref().is_some_and(|s| s.with.contains(peer));
-        let all = st.transfers.shared(id).filter(theirs);
+        let theirs = |t: &&Transfer| {
+            let s = t.swarm.as_ref();
+            s.is_some_and(|s| self.is_with(&s.with, &t.rec.peer, peer))
+        };
         // The sender may have done it again.
         let going = |t: &&Transfer| (t.shares(), t.rec.created_at, t.rec.id);
-        let all = all.filter(|t| self.agreed(&t.rec.peer, peer));
+        let all = st.transfers.shared(id).filter(theirs);
         all.max_by_key(going).map(|t| t.rec.id)
+    }
+
+    /// Whether `peer` is among those who `sender` sent it to, and all have agreed to that.
+    fn is_with(&self, with: &[PeerId], sender: &PeerId, peer: &PeerId) -> bool {
+        with.contains(peer) && self.agreed(sender, peer)
     }
 
     /// Which transfer `peer` means with this, and whether as one of the others.
@@ -882,7 +888,7 @@ impl Node {
     /// What one of the others may ask for.
     fn of<'a>(&self, st: &'a State, peer: &PeerId, id: &TransferId) -> Option<Of<'a>> {
         if let Some(k) = st.keeps.get(id) {
-            let may = !k.held && k.with.contains(peer) && self.agreed(&k.sender, peer);
+            let may = !k.held && self.is_with(&k.with, &k.sender, peer);
             return may.then_some(Of::Kept(k));
         }
         let t = st.transfers.get(&self.shared(st, peer, id)?)?;
@@ -894,6 +900,32 @@ impl Node {
         self.of(&self.inner.st.lock().unwrap(), peer, id).is_some()
     }
 
+    /// Where these may be, if they may have them now. None if they've had enough.
+    fn sought_by(
+        &self,
+        peer: &PeerId,
+        id: &TransferId,
+        all: Vec<At>,
+    ) -> Option<Vec<(At, Option<Places>)>> {
+        let st = self.inner.st.lock().unwrap();
+        let of = self.of(&st, peer, id);
+        if of.as_ref().is_some_and(|of| of.had_enough(peer)) {
+            return None;
+        }
+        let places = |at: At| (at, of.as_ref().and_then(|of| of.places(at)));
+        Some(all.into_iter().map(places).collect())
+    }
+
+    /// So many bytes go to one of the others, if they may still have them: of which transfer here.
+    fn gives_to(&self, peer: &PeerId, id: &TransferId, bytes: u64) -> Option<TransferId> {
+        let mut st = self.inner.st.lock().unwrap();
+        let own = self.of(&st, peer, id)?.own();
+        if bytes > 0 {
+            st.gave_to(&own, id, peer, bytes);
+        }
+        Some(own)
+    }
+
     /// The piece one of the others asked for, and maybe more with it.
     pub(super) fn passes_on(
         &self,
@@ -902,61 +934,31 @@ impl Node {
         first: At,
         asked: &Asked,
     ) -> Served {
-        let mut out = Served::default();
         let mut all = vec![first];
         all.extend(self.together(&peer, &id, first, asked));
-        let all: Vec<(At, Option<Places>)> = {
-            let st = self.inner.st.lock().unwrap();
-            let of = self.of(&st, &peer, &id);
-            if of.as_ref().is_some_and(|of| of.had_enough(&peer)) {
-                // Not even that's said: they'd only ask again.
-                return out;
-            }
-            let places = |at: At| (at, of.as_ref().and_then(|of| of.places(at)));
-            all.into_iter().map(places).collect()
+        let Some(all) = self.sought_by(&peer, &id, all) else {
+            // Not even that's said: they'd only ask again.
+            return Served::default();
         };
         let read =
             waiting(|| fsio::as_it_waits(&all, |((_, len), places)| read(places.as_ref()?, *len)));
         let bytes: usize = read.iter().flatten().map(Vec::len).sum();
-        let own = {
-            let mut st = self.inner.st.lock().unwrap();
-            // That may have ended while it was read.
-            let own = self.of(&st, &peer, &id).map(|of| of.own());
-            if let Some(own) = own.filter(|_| bytes > 0) {
-                st.gave_to(&own, &id, &peer, bytes as u64);
-            }
-            own
-        };
-        let (mut what, mut data, mut lost) = (Vec::new(), Vec::new(), Vec::new());
+        // That may have ended while it was read.
+        let own = self.gives_to(&peer, &id, bytes as u64);
+        let mut it = give::Pieces::default();
         for ((at, _), read) in all.into_iter().zip(read) {
-            match read.filter(|_| own.is_some()) {
-                Some(read) => {
-                    what.push(at);
-                    data.extend(read);
-                }
-                None => lost.push(at),
-            }
+            it.comes(at, read.filter(|_| own.is_some()));
         }
-        if !lost.is_empty() {
-            let (what, not) = (lost, Vec::new());
-            out.said.push(Msg::Without { id, what, not });
-        }
-        if what.is_empty() {
-            return out;
+        if it.what.is_empty() {
+            return it.served(id, None);
         }
         if let Some(own) = own {
             let more = self.with(&own, Transfer::more);
             self.emit_progress(own, more.flatten());
         }
-        let small = self.inner.changers.get(ZSTD);
-        let small = small.map(|_| change::smaller(&data).ok().flatten());
-        let (data, by) = match small.flatten() {
-            Some(small) => (small, vec![ZSTD.to_string()]),
-            None => (data, Vec::new()),
-        };
-        let wire = data.len() as u64;
-        out.pieces = Some((Msg::Pieces { id, what, by, data }, wire));
-        out
+        let data = std::mem::take(&mut it.data);
+        let packed = give::packed(data, self.inner.changers.get(ZSTD).is_some());
+        it.served(id, Some(packed))
     }
 
     pub(super) fn on_shares(&self, ctx: &SessCtx, id: TransferId, what: Sharing) {
@@ -1260,6 +1262,7 @@ mod proofs {
         ranges::known::{any, has_byte},
         whole::{any_one, anything, one},
     };
+    use std::cmp::PartialEq as Same;
 
     fn any_rank(_: u64, _: (u32, u32)) -> u8 {
         // It's somebody's turn in the end.
@@ -1339,6 +1342,259 @@ mod proofs {
         assert!(!was || never(&o));
         assert!(!o.broken.is_full() || !o.is_believed());
         std::mem::forget(o);
+    }
+
+    /// One that nothing is known of.
+    fn node() -> std::mem::ManuallyDrop<Node> {
+        let inner = Arc::<std::mem::MaybeUninit<Inner>>::new_uninit();
+        let policy = Arc::<std::mem::MaybeUninit<SharedPolicy>>::new_uninit();
+        let changers = Arc::<std::mem::MaybeUninit<Changers>>::new_uninit();
+        unsafe {
+            let inner: Arc<Inner> = std::mem::transmute(inner);
+            std::ptr::write(std::ptr::addr_of!(inner.policy).cast_mut().cast(), policy);
+            let its = std::ptr::addr_of!(inner.changers).cast_mut();
+            std::ptr::write(its.cast(), changers);
+            std::mem::ManuallyDrop::new(Node { inner })
+        }
+    }
+
+    /// Whether they've had enough, whether each of two can be read, and whether everybody still
+    /// agrees after that.
+    static mut CASE: (bool, [bool; 2], bool) = (false, [false; 2], false);
+
+    fn sought_by(
+        _: &Node,
+        _: &PeerId,
+        _: &TransferId,
+        all: Vec<At>,
+    ) -> Option<Vec<(At, Option<Places>)>> {
+        match unsafe { CASE.0 } {
+            true => None,
+            false => Some(vec![(all[0], Some(Vec::new())), (all[1], Some(Vec::new()))]),
+        }
+    }
+
+    fn gives_to(_: &Node, _: &PeerId, id: &TransferId, _: u64) -> Option<TransferId> {
+        unsafe { CASE.2 }.then_some(*id)
+    }
+
+    fn with_another(_: &Node, _: &PeerId, _: &TransferId, _: At, _: &Asked) -> Vec<At> {
+        vec![unsafe { BOTH[1] }]
+    }
+
+    fn reads(_: &Places, _: u32) -> Option<Vec<u8>> {
+        static mut NTH: usize = 0;
+        let nth = unsafe { std::mem::replace(&mut *std::ptr::addr_of_mut!(NTH), 1) };
+        match unsafe { CASE.1[nth] } {
+            true => Some(Vec::new()),
+            false => None,
+        }
+    }
+
+    fn at_once<R>(what: impl FnOnce() -> R) -> R {
+        what()
+    }
+
+    fn one_by_one<T: Sync, R: Send>(all: &[T], it: impl Fn(&T) -> R + Sync) -> Vec<R> {
+        all.iter().map(it).collect()
+    }
+
+    fn gone<R>(_: &Node, _: &TransferId, _: impl FnOnce(&mut Transfer) -> R) -> Option<R> {
+        None
+    }
+
+    fn unseen(_: &Node, _: TransferId, _: Option<(u64, u64)>) {}
+
+    /// The two that were asked for, how many of them came to what goes out, and whether that does.
+    static mut BOTH: [At; 2] = [(0, 0); 2];
+    static mut CAME: usize = 0;
+    static mut GOES: Option<bool> = None;
+
+    /// In place of [`give::Pieces::comes`] and [`give::Pieces::served`], which are proven there.
+    fn comes(it: &mut give::Pieces, at: At, read: Option<Vec<u8>>) {
+        let (_, there, agree) = unsafe { CASE };
+        let n = unsafe { CAME };
+        assert!(at == unsafe { BOTH[n] } && read.is_some() == (agree && there[n]));
+        if read.is_some() {
+            it.what.push(at);
+        }
+        unsafe { CAME += 1 };
+    }
+
+    fn served(it: give::Pieces, _: TransferId, packed: Option<(Vec<u8>, Vec<String>)>) -> Served {
+        assert!(packed.is_some() != it.what.is_empty());
+        unsafe { GOES = Some(packed.is_some()) };
+        std::mem::forget((it, packed));
+        Served::default()
+    }
+
+    fn is_passed_on(enough: bool, comes: [bool; 2], agree: bool) {
+        unsafe { CASE = (enough, comes, agree) };
+        let node = node();
+        unsafe { BOTH = [(kani::any(), 1), (kani::any(), 1)] };
+        let asked = std::mem::ManuallyDrop::new(Asked::default());
+        let (id, first) = (TransferId([0; 16]), unsafe { BOTH[0] });
+        let out = node.passes_on(PeerId([0; 32]), id, first, &asked);
+        assert!(out.said.is_empty() && out.pieces.is_none());
+        std::mem::forget(out);
+        let some = agree && (comes[0] || comes[1]);
+        assert!(unsafe { GOES } == (!enough).then_some(some));
+        assert!(unsafe { CAME } == if enough { 0 } else { 2 });
+        kani::cover!(true, "it can get this far");
+    }
+
+    macro_rules! passed_on {
+        ($($name:ident: $enough:expr, $comes:expr, $agree:expr;)*) => {
+            $(crate::engine::crash::kept! {
+                /// Nothing goes out unless everybody still agrees after it was read, and whatever
+                /// doesn't is said not to. But who has had it several times isn't told anything.
+                #[kani::unwind(4)]
+                #[kani::stub(Node::sought_by, sought_by)]
+                #[kani::stub(Node::gives_to, gives_to)]
+                #[kani::stub(Node::together, with_another)]
+                #[kani::stub(Node::with, gone)]
+                #[kani::stub(Node::emit_progress, unseen)]
+                #[kani::stub(Changers::get, none_changes)]
+                #[kani::stub(give::packed, as_it_is)]
+                #[kani::stub(give::Pieces::comes, comes)]
+                #[kani::stub(give::Pieces::served, served)]
+                #[kani::stub(read, reads)]
+                #[kani::stub(fsio::as_it_waits, one_by_one)]
+                #[kani::stub(crate::engine::waiting, at_once)]
+                fn $name() {
+                    is_passed_on($enough, $comes, $agree);
+                }
+            })*
+        };
+    }
+
+    passed_on! {
+        what_is_here_goes_to_who_belongs: false, [true, true], true;
+        what_was_read_stays_if_they_do_not_belong_any_more: false, [true, true], false;
+        what_is_not_here_is_said_not_to_be: false, [false, true], true;
+        who_had_enough_is_told_nothing: true, [true, true], true;
+    }
+
+    /// This device, and who was asked about last: whether all of them have agreed.
+    static mut ME: PeerId = PeerId([0; 32]);
+    static mut ABOUT: Option<[PeerId; 3]> = None;
+
+    fn me(_: &Node) -> PeerId {
+        unsafe { ME }
+    }
+
+    fn have_agreed(_: &SharedPolicy, all: &[&PeerId]) -> bool {
+        unsafe { ABOUT = Some([*all[0], *all[1], *all[2]]) };
+        kani::any()
+    }
+
+    fn is_who(a: &PeerId, b: &PeerId) -> bool {
+        let [a, b] = [a, b].map(|it| unsafe { std::mem::transmute::<_, [u128; 2]>(it.0) });
+        a[0] == b[0] && a[1] == b[1]
+    }
+
+    crate::engine::crash::kept! {
+        /// One of the others is somebody else who the same sender sent it to, and all three have
+        /// agreed.
+        #[kani::unwind(4)]
+        #[kani::stub(Node::peer_id, me)]
+        #[kani::stub(SharedPolicy::share, have_agreed)]
+        #[kani::stub(<PeerId as Same>::eq, is_who)]
+        fn who_belongs_was_sent_it_too() {
+            let (sender, peer, with): (PeerId, PeerId, [PeerId; 2]) = kani::any();
+            unsafe { ME = kani::any() };
+            let node = node();
+            if !node.is_with(&with, &sender, &peer) {
+                return kani::cover!(unsafe { ABOUT.is_some() }, "somebody didn't agree");
+            }
+            assert!((peer == with[0] || peer == with[1]) && peer != me(&node));
+            let about = unsafe { ABOUT }.unwrap();
+            assert!(about[0] == me(&node) && about[1] == sender && about[2] == peer);
+            kani::cover!(true, "they all have");
+        }
+    }
+
+    fn as_it_is(data: Vec<u8>, _: bool) -> (Vec<u8>, Vec<String>) {
+        (data, Vec::new())
+    }
+
+    fn none_changes(_: &Changers, _: &str) -> Option<Arc<dyn crate::engine::change::Changer>> {
+        None
+    }
+
+    /// Where a file is that has its place.
+    fn in_its_place(_: &Path, _: &Got, _: &crate::engine::list::Listed) -> Option<PathBuf> {
+        kani::any::<bool>().then(PathBuf::new)
+    }
+
+    fn staging(_: &Transfer) -> Option<PathBuf> {
+        kani::any::<bool>().then(PathBuf::new)
+    }
+
+    fn join<P: AsRef<Path>>(_: &Path, _: P) -> PathBuf {
+        PathBuf::new()
+    }
+
+    fn check_places(of: Of<'_>, has: bool, placed: bool) {
+        let at: At = (one().byte, kani::any_where(|len| *len > 0));
+        let Some(places) = of.places(at) else {
+            return kani::cover!(has, "it can't be found");
+        };
+        let places = std::mem::ManuallyDrop::new(places);
+        let end = u128::from(at.0) + u128::from(at.1);
+        assert!(has && end <= one().bytes.end.into());
+        for n in 0..places.len() {
+            let (_, from, is) = &places[n];
+            assert!(*from == at.0 - one().bytes.start && is.is_some() == placed);
+        }
+        kani::cover!(placed, "it has its place");
+    }
+
+    macro_rules! places {
+        ($($(#[$about:meta])* fn $name:ident() $what:block)*) => {$(crate::engine::crash::kept! {
+            $(#[$about])*
+            #[kani::unwind(4)]
+            #[kani::stub(Ranges::has, crate::engine::ranges::known::has)]
+            #[kani::stub(Ranges::has_all, crate::engine::ranges::known::has_all)]
+            #[kani::stub(List::at, crate::engine::list::known::at)]
+            #[kani::stub(place_of, in_its_place)]
+            #[kani::stub(Transfer::staging_dir, staging)]
+            #[kani::stub(std::path::Path::join, join)]
+            fn $name() $what
+        })*};
+    }
+
+    places! {
+        /// What's kept for the others: only what's here is looked for, in one file and where it is in
+        /// that, and that file has to be what was received.
+        fn only_what_is_kept_is_passed_on() {
+            any_one();
+            let mut k = std::mem::ManuallyDrop::new(anything::<Keeps>());
+            unsafe {
+                std::ptr::write(&mut k.has, any());
+                std::ptr::write(&mut k.got.placed, any());
+                std::ptr::write(&mut k.dest, PathBuf::new());
+                std::ptr::write(&mut k.list, crate::engine::list::known::any());
+            }
+            let placed = crate::engine::ranges::known::has_file(&k.got.placed);
+            check_places(Of::Kept(&k), has_byte(&k.has), placed);
+        }
+
+        /// The same of what's still on its way: only what's checked and written.
+        fn only_what_is_here_is_passed_on() {
+            any_one();
+            let mut t = std::mem::ManuallyDrop::new(anything::<Transfer>());
+            unsafe {
+                std::ptr::write(&mut t.get.here, any());
+                std::ptr::write(&mut t.get.got.placed, any());
+                std::ptr::write(&mut t.get.got.moving, Default::default());
+                std::ptr::write(&mut t.rec.dest, Some(PathBuf::new()));
+                std::ptr::write(&mut t.list, Some(crate::engine::list::known::any()));
+            }
+            let placed = crate::engine::ranges::known::has_file(&t.get.got.placed);
+            check_places(Of::Going(&t), has_byte(&t.get.here), placed);
+            kani::cover!(!placed, "it's on its way there");
+        }
     }
 }
 
@@ -1554,8 +1810,10 @@ mod tests {
         list.push(walk::entry("file".into(), &file)).unwrap();
         list.save().unwrap();
         let id = TransferId([7; 16]);
+        let mut first = Ranges::default();
+        first.insert(0..1);
         let got = Got {
-            placed: [0..1].into_iter().collect(),
+            placed: first.clone(),
             ..Got::default()
         };
         let keeps = Keeps {
@@ -1565,7 +1823,7 @@ mod tests {
             list,
             got,
             dest: at("got"),
-            has: [0..1].into_iter().collect(),
+            has: first,
             others: HashSet::new(),
             given: HashMap::new(),
             until: Instant::now() + KEEP,
