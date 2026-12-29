@@ -960,6 +960,9 @@ mod tests {
             probe_ack: Arc::default(),
         };
         ann.on_get(&over, id, waits().unwrap()).unwrap();
+        // Of a page that there isn't nothing would ever come.
+        ann.on_get_list(&over, id, 0).unwrap();
+        assert!(ann.on_get_list(&over, id, 1).is_err());
         ann.set_rate_limits(limit(None));
         until(&bob, id, |s| *s == Status::Completed).await;
     }

@@ -610,9 +610,13 @@ impl Node {
     }
 
     pub(super) fn on_get_list(&self, ctx: &SessCtx, id: TransferId, page: u64) -> Result<()> {
-        match self.gives(ctx, &id) {
-            Some(_) => ctx.asked.add([(id, What::Page(page))]),
-            None => Ok(()),
+        if self.gives(ctx, &id).is_none() {
+            return Ok(());
+        }
+        let there = |t: &mut Transfer| Some(page < t.list.as_ref()?.pages());
+        match self.with(&id, there).flatten() {
+            Some(false) => Err(Error::protocol("no such page")),
+            _ => ctx.asked.add([(id, What::Page(page))]),
         }
     }
 
