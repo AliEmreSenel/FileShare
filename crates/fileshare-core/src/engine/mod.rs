@@ -2352,7 +2352,11 @@ impl Node {
             info: info.clone(),
             suite: suite.to_string(),
         });
-        ctl_tx.send(self.hello());
+        {
+            // One that says something newer comes after it.
+            let _st = self.inner.st.lock().unwrap();
+            ctl_tx.send(self.hello());
+        }
         ctl_tx.send(Msg::Profile {
             name: self.display_name(),
         });
