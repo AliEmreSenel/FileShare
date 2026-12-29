@@ -287,6 +287,10 @@ impl AsyncWrite for Channel {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        // An empty packet would read as the end.
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let data = &data[..data.len().min(self.send_mtu)];
         poll_send(&self.fd, cx, data)
     }
@@ -328,5 +332,25 @@ mod tests {
         let got = std::future::poll_fn(|cx| poll_recv(&fd, cx, &mut buf));
         let got = tokio::time::timeout(std::time::Duration::from_secs(2), got).await;
         assert_eq!(got.expect("it never ended").unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn writing_nothing_ends_nothing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (a, b) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let [mut a, mut b] = [a, b].map(|socket| {
+            socket.set_nonblocking(true).unwrap();
+            Channel {
+                fd: register(socket.into()).unwrap(),
+                send_mtu: 23,
+                packet: Vec::new(),
+                read: 0,
+            }
+        });
+        assert_eq!(a.write(b"").await.unwrap(), 0);
+        a.write_all(b"hello").await.unwrap();
+        let mut got = [0; 5];
+        b.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
     }
 }
