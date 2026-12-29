@@ -27,15 +27,23 @@ struct Old {
 }
 
 #[derive(Deserialize)]
-struct Signed {
+pub(crate) struct Signed {
     bytes: Vec<u8>,
     _sig: Vec<u8>,
+}
+
+impl Signed {
+    /// Which transfer it is, and how many files it has.
+    pub(crate) fn about(&self) -> Option<(TransferId, u64)> {
+        let (of, _) = postcard::take_from_bytes::<Manifest>(&self.bytes).ok()?;
+        Some((of.id, of.files.len() as u64))
+    }
 }
 
 #[derive(Deserialize)]
 struct Manifest {
     _version: u16,
-    _id: TransferId,
+    id: TransferId,
     _sender: PeerId,
     _recipient: Option<PeerId>,
     _created_at: u64,

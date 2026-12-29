@@ -516,6 +516,7 @@ impl Node {
             listing,
             unheard: t.is_unheard(),
             refused: st.refused.get(&rec.peer).filter(|_| t.is_open()).cloned(),
+            version: st.version_of(&rec.peer).filter(|_| t.is_open()),
             shared: t.sent_together(),
         })
     }

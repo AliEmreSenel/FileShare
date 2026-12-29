@@ -217,7 +217,8 @@ fn spawn_event_stream(
         };
 
         // Groups whose question may still be on screen.
-        let mut news = fileshare_daemon::notify::News::default();
+        use fileshare_daemon::notify::{News, Note};
+        let mut news = News::default();
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let mut tray_says = String::new();
         // What was there before this heard of anything.
@@ -253,7 +254,7 @@ fn spawn_event_stream(
                             news.removed(id);
                             service.prune_picked().await;
                         }
-                        _ => {}
+                        other => note = Note::about_someone(other),
                     }
                     for id in news.settled() {
                         offer_notice::clear(&app, &id);

@@ -56,5 +56,7 @@ pub mod wire;
 pub use error::{Error, Result};
 pub use id::{Identity, PeerId, Purpose};
 
-/// Protocol version spoken on the wire. Bumped on incompatible changes.
+/// What's spoken on the wire. A change that others don't understand needs a new number.
 pub const PROTOCOL_VERSION: u16 = 5;
+/// The oldest one that's still understood: with a device that has any since, all works.
+pub const PROTOCOL_OLDEST: u16 = 5;

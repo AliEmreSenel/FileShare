@@ -19,7 +19,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-mod old;
+pub(crate) mod old;
 
 pub fn now_secs() -> u64 {
     SystemTime::now()

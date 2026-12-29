@@ -1468,7 +1468,8 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
                 let mapped: Vec<_> = list.iter().map(peer_entry_to_json).collect();
                 print_json(&mapped)?;
             } else {
-                print!("{}", format_peers(&list));
+                let versions = b.status().await.map_err(|e| e.to_string())?.versions;
+                print!("{}", format_peers(&list, &versions));
             }
             Ok(())
         }
@@ -1804,6 +1805,8 @@ async fn handle_receive(
                 Some(Event::OfferReceived { transfer } | Event::TransferUpdated { transfer }) => {
                     known = vec![transfer];
                 }
+                // Such as that someone would send something, but has another version.
+                Some(Event::Warning { message, .. }) if !json => eprintln!("{message}"),
                 Some(Event::CodeUsed { nameplate, peer })
                     if code.as_ref().is_some_and(|c| c.starts_with(&nameplate)) =>
                 {
@@ -2461,6 +2464,7 @@ mod tests {
         let t = TransferSummary {
             unheard: false,
             refused: None,
+            version: None,
             stranger: false,
             shared: None,
             as_of: 0,

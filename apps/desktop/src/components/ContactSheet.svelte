@@ -9,7 +9,7 @@
   import SafetyWords from './SafetyWords.svelte';
   import Toggle from './Toggle.svelte';
   import { api, baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
-  import { formatLimit, LIMIT_PRESETS } from '../lib/format';
+  import { formatLimit, LIMIT_PRESETS, versionText } from '../lib/format';
   import { hasSeveral, nameOf, networks, wayLabel } from '../lib/people';
   import type { Person, RateLimits } from '../lib/types';
 
@@ -139,6 +139,10 @@
       <Icon name="send" size={18} /> Send files
     </button>
   </div>
+
+  {#each devices.filter((d) => d.version) as d (d.way)}
+    <p class="small-note">{ways.length > 1 ? `${wayLabel(d, ways)}: ` : ''}{versionText(d.version!)}</p>
+  {/each}
 
   {#each devices as d (d.way)}
     <SafetyWords

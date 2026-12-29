@@ -6,7 +6,7 @@ use fileshare_core::{
     crypto::{self, noise, HandshakeParams, SecureChannel},
     transport::{Address, Transport},
     wire::{At, Msg, Sharing},
-    Result, PROTOCOL_VERSION,
+    Result, PROTOCOL_OLDEST, PROTOCOL_VERSION,
 };
 use std::ops::Range;
 
@@ -131,6 +131,7 @@ async fn connect(plug: &Plug, me: &Identity, g: &Group, to: usize) -> Result<Sec
         version: PROTOCOL_VERSION,
         agent: "liar".into(),
         features: Vec::new(),
+        oldest: PROTOCOL_OLDEST,
     };
     ch.tx.send(&hello.encode()?).await?;
     Ok(ch)

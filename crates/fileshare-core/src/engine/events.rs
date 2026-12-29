@@ -1,5 +1,6 @@
 //! Events and summaries exposed to UIs (GUI, TUI, CLI, daemon IPC).
 
+use super::apart::Version;
 use crate::{
     id::PeerId, manifest::TransferId, store::FilePriority, transport::LinkInfo, wire::Role,
 };
@@ -202,6 +203,9 @@ pub struct TransferSummary {
     /// pass, for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// The other device's version of FileShare is too different: it waits until one is updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<Version>,
     /// It's sent to several at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<Shared>,

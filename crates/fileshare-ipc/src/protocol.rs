@@ -1,14 +1,14 @@
 //! JSON-RPC 2.0 wire types and method request/response payloads matching `docs/IPC.md`.
 
 use fileshare_core::{
-    engine::{Event, Ranges},
+    engine::{Event, Ranges, Version},
     id::PeerId,
     manifest::{without_mark, Share, TransferId},
     store::{path, FilePriority, PeerEntry, RateLimits},
     transport::Address,
 };
 use serde::{Deserialize, Deserializer, Serialize};
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 pub const JSONRPC_VERSION: &str = "2.0";
 
@@ -202,6 +202,9 @@ pub struct StatusResult {
     /// Devices it's connected to.
     #[serde(default)]
     pub connected: Vec<PeerId>,
+    /// Those whose version of FileShare is too different to send each other files.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub versions: HashMap<PeerId, Version>,
     /// The servers through which devices find each other, if any are used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub servers: Option<Servers>,

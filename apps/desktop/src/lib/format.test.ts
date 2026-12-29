@@ -104,6 +104,9 @@ describe('transferStatus', () => {
     const refused = { ...base, paths: [], refused: 'the relay takes a pass' };
     expect(transferStatus(refused)).toMatchObject({ label: OFFLINE, reason: refused.refused, isPaused: false });
     expect(transferStatus({ ...refused, status: { state: 'offered' } }).reason).toBe(refused.refused);
+    const older = transferStatus({ ...base, paths: [], version: 'older' });
+    expect(older).toMatchObject({ label: 'Needs an update', tone: 'warning', isTerminal: false });
+    expect(older.reason).toContain('updated there');
     expect(transferStatus({ ...base, paths: [], peer_fingerprint: 'mail://a' }).label).toBe('Active');
     expect(transferStatus({ ...base, paths: [], shared: { id: 's', others: 3, here: 1 } }).label).toBe('Active');
   });

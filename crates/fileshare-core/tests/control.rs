@@ -1253,3 +1253,100 @@ async fn who_is_blocked_has_nothing_going_after_a_restart() {
     assert!(b.node.accept(id, AcceptOptions::default()).is_err());
     assert!(done(&b.node.transfer(&took).unwrap()));
 }
+
+/// One of the two was updated to a version that speaks another protocol: they stay connected, both
+/// hear that files wait for them, and once it's the same again those are sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn other_versions_are_seen_and_what_is_sent_waits() {
+    use fileshare_core::{
+        crypto::{self, noise, HandshakeParams},
+        transport::{Address, Transport},
+        wire::Msg,
+        PROTOCOL_VERSION,
+    };
+    let (net, disc, a, mut b, src, _) = setup(&[("a", 100_000)]).await;
+    b.node.shutdown();
+    let (me, them) = (b.node.peer_id(), a.node.peer_id());
+    let mut heard = a.node.subscribe();
+    let send = |src: PathBuf| a.node.send(me, vec![src], SendOptions::default());
+    let id = send(src.clone()).await.unwrap();
+
+    let at = Address::new("mem://a").unwrap();
+    let link = net.transport("b").dial(&at).await.unwrap();
+    let to = HandshakeParams {
+        expect: Some(them),
+        pake: None,
+    };
+    let me_ = Identity::from_seed(b.seed);
+    let mut ch = crypto::connect(&noise::suites(), link, &me_, &to)
+        .await
+        .unwrap();
+    let mut hello = Msg::Hello {
+        version: PROTOCOL_VERSION + 2,
+        agent: "later".into(),
+        features: Vec::new(),
+        oldest: PROTOCOL_VERSION + 1,
+    }
+    .encode()
+    .unwrap();
+    hello.extend(b"and more than this version knows of");
+    ch.tx.send(&hello).await.unwrap();
+    for m in [
+        &[77, 7, 7][..],
+        &Msg::Waiting { files: 3 }.encode().unwrap(),
+    ] {
+        ch.tx.send(m).await.unwrap();
+    }
+    // Longer than it takes until one that says nothing is hung up on.
+    let mut waits = Vec::new();
+    let until = tokio::time::Instant::now() + Duration::from_secs(7);
+    let mut second = None;
+    while let Ok(m) = tokio::time::timeout_at(until, ch.rx.recv()).await {
+        match Msg::decode_common(&m.expect("hung up")) {
+            Some(Msg::Ping { n }) => {
+                let pong = Msg::Pong { n }.encode().unwrap();
+                ch.tx.send(&pong).await.unwrap();
+            }
+            Some(Msg::Waiting { files }) => {
+                waits.push(files);
+                if second.is_none() {
+                    second = Some(send(src.clone()).await.unwrap());
+                }
+            }
+            Some(_) => {}
+            None => panic!("something it can't understand"),
+        }
+    }
+    assert_eq!(waits, [1, 2]);
+    assert_eq!(a.node.connected(), [me]);
+    let newer = Some(fileshare_core::engine::Version::Newer);
+    assert_eq!(a.node.versions().get(&me).copied(), newer);
+    let t = a.node.transfer(&id).unwrap();
+    assert!((t.version, &t.status) == (newer, &Status::Offered), "{t:?}");
+    let mut told = Vec::new();
+    while let Ok(ev) = heard.try_recv() {
+        if let Event::Warning { message, .. } = ev {
+            told.push(message);
+        }
+    }
+    let one = |what: &str| told.iter().filter(|m| m.contains(what)).count();
+    assert_eq!(
+        one("wants to send you 3 files, but has a newer version"),
+        1,
+        "{told:?}"
+    );
+    assert_eq!((one("Your files for"), told.len()), (2, 3), "{told:?}");
+
+    // They have the same again.
+    drop(ch);
+    b.restart(&net, &disc).await;
+    for id in [id, second.unwrap()] {
+        let asked = |t: &TransferSummary| t.status == Status::AwaitingDecision;
+        wait(&b.node, id, 20, "offered", asked).await;
+        b.node.accept(id, AcceptOptions::default()).unwrap();
+        let done = |t: &TransferSummary| t.status == Status::Completed;
+        let t = wait(&a.node, id, 20, "sent", done).await;
+        assert_eq!(t.version, None);
+    }
+    assert!(a.node.versions().is_empty());
+}

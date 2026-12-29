@@ -88,6 +88,26 @@ pub struct Note {
     pub body: String,
 }
 
+impl Note {
+    /// Something to know of someone, apart from any transfer.
+    pub fn about_someone(event: &Event) -> Option<Self> {
+        let Event::Warning {
+            id: None,
+            peer: Some(peer),
+            message,
+        } = event
+        else {
+            return None;
+        };
+        let (id, _) = peer.0.split_first_chunk()?;
+        Some(Self {
+            id: TransferId(*id),
+            title: "FileShare".into(),
+            body: message.clone(),
+        })
+    }
+}
+
 /// What's sent to a group is a transfer for each in it, and told as one.
 fn to_group(t: &TransferSummary) -> Option<TransferId> {
     let share = t.shared.as_ref().filter(|_| t.role == Role::Sender);
@@ -392,7 +412,7 @@ pub use linux::{run, Show};
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{
-        group_text, human_bytes, offer_text, to_group, waits_text, what, who, Groups, Rings,
+        group_text, human_bytes, offer_text, to_group, waits_text, what, who, Groups, Note, Rings,
     };
     use fileshare_core::{
         engine::{Event, Reason, Status, TransferSummary},
@@ -555,6 +575,11 @@ mod linux {
                         cards.ask(show()).await;
                     }
                     Some(Event::GroupsChanged) => cards.ask(show()).await,
+                    Some(other) if show().transfers => {
+                        if let Some(note) = Note::about_someone(&other) {
+                            cards.note(note).await;
+                        }
+                    }
                     Some(_) => {}
                     None => break,
                 },
@@ -784,6 +809,19 @@ mod linux {
                 }
                 // Shown when a notification server comes up.
                 Err(e) => tracing::debug!(%id, "cannot show a notification: {e}"),
+            }
+        }
+
+        async fn note(&mut self, Note { title, body, .. }: Note) {
+            let notice = Notice {
+                title,
+                body,
+                buttons: vec![],
+                percent: None,
+                stay: false,
+            };
+            if let Err(e) = self.show(0, None, &notice).await {
+                tracing::debug!("cannot show a notification: {e}");
             }
         }
 
@@ -1245,6 +1283,7 @@ mod tests {
         TransferSummary {
             unheard: false,
             refused: None,
+            version: None,
             stranger: false,
             shared: None,
             id: TransferId([1; 16]),

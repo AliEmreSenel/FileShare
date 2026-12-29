@@ -22,7 +22,7 @@ use crate::{
     manifest::{chunk_hash, validate_rel_path, Hash, TransferId, MAX_CHUNK_SIZE},
     store::{path::One, Record},
     wire::{At, Msg, Role},
-    Error, Result, PROTOCOL_VERSION,
+    Error, Result, PROTOCOL_OLDEST, PROTOCOL_VERSION,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -478,6 +478,7 @@ impl Node {
             version: PROTOCOL_VERSION,
             agent: self.inner.cfg.agent.clone(),
             features: self.inner.changers.features(),
+            oldest: PROTOCOL_OLDEST,
         }
     }
 

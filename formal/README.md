@@ -74,6 +74,8 @@ two honest devices, if from some time on:
 - nobody changes their mind, it was accepted, nobody has it paused, and no metered network holds it
   back;
 - files, modules and disks work and stay as they are, and whatever was begun ends;
+- their versions understand each other (if they don't, a transfer waits as if they weren't
+  connected: `engine/apart.rs`);
 - whenever one looks for the other they're connected, and each connection lasts until something that
   was asked for over it has come whole.
 

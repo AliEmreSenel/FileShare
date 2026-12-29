@@ -237,6 +237,7 @@ mod tests {
         TransferSummary {
             unheard: false,
             refused: None,
+            version: None,
             stranger: false,
             shared: None,
             id,

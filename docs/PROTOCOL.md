@@ -35,9 +35,10 @@ the reply or clears the flag then makes the handshake fail instead of
 silently downgrading it (the attack the ProVerif model in
 `formal/proverif/handshake_noise_xx.pv` found). Initiators always set it.
 
-Devices with version 0.2 have other suites. Who calls offers one of these last,
-only to find out from `Hello` that the other device is that old, and to tell the
-user. Who's called by such a device refuses it.
+Devices with version 0.2 have other suites. Who calls offers one of these last, so
+that both hear of it ([other versions](#other-versions)). Who's called by such a
+device doesn't say who it is, as such a device doesn't show whom it means to call.
+It calls those of its contacts instead that aren't connected.
 
 ## Noise suites
 
@@ -97,8 +98,33 @@ per direction, and any AEAD failure closes the session.
 ## Messages
 
 Messages are postcard-encoded `wire::Msg`. Each side begins with
-`Hello { version, agent, features }`. If the version isn't its own (5), a device
-says to its user which of the two has to be updated, and hangs up.
+`Hello { version, agent, features, oldest }`: the version of the protocol, 5 now,
+and the oldest one it still understands. If both understand the older one of the
+two, that's what they speak.
+
+### Other versions
+
+If they don't, they stay connected all the same. Both show the other one as
+online, and say which of the two has to be updated. Transfers wait for that, and
+none ends because of it. All they say to each other is what's the same in all
+versions, for ever:
+
+| | first byte | then |
+| --- | --- | --- |
+| `Hello` | 0 | `version`, `agent`, `features`, `oldest` |
+| `Ping { n }`, `Pong { n }` | 1, 2 | `n` |
+| `Profile { name }` | 3 | what I call myself |
+| `Waiting { files }` | 4 | so many files wait here for you |
+
+A later version can add something at the end of one, which others don't look at.
+They ignore everything else. For that, the preamble, and `noise5-…` as one of the
+suites, have to stay as well.
+
+Version 0.2 knows nothing of this, and hangs up on any other. It's told in its own
+words that this is version 2, and if it offers something, that this device needs a
+newer one. It shows that to its user and keeps the transfer.
+
+### The same version
 
 | message | from | |
 | --- | --- | --- |

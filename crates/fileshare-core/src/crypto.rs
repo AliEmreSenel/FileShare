@@ -311,7 +311,7 @@ pub mod noise {
     pub struct NoiseXxAesGcm;
 
     /// As version 0.2 did it, without a sign that they know whom they call. It's
-    /// only for calling such a device, to find out that it needs an update.
+    /// only for calling such a device, so that both hear of it (`engine::apart`).
     struct Older;
 
     /// What this device takes, the fastest first.
@@ -333,7 +333,7 @@ pub mod noise {
 
     pub const SUITE_CHACHA: &str = "noise5-xx-25519-chachapoly-blake2s";
     pub const SUITE_AESGCM: &str = "noise5-xx-25519-aesgcm-sha256";
-    const SUITE_OLDER: &str = "noise-xx-25519-chachapoly-blake2s";
+    pub(crate) const SUITE_OLDER: &str = "noise-xx-25519-chachapoly-blake2s";
 
     #[async_trait]
     impl SecureSuite for NoiseXx {
@@ -406,7 +406,7 @@ pub mod noise {
             _: &HandshakeParams,
             _: &[u8],
         ) -> Result<SecureChannel> {
-            Err(Error::Handshake("they have an older version".into()))
+            Err(Error::Unsupported("they have an older version".into()))
         }
     }
 

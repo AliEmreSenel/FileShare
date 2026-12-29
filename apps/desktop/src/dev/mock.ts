@@ -45,13 +45,14 @@ const empty = scenario === 'empty';
 const data: Record<string, unknown> = {
   get_status: {
     peer_id: 'me', fingerprint: 'q7x2-91af', name: 'Ali’s iPhone', listen: [], discovery: [],
-    version: '0.3.0', mode: 'embedded', download_dir: '/Users/ali/Documents', state_dir: '/x',
+    connected: ['p1', 'k3'], versions: { k3: 'older' }, version: '0.3.0', mode: 'embedded', download_dir: '/Users/ali/Documents', state_dir: '/x',
     servers: { set: 1, connected: scenario === 'alone' ? 0 : 1 }, restart: scenario === 'alone',
   },
   list_peers: empty ? [] : [
     { peer: 'p1', name: 'Maya', handle: null, verified: true, auto_accept: false, dest_dir: null, addresses: [], last_seen: now },
     { peer: 'p2', name: 'Work laptop', handle: null, verified: false, auto_accept: true, dest_dir: null, addresses: [], last_seen: now },
     { peer: 'p3', name: 'Jonas', handle: null, verified: false, auto_accept: false, dest_dir: null, addresses: [], last_seen: now },
+    { peer: 'k3', name: 'Kerem', handle: null, verified: true, auto_accept: false, dest_dir: null, addresses: [], last_seen: now },
   ],
   free_space: 12_300_000_000,
   start_at_login: false,
@@ -66,6 +67,8 @@ const data: Record<string, unknown> = {
     transfer({ id: 'a'.repeat(32), status: { state: 'awaiting_decision' }, peer: 'x4mm2k', peer_name: 'Mum’s new phone', stranger: true,
       files: [file(0, 'Look at this.zip', 91_000_000_000)] }),
     transfer({ id: '2'.repeat(32), role: 'Sender', peer: 'p2', peer_name: 'Work laptop', files: [file(0, 'Quarterly report.pdf', 12_000_000, 7_000_000)] }),
+    transfer({ id: '6'.repeat(32), role: 'Sender', status: { state: 'offered' }, version: 'older', peer: 'k3', peer_name: 'Kerem',
+      files: [file(0, 'Slides.key', 24_000_000)] }),
     transfer({ id: '5'.repeat(32), role: 'Sender', status: { state: 'offered' }, files: [file(0, 'Videos', 0)], paths: [],
       listing: { files: 4100, done: 0, without: 0 }, bytes_total: 4_200_002_000 }),
     ...[

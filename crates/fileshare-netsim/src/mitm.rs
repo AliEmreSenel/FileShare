@@ -10,7 +10,7 @@ use fileshare_core::{
     id::PeerId,
     transport::{Address, Link, Listener, Transport},
     wire::Msg,
-    Identity, PROTOCOL_VERSION,
+    Identity, PROTOCOL_OLDEST, PROTOCOL_VERSION,
 };
 use std::{
     collections::VecDeque,
@@ -332,6 +332,7 @@ pub async fn rude_session(
         version: PROTOCOL_VERSION,
         agent: "rude/1.0".into(),
         features: Vec::new(),
+        oldest: PROTOCOL_OLDEST,
     };
     ch.tx.send(&hello.encode()?).await?;
     Ok(ch)

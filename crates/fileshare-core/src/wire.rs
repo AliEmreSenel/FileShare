@@ -35,6 +35,9 @@ pub const MAX_NAME: usize = 128;
 /// A page of the list of files.
 pub const MAX_PAGE: usize = 1 << 20;
 
+/// So many of the messages are the same in all versions.
+const COMMON: u8 = 5;
+
 /// The longest message between two transports.
 const MAX_SIGNAL: usize = 64 * 1024;
 
@@ -84,11 +87,14 @@ pub struct Not {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Msg {
-    /// The first one of each side. Older versions know it too.
+    // The first five are what devices with any two versions say to each other. They stay as they
+    // are and where they are for ever, but for what's added at the end of one.
+    /// The first one of each side, with the oldest version it understands.
     Hello {
         version: u16,
         agent: String,
         features: Vec<String>,
+        oldest: u16,
     },
     Ping {
         n: u64,
@@ -100,6 +106,10 @@ pub enum Msg {
     /// public.
     Profile {
         name: Option<String>,
+    },
+    /// So many files wait here for you, as our versions are too different to send them.
+    Waiting {
+        files: u64,
     },
     /// What a transport says to the same one of the other device, to agree on a better connection
     /// than this (JSON).
@@ -243,6 +253,12 @@ impl Msg {
         Ok(m)
     }
 
+    /// What another version says, if it's one of those that never change.
+    pub fn decode_common(bytes: &[u8]) -> Option<Self> {
+        let common = bytes.first().is_some_and(|which| *which < COMMON);
+        common.then(|| Self::decode(bytes).ok())?
+    }
+
     /// Texts are for people to read. One that's too long or can't be shown as it is shouldn't cost
     /// the session, which would come back and hear the same again.
     fn fit_text(&mut self) {
@@ -342,6 +358,7 @@ mod tests {
                 version: 1,
                 agent: "x".repeat(agent),
                 features: vec!["x".repeat(each); features],
+                oldest: 1,
             };
             add(hello(256 + over, 1, 1));
             add(hello(1, 64 + over, 1));

@@ -36,6 +36,7 @@ fn sample_transfer(peer: PeerId, me: PeerId, status: Status, relayed: bool) -> T
     TransferSummary {
         unheard: false,
         refused: None,
+        version: None,
         stranger: false,
         shared: None,
         as_of: 0,
@@ -108,6 +109,7 @@ fn renders_dashboard_with_devices_transfers_speed_eta_and_paths() {
     let mut app = App::new(false, PathBuf::from("/tmp/dl"));
     app.status = Some(StatusResult {
         connected: vec![],
+        versions: Default::default(),
         servers: None,
         restart: false,
         peer_id: me,

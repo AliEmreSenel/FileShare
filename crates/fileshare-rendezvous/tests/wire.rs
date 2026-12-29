@@ -77,9 +77,10 @@ fn wire() -> Value {
         (
             "Hello",
             Msg::Hello {
-                version: 2,
-                agent: "fileshare/0.2.0".into(),
-                features: vec!["resume".into(), "pause".into()],
+                version: 5,
+                agent: "fileshare/0.3.0".into(),
+                features: vec!["pack:zstd=1".into()],
+                oldest: 5,
             },
         ),
         ("Ping", Msg::Ping { n: 42 }),
@@ -90,6 +91,7 @@ fn wire() -> Value {
                 name: Some("Alice".into()),
             },
         ),
+        ("Waiting", Msg::Waiting { files: 3 }),
         ("Signal", Msg::Signal { data: b"{}".into() }),
         (
             "Offer",

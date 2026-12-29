@@ -20,6 +20,7 @@
 
 pub mod activity;
 mod all;
+pub mod apart;
 mod asked;
 pub mod change;
 #[cfg(all(test, target_os = "linux"))]
@@ -62,6 +63,7 @@ mod volume;
 pub mod walk;
 #[cfg(kani)]
 mod whole;
+pub use apart::Version;
 pub use fsio::place;
 pub use limits::{Bucket, SharedPolicy, Trust};
 pub use ranges::Ranges;
@@ -103,7 +105,7 @@ use crate::{
     store::{FilePriority, FsStore, PeerEntry, RateLimits, Record},
     transport::{Address, Begun, Link, LinkInfo, Signals, Transport, TransportSet},
     wire::{Msg, Role},
-    Error, Identity, Result, PROTOCOL_VERSION,
+    Error, Identity, Result, PROTOCOL_OLDEST, PROTOCOL_VERSION,
 };
 use futures::{
     stream::{self, FuturesUnordered},
@@ -565,8 +567,10 @@ struct State {
     backoff: HashMap<PeerId, (Backoff, Instant)>,
     /// Why someone on the way doesn't let us through to a device.
     refused: HashMap<PeerId, String>,
-    /// Those that were told of whose version speaks another protocol.
-    others: HashSet<PeerId>,
+    /// Those whose version speaks another protocol.
+    others: HashMap<PeerId, apart::Other>,
+    /// When those were last called that may have version 0.2.
+    called_old: Option<Instant>,
     /// When to try again for more paths to a connected device.
     widen: HashMap<PeerId, (Backoff, Instant, Tried)>,
     /// How often in a row a connection to someone through each relay was of no
@@ -1040,7 +1044,7 @@ impl Node {
         };
         {
             let st = self.inner.st.lock().unwrap();
-            for s in st.sessions.values().flatten() {
+            for s in st.every_session() {
                 s.ctl.send(profile.clone());
             }
         }
@@ -1223,6 +1227,16 @@ impl Node {
         dial.tasks.push(task.abort_handle());
     }
 
+    /// Try to reach `peer`, unless they're connected or it's too soon.
+    fn dial_if_due(&self, st: &mut State, peer: PeerId) {
+        let here = !st.sessions(&peer).is_empty() || !st.apart(&peer).is_empty();
+        let now = Instant::now();
+        let due = st.backoff.get(&peer).is_none_or(|(_, at)| *at <= now);
+        if due && !here && !st.dialing.contains_key(&peer) {
+            self.dial(st, peer);
+        }
+    }
+
     /// Don't try to reach `peer` for a while, and for longer each time.
     fn put_off(&self, st: &mut State, peer: PeerId) -> Duration {
         let (base, max) = (self.inner.cfg.reconnect_base, self.inner.cfg.reconnect_max);
@@ -1295,10 +1309,8 @@ impl Node {
             let _ = self.inner.store.save_said(said);
         }
         self.inner.store.close();
-        for ss in st.sessions.values() {
-            for s in ss {
-                let _ = s.close.send(true);
-            }
+        for s in st.every_session() {
+            let _ = s.close.send(true);
         }
         // Handlers still running look transfers up and find none.
         st.transfers.clear();
@@ -1472,9 +1484,10 @@ impl Node {
         }
         let saved = self.save_peers(&mut st);
         // They say what they're called when they connect again.
-        for s in st.sessions(peer) {
+        for s in st.sessions(peer).iter().chain(st.apart(peer)) {
             let _ = s.close.send(true);
         }
+        st.others.remove(peer);
         drop(st);
         self.emit_person(*peer);
         saved.map(|()| true)
@@ -1498,7 +1511,7 @@ impl Node {
         }
         let open: Vec<_> = {
             let st = self.inner.st.lock().unwrap();
-            for s in st.sessions(&peer) {
+            for s in st.sessions(&peer).iter().chain(st.apart(&peer)) {
                 let _ = s.close.send(true);
             }
             let theirs = st.transfers.going().filter(|t| t.rec.peer == peer);
@@ -1599,7 +1612,9 @@ impl Node {
     pub fn connected(&self) -> Vec<PeerId> {
         let st = self.inner.st.lock().unwrap();
         let some = st.sessions.iter().filter(|(_, all)| !all.is_empty());
-        some.map(|(peer, _)| *peer).collect()
+        let apart = |p: &&PeerId| !st.apart(p).is_empty() && st.sessions(p).is_empty();
+        let apart = st.others.keys().filter(apart);
+        some.map(|(peer, _)| peer).chain(apart).copied().collect()
     }
 
     pub fn is_connected(&self, peer: &PeerId) -> bool {
@@ -1808,6 +1823,9 @@ impl Node {
                         let task = tokio::spawn(async move {
                             if let Err(e) = n.accept_link(link).await {
                                 tracing::debug!("inbound handshake failed: {e}");
+                                if matches!(e, Error::Unsupported(_)) {
+                                    n.old_called();
+                                }
                             }
                         });
                         begun.add(from.and_then(|a| a.ip()), task.abort_handle());
@@ -2092,7 +2110,7 @@ impl Node {
         if self.is_blocked(&peer) {
             return Err(Error::Auth("this device is blocked".into()));
         }
-        if self.is_connected(&peer) {
+        if self.is_connected(&peer) || !self.inner.st.lock().unwrap().apart(&peer).is_empty() {
             return Ok(());
         }
         let ch = self.dial_peer(peer, self.addresses_of(peer), None).await?;
@@ -2287,6 +2305,7 @@ impl Node {
             taken,
             ..
         } = ch;
+        let old = suite == apart::old::SUITE;
         let (ctl_tx, ctl_rx) = Ctl::new();
         let (data_tx, data_rx) = mpsc::channel::<Msg>(2);
         let (close_tx, close_rx) = watch::channel(false);
@@ -2400,13 +2419,14 @@ impl Node {
                     _ = ping.tick() => { n += 1; (Msg::Ping { n }, None) }
                 };
                 dues.push(due);
-                let bytes = match m.encode() {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        tracing::error!("not sent: {e}");
-                        continue;
+                let bytes = match old {
+                    true => apart::old::encode(m),
+                    false => {
+                        let failed = |e: &Error| tracing::error!("not sent: {e}");
+                        m.encode().inspect_err(failed).ok()
                     }
                 };
+                let Some(bytes) = bytes else { continue };
                 if tx.put(&bytes).await.is_err() {
                     break;
                 }
@@ -2502,10 +2522,15 @@ impl Node {
                     Some(Ok(b)) => b,
                 };
                 meter().add(Io::NetIn, bytes.len());
-                let msg = match Msg::decode(&bytes) {
-                    Ok(m) => m,
-                    Err(e) => break format!("malformed message: {e}"),
+                let msg = match () {
+                    () if old => node.old_says(&ctx, &bytes),
+                    () if ctx.feats.apart.load(Ordering::Relaxed) => Msg::decode_common(&bytes),
+                    () => match Msg::decode(&bytes) {
+                        Ok(m) => Some(m),
+                        Err(e) => break format!("malformed message: {e}"),
+                    },
                 };
+                let Some(msg) = msg else { continue };
                 if node.is_shut_down() {
                     break "shut down".to_string();
                 }
@@ -2523,6 +2548,11 @@ impl Node {
     /// `met` if they said anything on it.
     fn on_session_down(&self, peer: PeerId, sid: u64, reason: String, met: bool) {
         let mut st = self.inner.st.lock().unwrap();
+        let apart = st.apart(&peer).iter().any(|s| s.id == sid);
+        if apart && st.sessions(&peer).iter().all(|s| s.id != sid) {
+            drop(st);
+            return self.apart_is_down(peer, sid, reason);
+        }
         // Or it made room for another one.
         let mut lost = false;
         let mut over = None;
@@ -2539,7 +2569,7 @@ impl Node {
         let mut of_use = true;
         if let Some(s) = over.filter(|s| Kind::of(&s.info) == Kind::Relayed) {
             let worked = s.since.elapsed() >= LASTS || s.speed.lock().unwrap().has_worked();
-            of_use = reason != SILENCE && worked;
+            of_use = reason != SILENCE && worked || apart;
             // Most of those that go to sleep say nothing before.
             if let Some(spoilt) = st.spoilt.get_mut(&peer).filter(|_| worked) {
                 spoilt.remove(paths::relay_host(&s.info.remote));
@@ -2611,8 +2641,15 @@ impl Node {
     fn on_msg(&self, ctx: &SessCtx, msg: Msg) -> Result<()> {
         match msg {
             Msg::Hello {
-                version, features, ..
-            } => self.on_hello(ctx, version, &features)?,
+                version,
+                features,
+                oldest,
+                ..
+            } => match apart::Version::of(version, oldest) {
+                Some(theirs) => self.comes_apart(ctx, theirs)?,
+                None => self.on_hello(ctx, &features),
+            },
+            Msg::Waiting { files } => self.waits_there(ctx.peer, files),
             Msg::Signal { data } => {
                 // One nobody here knows of isn't worth the session.
                 if let Ok(what) = serde_json::from_slice(&data) {
@@ -2664,23 +2701,7 @@ impl Node {
     }
 
     /// The first word on a connection. It can come again, when what they can do changes.
-    fn on_hello(&self, ctx: &SessCtx, version: u16, features: &[String]) -> Result<()> {
-        if version != PROTOCOL_VERSION {
-            let new = {
-                let mut st = self.inner.st.lock().unwrap();
-                st.familiar().contains(&ctx.peer) && st.others.insert(ctx.peer)
-            };
-            if new {
-                let which = match version > PROTOCOL_VERSION {
-                    true => "a newer version of FileShare: update it here",
-                    false => "an older version of FileShare: it has to be updated there",
-                };
-                self.warn(ctx.peer, format!("Can't connect. They have {which}."));
-            }
-            return Err(Error::Unsupported(format!(
-                "peer speaks protocol {version}"
-            )));
-        }
+    fn on_hello(&self, ctx: &SessCtx, features: &[String]) {
         let there: HashMap<_, _> = features.iter().filter_map(|f| change::feature(f)).collect();
         let mut changers = ctx.feats.changers.lock().unwrap();
         let same = *changers == there;
@@ -2691,10 +2712,11 @@ impl Node {
             self.agree_anew(ctx.peer);
         }
         if known {
-            return Ok(());
+            return;
         }
         let mut st = self.inner.st.lock().unwrap();
-        st.others.remove(&ctx.peer);
+        // They were updated, or this one was.
+        let was_apart = st.others.remove(&ctx.peer).is_some();
         let on = st.sessions(&ctx.peer).iter().find(|s| s.id == ctx.sid);
         let on = on.filter(|s| Kind::of(&s.info) == Kind::Relayed);
         if on.is_none_or(|s| st.spoilt(&ctx.peer, &s.info.remote) < 2) {
@@ -2714,7 +2736,9 @@ impl Node {
             .heard(ctx.peer, serde_json::Value::Null, 0);
         self.inner.wake.notify_one();
         self.pump_peer(&ctx.peer);
-        Ok(())
+        if was_apart {
+            self.emit_person(ctx.peer);
+        }
     }
 
     fn on_profile(&self, ctx: &SessCtx, name: Option<String>) {
@@ -2871,13 +2895,13 @@ impl Node {
                 let carried =
                     |s: &Sess| s.speed.lock().unwrap().received() + s.taken.load(Ordering::Relaxed);
                 if passed > timeout / 2 && probe.halfway.is_none() {
-                    let all = st.sessions.values().flatten();
+                    let all = st.every_session();
                     probe.halfway = Some(all.map(|s| (s.id, carried(s))).collect());
                 }
                 if passed <= timeout {
                     w.probe = Some(probe);
                 } else if let Some(halfway) = probe.halfway {
-                    for s in st.sessions.values().flatten() {
+                    for s in st.every_session() {
                         // Bluetooth isn't on the network that changed.
                         let works = Kind::of(&s.info) == Kind::Nearby
                             || s.probe_ack.load(Ordering::Relaxed) >= PROBE_PING | probe.since_ms
@@ -2942,7 +2966,7 @@ impl Node {
             for peer in st.dialing.keys().copied().collect::<Vec<_>>() {
                 self.dial_again(&mut st, peer);
             }
-            for s in st.sessions.values().flatten() {
+            for s in st.every_session() {
                 let n = PROBE_PING | since_ms;
                 s.ctl.send(Msg::Ping { n });
             }
@@ -2967,6 +2991,7 @@ impl Node {
         let now = Instant::now();
         let mut pump = HashSet::new();
         let (mut steps, mut more) = (Vec::new(), Vec::new());
+        let apart;
         {
             let mut st = self.inner.st.lock().unwrap();
             let listing = |t: &Transfer| !t.sends() && !t.rec.listed && t.is_open();
@@ -3050,12 +3075,8 @@ impl Node {
                 .collect();
             for p in wanted {
                 let blocked = st.peers.get(&p).is_some_and(|e| e.blocked);
-                if blocked || !st.sessions(&p).is_empty() || st.dialing.contains_key(&p) {
-                    continue;
-                }
-                let due = st.backoff.get(&p).is_none_or(|(_, at)| *at <= now);
-                if due {
-                    self.dial(st, p);
+                if !blocked {
+                    self.dial_if_due(st, p);
                 }
             }
             for p in st.more_paths(self.peer_id(), now, &self.inner.cfg) {
@@ -3071,7 +3092,9 @@ impl Node {
                 st.widening.insert(p, looks.abort_handle());
             }
             st.transfers.sort();
+            apart = st.wait_apart();
         }
+        self.tell_apart(apart);
         for (id, more) in more {
             self.emit_progress(id, more);
         }
@@ -3350,6 +3373,8 @@ struct SessCtx {
 struct Feats {
     /// It came.
     hello: AtomicBool,
+    /// It was of a version that speaks another protocol.
+    apart: AtomicBool,
     /// Its modules that change pieces, and what each says.
     changers: Mutex<HashMap<String, String>>,
 }

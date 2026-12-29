@@ -478,6 +478,7 @@ impl Backend for EmbeddedBackend {
             pause_on_metered: self.node.pause_on_metered(),
             limits: self.node.rate_limits(),
             connected: self.node.connected(),
+            versions: self.node.versions(),
         })
     }
 

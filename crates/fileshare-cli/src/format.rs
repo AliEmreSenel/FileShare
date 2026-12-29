@@ -2,14 +2,15 @@
 
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{FileSummary, Ranges, Reason, Status, TransferSummary, Wait},
+    engine::{FileSummary, Ranges, Reason, Status, TransferSummary, Version, Wait},
+    id::PeerId,
     manifest::safe_join,
     store::{FilePriority, PeerEntry},
     wire::Role,
 };
 use fileshare_ipc::{Group, GroupPerson, Known, Servers, StatusResult, Way};
 use qrcode::{render::unicode, QrCode};
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -88,7 +89,9 @@ pub fn transfer_state(t: &TransferSummary) -> String {
             false => "Cancelled by the other side".to_string(),
         },
     };
-    if let Some(why) = &t.refused {
+    if let Some(version) = t.version {
+        s.push_str(&format!(" [waits: they have {}]", version.text()));
+    } else if let Some(why) = &t.refused {
         s.push_str(&format!(" [not connected: {why}]"));
     } else if t.unheard && t.listing.is_none() && !t.status.is_final() {
         s.push_str(" [they'll be asked when their device is online]");
@@ -102,8 +105,9 @@ pub fn transfer_state(t: &TransferSummary) -> String {
 /// Why it doesn't go on, unless that's only as either side paused it.
 pub fn waits_for(t: &TransferSummary) -> Option<String> {
     let wait = t.waits.iter().find(|w| w.reason != Reason::Paused);
+    let version = || Some(format!("They have {}", t.version?.text()));
     let refused = || Some(format!("Not connected: {}", t.refused.as_ref()?));
-    wait.map(wait_text).or_else(refused)
+    wait.map(wait_text).or_else(version).or_else(refused)
 }
 
 /// Why it waits, and what can be done about it here.
@@ -471,7 +475,7 @@ pub fn format_group(g: &Group) -> String {
     out
 }
 
-pub fn format_peers(peers: &[PeerEntry]) -> String {
+pub fn format_peers(peers: &[PeerEntry], versions: &HashMap<PeerId, Version>) -> String {
     if peers.is_empty() {
         return "No known peers.\n".to_string();
     }
@@ -504,6 +508,9 @@ pub fn format_peers(peers: &[PeerEntry]) -> String {
                 addrs.join(", ")
             }
         ));
+        if let Some(theirs) = p.peer.and_then(|p| versions.get(&p)) {
+            out.push_str(&format!("  has {}\n", theirs.text()));
+        }
         if let Some(ref d) = p.dest_dir {
             out.push_str(&format!("  dest: {}\n", d.display()));
         }

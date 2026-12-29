@@ -148,6 +148,8 @@ export interface TransferSummary {
   unheard?: boolean;
   /** Why the other device can't be reached, if someone on the way says so. */
   refused?: string;
+  /** Theirs is too different: it waits until one of the two is updated. */
+  version?: Version;
   shared?: Shared | null;
 }
 
@@ -195,9 +197,14 @@ export interface PeerRecord {
   addresses: string[];
 }
 
+/** Their version of FileShare, next to this one. */
+export type Version = 'older' | 'newer';
+
 export interface GuiStatus {
   /** Devices it's connected to. */
   connected: string[];
+  /** Those whose version is too different to send each other files. */
+  versions?: Record<string, Version>;
   peer_id: string;
   fingerprint: string;
   name: string | null;
@@ -435,6 +442,7 @@ export interface Person {
   online: boolean;
   verified: boolean;
   peer?: PeerEntry;
+  version?: Version;
   record?: PeerRecord;
   module?: ModulePerson & { of: Module };
   group?: Group;

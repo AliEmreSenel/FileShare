@@ -971,6 +971,7 @@ fn status_badge(t: &TransferSummary) -> (String, Color) {
         return (format!("{what}{whose}"), Color::Yellow);
     }
     let (what, color) = match &t.status {
+        _ if t.version.is_some() => ("Needs an update", Color::Yellow),
         _ if t.listing.is_some() => ("Looking for files", Color::Blue),
         Status::Offered => ("Offered", Color::Blue),
         Status::AwaitingDecision => ("Awaiting Decision", Color::Yellow),

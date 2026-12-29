@@ -1,4 +1,4 @@
-import type { TransferSummary, Wait } from './types';
+import type { TransferSummary, Version, Wait } from './types';
 import { isForeign } from './via';
 
 /** Last component of a path, for showing files by name. */
@@ -97,6 +97,11 @@ export const OFFLINE = 'Not connected';
 const them = (t: TransferSummary) => (t.peer_name ? apart(t.peer_name) : 'the other side');
 const atStart = (name: string) => name.replace(/^the/, 'The');
 
+export const versionText = (theirs: Version) =>
+  theirs === 'older'
+    ? "They have an older version of FileShare. Files can only be sent once it's updated there."
+    : "They have a newer version of FileShare. Files can only be sent once it's updated here.";
+
 /** Why it waits, and what that takes. */
 export function waiting(w: Wait, t: TransferSummary): Pick<StatusInfo, 'label' | 'tone' | 'reason'> {
   const say = (mine: string, theirs: string) => (w.mine ? mine : `${atStart(them(t))} ${theirs}`);
@@ -143,6 +148,7 @@ export function transferStatus(t: TransferSummary): StatusInfo {
   }
   if (waits.length > 0) return { isTerminal: false, isPaused: true, ...waiting(waits[0], t) };
   if (t.listing) return goes('Preparing', 'accent', lookingText(t));
+  if (t.version) return goes('Needs an update', 'warning', versionText(t.version));
   const alone = t.paths.length === 0 && !t.shared?.here && !isForeign(t);
   if (alone && t.refused) return goes(OFFLINE, 'danger', plain(t.refused));
   if (status.state === 'offered') return goes('Waiting for an answer', 'accent');

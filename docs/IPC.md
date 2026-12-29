@@ -14,7 +14,7 @@ The framing is newline-delimited JSON (JSON-RPC 2.0 shape). Requests carry an
 
 | method | params | result |
 | --- | --- | --- |
-| `status` | – | `{peer_id, fingerprint, name, listen: [addr], discovery: [name], version, folder, metered, pause_on_metered, limits}`; `folder` is where its key, contacts and transfers are |
+| `status` | – | `{peer_id, fingerprint, name, listen: [addr], discovery: [name], version, folder, metered, pause_on_metered, limits, connected: [peer], versions: {peer: "older" \| "newer"}}`; `folder` is where its key, contacts and transfers are; `versions` are those of devices with a FileShare that speaks another protocol |
 | `subscribe` | – | `true`; events stream on this connection from now on |
 | `transfers.list` | – | `[TransferSummary]`. Here and in events, `files` are only the first 100 if there are more. `counts` (`{files, done, without}`) says how many are wanted, are there by now, and don't come |
 | `transfers.get` | `{id}` | `TransferSummary` |
@@ -74,7 +74,8 @@ A file that can't be had right now says why in `waits`, and one that doesn't com
 all in `failed`. `listing` is there while the sender still looks which files there
 are. `unheard` means that nobody has been asked yet: the other device may be off.
 `refused` says why it can't be reached, if someone on the way does: a relay that takes a
-pass, for one.
+pass, for one. `version` is `older` or `newer` if theirs speaks another protocol: it waits
+until that one, or this one, is updated.
 
 `shared` is there if several were sent the same: its `id` is the same for all of
 these transfers. To the receiver it says how many `others` can pass on what they

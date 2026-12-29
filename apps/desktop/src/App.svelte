@@ -56,6 +56,7 @@
     SpeedSample,
     ToastItem,
     TransferSummary,
+    Version,
   } from './lib/types';
 
   let status: GuiStatus | null = null;
@@ -188,7 +189,7 @@
       module: { ...d, of },
     })),
   );
-  $: people = buildPeople(peers, nearby, fromModules, online, who);
+  $: people = buildPeople(peers, nearby, fromModules, online, who, status?.versions);
   $: $known = people;
 
   function buildPeople(
@@ -196,7 +197,8 @@
     nearby: PeerRecord[],
     fromModules: Person[],
     online: Set<string>,
-    who: Known[]
+    who: Known[],
+    versions: Record<string, Version> = {}
   ): Person[] {
     const near = new Set(nearby.map((r) => r.peer));
     const out = fromModules.filter((p) => p.module?.contact);
@@ -211,6 +213,7 @@
         online: !!p.peer && (online.has(p.peer) || near.has(p.peer)),
         verified: p.verified,
         peer: p,
+        version: versions[p.peer ?? ''],
       });
     }
     return together(out, who).sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
@@ -256,6 +259,7 @@
       return p.module.contact ? [detail, via].filter(Boolean).join(' · ') : detail;
     }
     if (p.kind === 'nearby') return 'Not a contact yet';
+    if (p.version) return p.version === 'older' ? 'Older version' : 'Newer version';
     return `${p.online ? 'Online' : 'Device'} · ${p.verified ? 'verified' : 'not verified'}`;
   }
   /** There's something to show about them. */
