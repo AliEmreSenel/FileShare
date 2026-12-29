@@ -19,7 +19,7 @@ const PAGE: usize = if cfg!(test) { 256 } else { 64 << 10 };
 /// The largest that's taken from someone else.
 const MOST: usize = 1 << 20;
 /// The longest tape: sums of two never overflow.
-const MOST_BYTES: u64 = 1 << 62;
+const MOST_BYTES: u64 = (1 << 60) - 1;
 /// So many pages are kept in memory.
 const KEPT: usize = 16;
 
