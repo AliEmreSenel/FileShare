@@ -60,6 +60,9 @@ first, and then that they do nothing but what the proof takes for granted
 | Proven | Limits | Where |
 | --- | --- | --- |
 | Which bytes and files are here, wanted, or left out: what's put in is in, what's taken out isn't, nothing else changes, and what comes next is the first there is | Sets with up to two separate parts, as nothing looks further than the next one | `engine/ranges.rs` |
+| The list of files stays whole: a page that someone sends is added, or nothing changes, also if the disk fails halfway, and then it's taken the next time. A saved list that was cut is noticed, and one that wasn't saved goes on after its last whole page | Pages of up to two files, saved lists of two pages | `engine/list.rs` |
+| Every file is found by its number and by any byte of it, and each begins where the one before it ends. Whenever the list can be read, it says the same | Lists of up to three pages with up to two files each, of any size | `engine/list.rs` |
+| Whatever a file is called, it's put in its folder, on every system. No two files of a list have the same place, and none is where another one has its folder, also if folders get new names | Names of up to 6 letters and paths of up to 5, of ASCII. New names of one letter | `manifest.rs`, `engine/list.rs` |
 | Every piece that's known and not here is in one state. Of those with the same content one comes, and whoever waits for it gets it too, or one of those that wait comes instead | Any state of up to two pieces, and one more | `engine/pieces.rs` |
 | Every part of a large file is asked about unless it's here, and none twice | Files of up to two parts of 16 MiB | `engine/get.rs` |
 | Wherever a file may be cut, its chunks are all of it: none is empty or too long, and only the last is shorter than the shortest | Files of 12 bytes, 4 places to cut, chunks of 2 to 5 bytes | `cdc.rs` |
@@ -168,8 +171,10 @@ a pairing code. The checks don't run them.
     unfinished files.
   * Two pieces with the same BLAKE3 hash are the same, and a file that has the
     same size and time as before has the same content.
-  * In the list of files each begins where the one before it ends, and the list
-    says the same every time it can be read. That's tested (`engine/list.rs`).
+  * What's packed into a page of the list of files is what's unpacked from it, and a
+    saved list was cut at most, not changed.
+  * A folder that gets a new name gets one that nothing else has. That's tested
+    (`engine/fsio.rs`).
   * Whatever is begun ends at some time, well or not: writing, saving, moving, and
     what a module was asked to do.
   * What's done with many files or parts one after the other is as many steps, so
