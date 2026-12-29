@@ -2264,3 +2264,224 @@ mod proofs {
         }
     }
 }
+
+/// Whatever is noted as asked for is on its way on a session that's open: for one page of the list, and
+/// two sessions at once. As it's any page, that's so for all of them.
+#[cfg(kani)]
+mod pages {
+    use super::*;
+    use crate::engine::{
+        crash::kept,
+        line, list,
+        whole::{anything, elapsed, now},
+    };
+    use std::{mem::ManuallyDrop, ptr::write};
+
+    /// The page that nothing is said of, and on which sessions an answer to that is still to come.
+    static mut PAGE: u64 = 0;
+    static mut COMES: [bool; 2] = [false; 2];
+    /// Those that are open.
+    static mut OPEN: [bool; 2] = [false; 2];
+    /// How many pages are here.
+    static mut HERE: u64 = 0;
+    /// How many were asked for just now, and how often this one was.
+    static mut SAID: (u64, u32) = (0, 0);
+
+    fn pages(_: &List) -> u64 {
+        unsafe { HERE }
+    }
+
+    /// What's proven of it: there's one more, or it's as before.
+    fn add(_: &mut List, _: &[u8]) -> Result<()> {
+        match kani::any() {
+            0u8 => {
+                unsafe { HERE += 1 };
+                Ok(())
+            }
+            1 => Err(ErrorKind::Other.into()).map_err(Error::Io),
+            _ => Err(Error::Closed),
+        }
+    }
+
+    fn how_many(_: &List) -> u64 {
+        kani::any()
+    }
+
+    fn send(_: &Ctl, m: Msg) {
+        let Msg::GetList { page, .. } = &m else {
+            unreachable!()
+        };
+        unsafe {
+            SAID.0 += 1;
+            SAID.1 += u32::from(*page == PAGE);
+        }
+        std::mem::forget(m);
+    }
+
+    fn text(_: std::fmt::Arguments<'_>) -> String {
+        String::from(".")
+    }
+
+    fn session(id: usize) -> ManuallyDrop<Sess> {
+        let mut s = ManuallyDrop::new(anything::<Sess>());
+        let hello = AtomicBool::new(true);
+        let feats = Feats {
+            hello,
+            ..anything()
+        };
+        unsafe {
+            write(&mut s.id, id as u64);
+            write(&mut s.feats, Arc::new(feats));
+        }
+        s
+    }
+
+    fn is_missing(t: &Transfer) -> bool {
+        unsafe { HERE < t.pages }
+    }
+
+    /// What's so at any time.
+    fn is_valid(t: &Transfer) -> bool {
+        let Some((on, _)) = t.page_from else {
+            return true;
+        };
+        let on = on as usize;
+        let (page, here) = unsafe { (PAGE, HERE) };
+        let asked = here <= page && page < t.pages_asked;
+        // There may be more by now: they came from who was asked before.
+        let few = t.pages_asked <= here.max(t.pages.min(here + PAGES));
+        let its = !t.sends() && t.is_open();
+        its && on < 2 && unsafe { OPEN[on] && (!asked || COMES[on]) } && few
+    }
+
+    /// Any that's received, or not.
+    fn any() -> ManuallyDrop<Transfer> {
+        let some = |n: &u64| *n < 1 << 60;
+        unsafe {
+            (PAGE, COMES, OPEN) = kani::any();
+            HERE = kani::any_where(some);
+            kani::assume((!COMES[0] || OPEN[0]) && (!COMES[1] || OPEN[1]));
+        }
+        let mut t = ManuallyDrop::new(anything::<Transfer>());
+        unsafe {
+            write(&mut t.rec.deal, kani::any());
+            write(&mut t.rec.why, None);
+            write(&mut t.folder, Folder::There);
+            write(&mut t.list, Some(list::known::any()));
+            write(&mut t.pages, kani::any_where(some));
+            write(&mut t.pages_asked, kani::any());
+            write(&mut t.regions, HashMap::new());
+            write(&mut t.inflight, line::known::asked(None));
+            write(&mut t.looked, kani::any_where(|n| *n < 1 << 30));
+            write(
+                &mut t.page_from,
+                kani::any::<bool>().then(|| (kani::any(), now())),
+            );
+        }
+        // It isn't changed that often.
+        kani::assume(is_valid(&t) && t.rec.deal.mine.n < 1 << 60);
+        t
+    }
+
+    /// What was said is on its way on this session.
+    fn is_asked(on: usize) {
+        unsafe {
+            assert!(SAID.1 <= 1, "it's asked for twice at once");
+            COMES[on] |= SAID.1 > 0;
+        }
+    }
+
+    kept! {
+        /// The loop comes by. If a page is missing, that's on its way on a session that's open, unless
+        /// there's none. And if they don't come, all are asked for on another one, if there is one.
+        #[kani::unwind(10)]
+        #[kani::stub(List::pages, pages)]
+        #[kani::stub(Ctl::send, send)]
+        #[kani::stub(Instant::now, now)]
+        #[kani::stub(Instant::elapsed, elapsed)]
+        fn the_next_page_is_asked_for() {
+            let mut t = any();
+            let all = [session(0), session(1)];
+            let open = unsafe { OPEN };
+            let all: ManuallyDrop<[Sess; 2]> = unsafe { std::mem::transmute(all) };
+            let from = usize::from(!open[0]);
+            let all = &all[from..(1 + usize::from(open[1])).max(from)];
+            let was = t.page_from.map(|(on, _)| on);
+            if let Some(s) = t.asks_pages_on(all) {
+                t.next_pages(s.id, &s.ctl);
+                is_asked(s.id as usize);
+            }
+            let said = unsafe { SAID.0 };
+            assert!(is_valid(&t));
+            let now = t.page_from.map(|(on, _)| on);
+            let can = !t.sends() && t.is_open() && is_missing(&t) && !all.is_empty();
+            let first = unsafe { PAGE == HERE };
+            if can {
+                let on = now.unwrap() as usize;
+                assert!(!first || unsafe { COMES[on] }, "nobody asks for the next page");
+            } else {
+                assert!(said == 0);
+            }
+            kani::cover!(can && was.is_none() && said > 1, "they're asked for");
+            kani::cover!(can && was == now && said == 0, "they're on their way");
+            kani::cover!(can && was == now && said == 1, "one has to come once more");
+            kani::cover!(can && was.is_some() && was != now, "they're asked for elsewhere");
+        }
+    }
+
+    kept! {
+        /// A page comes, whichever it is and on whichever session. If it's the next one there's one less
+        /// that's missing, unless the disk fails or it's of no use at all. In any case those that are
+        /// noted are on their way.
+        #[kani::unwind(10)]
+        #[kani::stub(List::pages, pages)]
+        #[kani::stub(List::add, add)]
+        #[kani::stub(List::files, how_many)]
+        #[kani::stub(List::bytes, how_many)]
+        #[kani::stub(Ctl::send, send)]
+        #[kani::stub(Instant::now, now)]
+        #[kani::stub(std::fmt::format, text)]
+        fn a_page_comes() {
+            let mut t = any();
+            let on = kani::any_where(|on| *on < 2 && unsafe { OPEN[*on] });
+            let page = kani::any();
+            let ctl = ManuallyDrop::new(anything::<Ctl>());
+            let was = unsafe { HERE };
+            let asked = t.page_from.is_some() && is_missing(&t);
+            // That may be the last time.
+            unsafe { COMES[on] &= page != PAGE };
+            let all = t.hears_page((on as u64, &ctl), page, &[]);
+            is_asked(on);
+            // If that ended it, nothing is noted any more: whoever changes it sees to that.
+            assert!(is_valid(&t) || !t.is_open());
+            let here = unsafe { HERE };
+            assert!(here == was || here == was + 1 && page == was);
+            let failed = t.folder == Folder::New && t.page_from.is_none();
+            assert!(!asked || page != was || here > was || failed || !t.is_open());
+            assert!(all.is_none_or(|all| all != is_missing(&t)));
+            kani::cover!(all == Some(false) && unsafe { SAID.0 } == 1, "the next one is asked for");
+            kani::cover!(all == Some(false) && unsafe { SAID.0 } == 0, "it was asked for elsewhere");
+            kani::cover!(all == Some(true), "that's all of them");
+            kani::cover!(asked && page > was, "it's too early");
+            kani::cover!(asked && page < was, "it's here already");
+            kani::cover!(asked && page == was && t.page_from.is_none() && t.is_open(), "the disk fails");
+            kani::cover!(asked && !t.is_open(), "it's of no use");
+        }
+    }
+
+    kept! {
+        /// A session ends, or it's paused, or nobody knows what's here: nothing is noted that was to come
+        /// on that one.
+        #[kani::unwind(4)]
+        #[kani::stub(List::pages, pages)]
+        fn no_page_is_waited_for_on_a_session_that_ended() {
+            let mut t = any();
+            let (gone, all): (usize, bool) = (kani::any_where(|on| *on < 2), kani::any());
+            t.nothing_comes(|on| all || on == gone as u64);
+            unsafe { (OPEN[gone], COMES[gone]) = (false, false) };
+            assert!(is_valid(&t) && (!all || t.page_from.is_none()));
+            kani::cover!(t.page_from.is_some(), "it's on its way on the other one");
+            kani::cover!(is_missing(&t) && t.page_from.is_none(), "it's asked for again");
+        }
+    }
+}
