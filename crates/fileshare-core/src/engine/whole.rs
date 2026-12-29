@@ -157,8 +157,8 @@ fn waited(_: &crate::drives::Drives) -> Vec<PathBuf> {
     Vec::new()
 }
 
-fn staging_dir(_: &Transfer) -> Option<PathBuf> {
-    Some(PathBuf::new())
+fn staging_dir(t: &Transfer) -> Option<PathBuf> {
+    t.rec.dest.as_ref().map(|_| PathBuf::new())
 }
 
 /// What others are doing that ends with something being said to the transfer.
@@ -318,7 +318,7 @@ fn some() -> Any {
     let mut rec = Record::new(TransferId([0; 16]), PeerId([0; 32]), kani::any());
     (rec.listed, rec.there, rec.staged) = kani::any();
     (rec.files, rec.bytes) = (one().files, one().all);
-    rec.dest = Some(PathBuf::new());
+    rec.dest = get::known::maybe(PathBuf::new);
     let t = Transfer {
         rec,
         list: Some(list::known::any()),
@@ -1301,7 +1301,7 @@ pub(super) mod disk {
     use crate::{
         drives::Drives,
         engine::{
-            get::{Fresh, Moving},
+            get::{known::maybe, Fresh, Moving},
             small::{Arc, BTreeMap, BTreeSet},
         },
         manifest::Hash,
@@ -1319,7 +1319,6 @@ pub(super) mod disk {
         pub hash: Hash,
     }
 
-    #[derive(Default)]
     pub struct Staging {
         pub over: AtomicBool,
         pub made: AtomicBool,
@@ -1345,7 +1344,7 @@ pub(super) mod disk {
         }
 
         pub fn volume(&self) -> Option<Arc<Volume>> {
-            None
+            maybe(Arc::any)
         }
 
         pub fn write(&self, _: &[u8], _: u64) -> io::Result<()> {
@@ -1394,3 +1393,16 @@ pub(super) mod disk {
         unreachable!()
     }
 }
+    /// Any there can be.
+    impl Default for Staging {
+        fn default() -> Self {
+            let [over, made, there] = kani::any::<[bool; 3]>().map(AtomicBool::new);
+            Self {
+                over,
+                made,
+                there,
+                drives: Default::default(),
+            }
+        }
+    }
+

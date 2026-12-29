@@ -765,14 +765,16 @@ pub(super) mod known {
         })
     }
 
-    /// Which set is being gone through part by part.
-    static mut WALK: Option<*const Ranges> = None;
+    /// Which sets are being gone through part by part: one, and maybe another one for each part of it.
+    static mut WALKS: [Option<*const Ranges>; 2] = [None; 2];
 
     /// Whatever is done with one part after the other, each time that's a step of its own from any
     /// state to the next: so any one part is enough.
     pub fn next(it: &Ranges, from: u64) -> Option<Range<u64>> {
-        if unsafe { WALK }.is_some_and(|was| std::ptr::eq(was, it)) {
-            unsafe { WALK = None };
+        let [a, b] = unsafe { &mut *std::ptr::addr_of_mut!(WALKS) };
+        let is = |walk: &Option<*const Ranges>| walk.is_some_and(|was| std::ptr::eq(was, it));
+        if is(a) || is(b) {
+            *if is(a) { a } else { b } = None;
             assert!(
                 from > 0,
                 "it's gone through once more, and wasn't to its end"
@@ -780,7 +782,9 @@ pub(super) mod known {
             kani::assume(may_be_next(it, from, &None));
             return None;
         }
-        unsafe { WALK = Some(it) };
+        // One that had nothing in it may still be noted there. If one is forgotten that isn't at its
+        // end, it gets more parts than one, whatever those are.
+        *if a.is_none() { a } else { b } = Some(it);
         part(it, from)
     }
 

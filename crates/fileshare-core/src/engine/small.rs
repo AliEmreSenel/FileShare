@@ -173,7 +173,7 @@ impl<K: Ord, V> BTreeMap<K, V> {
     /// In whatever order they're in here: that's more than there can be.
     pub fn iter(&self) -> Any<(&K, &V)> {
         let one = |n: usize| self.0[n].as_ref().map(|one| (&one.0, &one.1));
-        Any([one(0), one(1), one(2)], 0)
+        Any([one(0), one(1), one(2)])
     }
 
     pub fn iter_mut(&mut self) -> Any<(&K, &mut V)> {
@@ -338,7 +338,7 @@ impl<K: Ord, V> IntoIterator for BTreeMap<K, V> {
     type IntoIter = Any<(K, V)>;
     fn into_iter(self) -> Self::IntoIter {
         let [a, b, c] = self.0;
-        Any([a.map(At::take), b.map(At::take), c.map(At::take)], 0)
+        Any([a.map(At::take), b.map(At::take), c.map(At::take)])
     }
 }
 
@@ -359,7 +359,7 @@ impl<'a, K: Ord, V> IntoIterator for &'a mut BTreeMap<K, V> {
             Some((&*k, v))
         };
         let [a, b, c] = &mut self.0;
-        Any([one(a), one(b), one(c)], 0)
+        Any([one(a), one(b), one(c)])
     }
 }
 
@@ -489,21 +489,21 @@ impl<K, V> std::ops::DerefMut for HashMap<K, V> {
     }
 }
 
-/// Those that are left to go through.
+/// Those that are left to go through. Each time all are looked at: where it was the last time would be
+/// one more thing to prove for each of them.
 #[derive(Clone)]
-pub struct Any<T>([Option<T>; ROOM], usize);
+pub struct Any<T>([Option<T>; ROOM]);
 
 impl<T> Iterator for Any<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
-        while self.1 < ROOM {
-            let one = self.0[self.1].take();
-            self.1 += 1;
-            if one.is_some() {
-                return one;
+        let mut next = None;
+        for one in &mut self.0 {
+            if next.is_none() {
+                next = one.take();
             }
         }
-        None
+        next
     }
 }
 
@@ -522,7 +522,7 @@ impl<K: Ord, V> IntoIterator for HashMap<K, V> {
     type IntoIter = Any<(K, V)>;
     fn into_iter(self) -> Self::IntoIter {
         let [a, b, c] = self.0 .0;
-        Any([a.map(At::take), b.map(At::take), c.map(At::take)], 0)
+        Any([a.map(At::take), b.map(At::take), c.map(At::take)])
     }
 }
 
@@ -543,7 +543,7 @@ impl<'a, K: Ord, V> IntoIterator for &'a mut HashMap<K, V> {
             Some((&*k, v))
         };
         let [a, b, c] = &mut self.0 .0;
-        Any([one(a), one(b), one(c)], 0)
+        Any([one(a), one(b), one(c)])
     }
 }
 
@@ -625,7 +625,7 @@ impl<T> std::fmt::Debug for Arc<T> {
     }
 }
 
-/// Nothing is known of what's in it.
+/// Nothing is known of what's in it: [`Default`] gives anything, and something else each time.
 impl<T: Default> std::ops::Deref for Arc<T> {
     type Target = T;
     fn deref(&self) -> &T {
@@ -685,7 +685,7 @@ impl<T> Vec<T> {
 
     pub fn iter(&self) -> Any<&T> {
         let [a, b, c] = &self.0;
-        Any([a.as_ref(), b.as_ref(), c.as_ref()], 0)
+        Any([a.as_ref(), b.as_ref(), c.as_ref()])
     }
 
     /// The first ones, and only those.
@@ -700,7 +700,7 @@ impl<T> Vec<T> {
             }
         }
         *self = left;
-        Any(out, 0)
+        Any(out)
     }
 }
 
@@ -708,7 +708,7 @@ impl<T> IntoIterator for Vec<T> {
     type Item = T;
     type IntoIter = Any<T>;
     fn into_iter(self) -> Any<T> {
-        Any(self.0, 0)
+        Any(self.0)
     }
 }
 
