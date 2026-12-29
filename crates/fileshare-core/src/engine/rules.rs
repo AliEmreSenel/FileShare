@@ -212,14 +212,15 @@ impl Deal {
     }
 
     fn change(&mut self, new: Said) -> bool {
-        let can = self.end().is_none() && new.says.sends(self.sends) && self.mine.n < u64::MAX;
+        let can = self.end().is_none() && new.says.sends(self.sends);
         let differs = Said {
             n: self.mine.n,
             ..new
         } != self.mine;
         if can && differs {
+            // It counts here even if they pretend that they've heard all that can be said.
             self.mine = Said {
-                n: self.mine.n + 1,
+                n: self.mine.n.saturating_add(1),
                 ..new
             };
         }
@@ -305,6 +306,21 @@ impl Deal {
     /// It's over and they know everything they have to: it can be forgotten here.
     pub fn settled(&self) -> bool {
         self.end().is_some() && (!self.mine.says.last() || self.heard == self.mine.n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whatever_they_say_they_heard_it_can_be_ended() {
+        for heard in [0, 1, u64::MAX - 1, u64::MAX] {
+            let mut deal = Deal::take(Said::first(1, Says::Gives)).unwrap();
+            deal.hear(Said::first(2, Says::Gives), heard);
+            assert!(deal.say(Says::Takes) && deal.wait(Waits::PAUSED, true));
+            assert!(deal.say(Says::Stops) && deal.end() == Some(End::Cancelled));
+        }
     }
 }
 
@@ -547,5 +563,8 @@ pub(super) mod proofs {
         assert!(a.mine.says == was.mine.says && a.mine.waits == was.mine.waits);
         assert!(a.theirs.says.sends(!a.sends));
         assert!(was.end().is_none() || a.end().is_some());
+        // And I can always end it.
+        a.say(Says::Stops);
+        assert!(a.end().is_some());
     }
 }
