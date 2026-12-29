@@ -20,7 +20,7 @@ const LE_RANDOM: u8 = 2;
 /// Ports for services without an assigned number.
 const DYNAMIC: std::ops::RangeInclusive<u16> = 0x80..=0xff;
 /// The largest packet we take.
-const MTU: u16 = 8192;
+const MTU: u16 = if cfg!(kani) { 3 } else { 8192 };
 /// Bytes on their way out. Few, or what matters now waits behind them for
 /// seconds.
 const SEND_BUFFER: libc::c_int = 32 * 1024;
@@ -242,9 +242,36 @@ pub struct Channel {
     fd: AsyncFd<OwnedFd>,
     /// The largest packet the other side takes.
     send_mtu: usize,
-    /// What's left of the last packet.
-    packet: Vec<u8>,
+    last: Packet,
+}
+
+/// The last packet, and how much of it was read.
+#[derive(Default)]
+struct Packet {
+    data: Vec<u8>,
     read: usize,
+}
+
+impl Packet {
+    /// Read what's left of it, or else of the next one.
+    fn read(
+        &mut self,
+        buf: &mut ReadBuf<'_>,
+        recv: impl FnOnce(&mut [u8]) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<()>> {
+        if self.read == self.data.len() {
+            self.read = 0;
+            self.data.resize(MTU.into(), 0);
+            let got = recv(&mut self.data);
+            let len = if let Poll::Ready(Ok(n)) = got { n } else { 0 };
+            self.data.truncate(len);
+            ready!(got)?;
+        }
+        let n = buf.remaining().min(self.data.len() - self.read);
+        buf.put_slice(&self.data[self.read..self.read + n]);
+        self.read += n;
+        Poll::Ready(Ok(()))
+    }
 }
 
 impl Channel {
@@ -253,8 +280,7 @@ impl Channel {
         Ok(Self {
             fd,
             send_mtu: mtu.max(23).into(),
-            packet: Vec::new(),
-            read: 0,
+            last: Packet::default(),
         })
     }
 }
@@ -265,19 +291,8 @@ impl AsyncRead for Channel {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let me = self.get_mut();
-        if me.read == me.packet.len() {
-            me.read = 0;
-            me.packet.resize(MTU.into(), 0);
-            let got = poll_recv(&me.fd, cx, &mut me.packet);
-            let len = if let Poll::Ready(Ok(n)) = got { n } else { 0 };
-            me.packet.truncate(len);
-            ready!(got)?;
-        }
-        let n = buf.remaining().min(me.packet.len() - me.read);
-        buf.put_slice(&me.packet[me.read..me.read + n]);
-        me.read += n;
-        Poll::Ready(Ok(()))
+        let Self { fd, last, .. } = self.get_mut();
+        last.read(buf, |to| poll_recv(fd, cx, to))
     }
 }
 
@@ -343,8 +358,7 @@ mod tests {
             Channel {
                 fd: register(socket.into()).unwrap(),
                 send_mtu: 23,
-                packet: Vec::new(),
-                read: 0,
+                last: Packet::default(),
             }
         });
         assert_eq!(a.write(b"").await.unwrap(), 0);
@@ -352,5 +366,59 @@ mod tests {
         let mut got = [0; 5];
         b.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"hello");
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// However much is read at a time: it's what comes next, all that's left of it is still to
+    /// come, and it only ends once there's nothing left and the connection is over.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn what_is_read_is_what_came() {
+        let data: Vec<u8> = kani::vec::any_vec::<_, 3>();
+        let next: [u8; 3] = kani::any();
+        let read = kani::any_where(|n| *n <= data.len());
+        let old = data.clone();
+        let left = &old[read..];
+        let mut it = Packet { data, read };
+        // How long the next packet is. None is empty: that says that it's over.
+        let len = kani::any_where(|n: &usize| *n <= 3);
+        let (waits, fails): (bool, bool) = (kani::any(), kani::any());
+        let mut room = [0; 3];
+        let mut buf = ReadBuf::new(&mut room[..kani::any_where(|n| *n <= 3)]);
+        let free = buf.remaining();
+        let mut asked = false;
+        let got = it.read(&mut buf, |to| {
+            asked = true;
+            if waits {
+                return Poll::Pending;
+            }
+            if fails {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
+            to[..len].copy_from_slice(&next[..len]);
+            Poll::Ready(Ok(len))
+        });
+        let n = buf.filled().len();
+        let came = match asked {
+            true if waits || fails => &[],
+            true => &next[..len],
+            false => left,
+        };
+        assert!(asked == left.is_empty());
+        assert!(*buf.filled() == came[..n] && it.data[it.read..] == came[n..]);
+        assert!(got.is_pending() == (asked && waits));
+        if matches!(got, Poll::Ready(Ok(()))) && n == 0 && free > 0 {
+            assert!(asked && len == 0);
+        }
+        kani::cover!(asked && n > 0 && n < len, "a part of the next one");
+        kani::cover!(
+            !asked && it.read < it.data.len(),
+            "some of it is still left"
+        );
+        kani::cover!(asked && !waits && !fails && len == 0, "the end");
     }
 }
