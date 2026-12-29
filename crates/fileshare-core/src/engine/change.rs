@@ -358,6 +358,36 @@ pub(super) fn smaller(data: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok((z.len() + z.len() / 16 < data.len()).then_some(z))
 }
 
+/// Which of the changers a device has change the chunks of a transfer to one with `theirs`, in
+/// order: those with these `names`, and whichever needn't.
+async fn agree<'a>(
+    mut all: Vec<Arc<dyn Changer>>,
+    names: &'a [String],
+    mut about: About,
+    theirs: impl Fn(&str) -> Option<String>,
+    there: impl Fn(&'a str) -> BoxFuture<'a, Result<Arc<dyn Changer>>>,
+) -> Result<Vec<Arc<dyn Changer>>> {
+    all.retain(|c| c.optional() && c.does().pack);
+    for name in names {
+        // Once, whatever it was when it was chosen.
+        all.retain(|c| c.name() != name);
+        all.push(there(name).await?);
+    }
+    all.sort_by(|a, b| (a.order(), a.name()).cmp(&(b.order(), b.name())));
+    let mut chain = Vec::new();
+    for c in all {
+        about.theirs = theirs(c.name());
+        if c.begin(&about).await.map_err(of(&*c))? {
+            if about.theirs.is_none() {
+                let why = "the other device doesn't have this module".into();
+                return Err(of(&*c)(Error::Unsupported(why)));
+            }
+            chain.push(c);
+        }
+    }
+    Ok(chain)
+}
+
 /// What these make of a piece, and which of them did something to it. Those that needn't are only
 /// asked if it's `worth` it.
 pub(super) async fn pack(
@@ -415,6 +445,46 @@ impl Transfer {
         self.chain = None;
         self.begun.clear();
         self.anew += 1;
+    }
+
+    /// Sender: that was found out `anew`, unless it's out of date again.
+    fn agrees_on(&mut self, anew: u64, chain: &[Arc<dyn Changer>]) {
+        self.chain = (self.anew == anew).then(|| chain.to_vec());
+    }
+
+    /// Receiver: this changer was told of it. One that takes its place since `anew` has yet to be.
+    fn was_told(&mut self, anew: u64, name: &str) {
+        if self.anew == anew {
+            self.begun.insert(name.into());
+        }
+    }
+
+    /// Whether someone has to find out if the other device has what it takes. Asked once at a time:
+    /// that one can change its mind as it likes.
+    fn has_to_agree(&mut self) -> bool {
+        let takes = self.rec.listed && !self.rec.packs.is_empty();
+        takes && !std::mem::replace(&mut self.agreeing, true)
+    }
+
+    /// It was agreed on `anew`, or can't be. Whether that has to be done again, as something is
+    /// different by now.
+    fn is_agreed(&mut self, anew: u64, how: Result<()>) -> bool {
+        self.agreeing = self.anew != anew;
+        match how {
+            _ if self.agreeing => {}
+            Ok(()) => _ = self.rec.deal.wait(Waits::MODULE, false),
+            Err(e) => self.lacks(e),
+        }
+        self.agreeing
+    }
+
+    /// A module doesn't do what it has to.
+    pub(super) fn lacks(&mut self, e: Error) {
+        if self.is_open() {
+            self.rec.why = Some(format!("{e}."));
+            self.rec.deal.wait(Waits::MODULE, true);
+            self.look_later();
+        }
     }
 }
 
@@ -486,109 +556,65 @@ impl Node {
         })
     }
 
-    /// Which of the changers `names` change the chunks of a transfer to a
-    /// device that's connected, in order.
-    pub(super) async fn agree(
-        &self,
-        mut about: About,
-        names: &[String],
-    ) -> Result<Vec<Arc<dyn Changer>>> {
-        let theirs = about.peer.map(|p| self.theirs(&p)).unwrap_or_default();
-        let mut all = self.inner.changers.all();
-        all.retain(|c| c.optional() && c.does().pack);
-        for name in names {
-            all.push(self.changer(name).await?);
-        }
-        all.sort_by(|a, b| (a.order(), a.name()).cmp(&(b.order(), b.name())));
-        let mut chain = Vec::new();
-        for c in all {
-            about.theirs = theirs.get(c.name()).cloned();
-            if c.begin(&about).await.map_err(of(&*c))? {
-                if about.theirs.is_none() {
-                    let why = "the other device doesn't have this module".into();
-                    return Err(of(&*c)(Error::Unsupported(why)));
-                }
-                chain.push(c);
-            }
-        }
-        Ok(chain)
-    }
-
     /// What changes the pieces of a transfer from here.
     pub(super) async fn chain(&self, id: &TransferId) -> Result<Vec<Arc<dyn Changer>>> {
-        let all = self.inner.changers.all();
-        // Only modules want to know about the files.
-        let others = all
-            .iter()
-            .any(|c| c.optional() && c.does().pack && c.name() != ZSTD);
-        let (about, names, anew) = {
+        let (all, about, names, anew) = {
             let st = self.inner.st.lock().unwrap();
             let t = st.transfers.get(id).ok_or_else(no_transfer)?;
             if let Some(chain) = &t.chain {
                 return Ok(chain.clone());
             }
-            let names = t.rec.packs.clone();
+            let (all, names) = (self.inner.changers.all(), t.rec.packs.clone());
+            // Only modules want to know about the files.
+            let mut others = all.iter().filter(|c| c.optional() && c.does().pack);
+            let others = others.any(|c| c.name() != ZSTD);
             let about = About::of(t, others || !names.is_empty());
-            (about, names, t.anew)
+            (all, about, names, t.anew)
         };
-        let chain = self.agree(about, &names).await?;
-        if let Some(t) = self.inner.st.lock().unwrap().transfers.get_mut(id) {
-            // Unless it's out of date again.
-            t.chain = (t.anew == anew).then(|| chain.clone());
-        }
+        let theirs = about.peer.map(|p| self.theirs(&p)).unwrap_or_default();
+        let theirs = |name: &str| theirs.get(name).cloned();
+        let there = |name| self.changer(name).boxed();
+        let chain = agree(all, &names, about, theirs, there).await?;
+        self.with(id, |t| t.agrees_on(anew, &chain));
         Ok(chain)
     }
 
     /// What either side can do is different now, or just became known.
     pub(super) fn agree_anew(&self, peer: PeerId) {
-        let waits = {
+        let mut waits = Vec::new();
+        {
             let mut st = self.inner.st.lock().unwrap();
             let there = st.knows(&peer);
-            let mut waits = Vec::new();
-            for t in st.transfers.going_mut() {
-                if t.rec.peer != peer || !t.is_open() {
-                    continue;
-                }
-                if t.rec.deal.mine.waits.has(Waits::MODULE) {
-                    waits.push(t.rec.id);
-                }
+            let its = |t: &&mut Transfer| t.rec.peer == peer && t.is_open();
+            for t in st.transfers.going_mut().filter(its) {
                 t.agrees_anew();
                 if there {
                     self.agree_now(t);
                 }
+                // Whoever finds out says so.
+                if t.rec.deal.mine.waits.has(Waits::MODULE) && !t.agreeing {
+                    waits.push(t.rec.id);
+                }
             }
-            waits
-        };
+        }
         for id in waits {
             self.deals(&id, |t| t.rec.deal.wait(Waits::MODULE, false));
         }
     }
 
     /// Say so before it's accepted there, or as soon as possible, if the other
-    /// device lacks what it takes. Asked once at a time: that one can change its
-    /// mind as it likes.
+    /// device lacks what it takes.
     pub(super) fn agree_now(&self, t: &mut Transfer) {
-        let none = !t.rec.listed || t.rec.packs.is_empty();
-        if none || std::mem::replace(&mut t.agreeing, true) {
+        if !t.has_to_agree() {
             return;
         }
         let (node, id) = (self.clone(), t.rec.id);
         tokio::spawn(async move {
-            loop {
-                let anew = node.with(&id, |t| t.anew);
-                let agreed = node.chain(&id).await;
-                let again = node.with(&id, |t| {
-                    t.agreeing = Some(t.anew) != anew;
-                    t.agreeing
-                });
-                if again == Some(true) {
-                    continue;
+            while let Some(anew) = node.with(&id, |t| t.anew) {
+                let agreed = node.chain(&id).await.map(drop);
+                if node.deals(&id, |t| t.is_agreed(anew, agreed)) != Some(true) {
+                    return;
                 }
-                match agreed {
-                    Ok(_) => _ = node.deals(&id, |t| t.rec.deal.wait(Waits::MODULE, false)),
-                    Err(e) => node.lacks(&id, e),
-                }
-                return;
             }
         });
     }
@@ -683,18 +709,14 @@ impl Node {
             new.then(|| (About::of(t, true), t.anew))
         });
         if let Some((mut about, anew)) = about.flatten() {
-            // One that takes its place from now on is told as well.
+            // It may be another one by now.
             c = self.changer(name).await?;
             about.theirs = self.theirs(&ctx.peer).remove(name);
             if !c.begin(&about).await.map_err(of(&*c))? {
                 let why = "it doesn't take part here".into();
                 return Err(of(&*c)(Error::Unsupported(why)));
             }
-            self.with(id, |t| {
-                if t.anew == anew {
-                    t.begun.insert(name.into());
-                }
-            });
+            self.with(id, |t| t.was_told(anew, name));
         }
         Ok(c)
     }

@@ -1203,13 +1203,7 @@ impl Node {
 
     /// A module doesn't do what it has to.
     pub(super) fn lacks(&self, id: &TransferId, e: Error) {
-        self.deals(id, |t| {
-            if t.is_open() {
-                t.rec.why = Some(format!("{e}."));
-                t.rec.deal.wait(Waits::MODULE, true);
-                t.look_later();
-            }
-        });
+        self.deals(id, |t| t.lacks(e));
     }
 
     /// See whether files that couldn't be read are back.
