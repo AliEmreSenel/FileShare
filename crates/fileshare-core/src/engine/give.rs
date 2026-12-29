@@ -598,15 +598,18 @@ impl Node {
     /// Whether a transfer to them runs. If there's no such one, they get to know.
     fn gives(&self, ctx: &SessCtx, id: &TransferId) -> Option<bool> {
         let st = self.inner.st.lock().unwrap();
-        if self.is_shut_down() {
-            return None;
-        }
         let t = st.transfers.get(id).filter(|t| t.sends_to(&ctx.peer));
         if t.is_none() {
-            let (id, how) = (*id, st.how_it_ended(&ctx.peer, id));
-            ctx.ctl.reply(Msg::Over { id, how });
+            let over = self.over(&st, &ctx.peer, id).into_iter();
+            over.for_each(|m| ctx.ctl.reply(m));
         }
         Some(t?.is_moving())
+    }
+
+    /// What to say of one that isn't there. While all of this ends none is, but they go on later.
+    fn over(&self, st: &State, peer: &PeerId, id: &TransferId) -> Option<Msg> {
+        let (id, how) = (*id, st.how_it_ended(peer, id));
+        (!self.is_shut_down()).then_some(Msg::Over { id, how })
     }
 
     pub(super) fn on_get_list(&self, ctx: &SessCtx, id: TransferId, page: u64) -> Result<()> {
@@ -623,8 +626,7 @@ impl Node {
     fn page(&self, peer: &PeerId, id: TransferId, page: u64) -> Result<Vec<Msg>> {
         let st = self.inner.st.lock().unwrap();
         let Some(t) = st.transfers.get(&id).filter(|t| t.sends_to(peer)) else {
-            let how = st.how_it_ended(peer, &id);
-            return Ok(vec![Msg::Over { id, how }]);
+            return Ok(self.over(&st, peer, &id).into_iter().collect());
         };
         let data = t.list.as_ref().and_then(|list| list.raw(page).transpose());
         drop(st);
@@ -1219,6 +1221,7 @@ fn read_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::MemNetwork;
 
     /// First a whole folder isn't there, then only one file in it, then the folder again: each file
     /// counts once, and they ask again for those that may be back.
@@ -1233,5 +1236,24 @@ mod tests {
         assert!(t.rec.deal.mine.n > before);
         t.holds(0..5, Why::Away, None);
         assert_eq!(t.give.held, [(0, (5, Why::Away, None))].into());
+    }
+
+    /// What they asked for just before FileShare is closed here isn't over: they go on with it later.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nothing_is_over_only_because_this_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = NodeConfig::new(dir.path().join("state"), dir.path().join("got"));
+        let net = Arc::new(MemNetwork::new().transport("ann"));
+        let ann = NodeBuilder::new(Identity::generate(), cfg).transport(net);
+        let ann = ann.start().await.unwrap();
+        let (bob, asked) = (PeerId([1; 32]), Asked::default());
+        for ends in [false, true] {
+            if ends {
+                ann.shutdown();
+            }
+            let (id, what) = (TransferId([0; 16]), What::Page(0));
+            let served = ann.serve(bob, ServeReq { id, what }, &asked).await;
+            assert_eq!(served.said.is_empty(), ends);
+        }
     }
 }
