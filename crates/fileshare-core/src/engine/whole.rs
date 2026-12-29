@@ -1689,6 +1689,59 @@ step! {
     }
 }
 
+/// It's asked for once more over another path, as it's late, and both answer in the end, in any order:
+/// with it, or that they can't. Whatever they say, it's written or it's asked for again.
+fn both_answer(gives: [bool; 2]) {
+    let mut all = any();
+    let its = pieces::known::its(&all.0.get.pieces);
+    let unpacked = line::known::is_unpacked(&all.0.line, its_place(&all));
+    kani::assume(stage(&all) == Stage::Comes && !unpacked);
+    let piece = its.unwrap().0;
+    let on = |t: &Transfer| t.inflight.get(&piece.at).map(|c| c.sess);
+    let mut lanes = [lane(), lane()];
+    let who = [lanes[0].sess, lanes[1].sess];
+    kani::assume(on(&all.0) == Some(who[0]) && who[0] != who[1]);
+    all.0.asks_for(
+        now(),
+        (PeerId([0; 32]), &mut lanes[1]),
+        (piece.at, piece.len),
+    );
+    check(&all);
+    assert!(on(&all.0) == Some(who[1]) && stage(&all) == Stage::Comes);
+    let first = usize::from(kani::any::<bool>());
+    for (i, n) in [first, 1 - first].into_iter().enumerate() {
+        if !gives[n] {
+            all.0.comes_not(who[n], piece.at);
+        } else {
+            // It's to be written once: if the first one's is, there's no place for the second.
+            unsafe { pieces::known::PLACES = usize::from(i == 0 || !gives[0] || !gives[1]) };
+            let to = all.0.expects_one(piece.at, piece.len);
+            all.1.writes |= is_among(piece.at, &to);
+            std::mem::forget(to);
+        }
+        check(&all);
+        // Who was asked first can't take it back.
+        let waits = n == 0 && first == 0 && !gives[0];
+        assert!(!waits || stage(&all) == Stage::Comes);
+    }
+    let some = (gives[0] || gives[1]) && has_room(&all);
+    assert!(
+        !some || stage(&all) == Stage::Written,
+        "it came for nothing"
+    );
+    assert!(
+        some || stage(&all) == Stage::Waits,
+        "nobody asks for it again"
+    );
+    kani::cover!(first == 1, "who was asked last is the first to answer");
+    kani::cover!(!gives[0] && !gives[1] || some, "it's written");
+}
+
+step! { fn both_say_no() { both_answer([false, false]) } }
+step! { fn who_is_late_sends_it() { both_answer([true, false]) } }
+step! { fn who_is_asked_last_sends_it() { both_answer([false, true]) } }
+step! { fn both_send_it() { both_answer([true, true]) } }
+
 fn why() -> Why {
     let all = [
         Why::Away,
