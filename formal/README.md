@@ -125,6 +125,8 @@ What each does by itself:
 | QUIC, ICE | They share a port. What one side sends to get through a router, or to connect, gets to the part of the other that it's for, and never to another one | `fileshare-nat`, `datagram.rs` |
 | ICE | Anything that anyone sends there is read without a crash, and the address one side writes is the one the other reads | `fileshare-nat`, `stun/codec.rs` |
 | Bluetooth, sending to other devices | A file arrives whole or not at all, and is only said to have arrived if it did. Anything the other side sends is read without a crash, and never more is kept than was allowed | `fileshare-bluetooth`, `obex.rs` |
+| Changing pieces, compression too | What modules did to a piece is undone last one first, and it's what it was, however many there are. If one is another one by then, the hash or the length shows it | `fileshare-core`, `engine/change.rs` |
+| Changing pieces | Whatever modules come, go or fail on either side, and whenever: pieces are only changed by what both have, as far as each knows, or that's about to be agreed on anew. If one is missing, the transfer waits, says why, and tries again | `fileshare-core`, `engine/change.rs` |
 | Compression, and parts that are here already | What they give is taken, or fails, in a valid state: `something_comes_packed`, `it_stays_packed`, `it_is_found`, `it_is_not_found_here` | `fileshare-core`, `engine/whole.rs` |
 
 TCP, WebRTC and the server have no rules of their own, nor have BitTorrent, IPFS and
@@ -156,6 +158,8 @@ a pairing code. The checks don't run them.
   trust does. The user trusts them with it.
 * What a module that can `receive` reads in the folder for received files. The
   user is told when they add it.
+* That a module which gives back something wrong of the right length is named. The piece
+  isn't taken, but it's said that the file has changed.
 * That a device's name for a week in a public network can't be told from any
   other's without its ID. That's how Tor hides its onion services, too. What a
   device's addresses give away by themselves, to whoever runs such a network,
