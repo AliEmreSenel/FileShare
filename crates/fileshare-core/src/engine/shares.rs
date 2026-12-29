@@ -505,6 +505,13 @@ enum Of<'a> {
 type Places = Vec<(PathBuf, u64, Option<Entry>)>;
 
 impl Of<'_> {
+    fn own(&self) -> TransferId {
+        match self {
+            Self::Kept(k) => k.own,
+            Self::Going(t) => t.rec.id,
+        }
+    }
+
     /// Whether they've been given all of it several times.
     fn had_enough(&self, who: &PeerId) -> bool {
         let (given, size) = match self {
@@ -548,6 +555,8 @@ impl Of<'_> {
 
 fn read(places: &Places, len: u32) -> Option<Vec<u8>> {
     let read = |(path, from, is): &(PathBuf, u64, Option<Entry>)| {
+        #[cfg(all(test, target_os = "linux"))]
+        disk::answers(path);
         let file = manifest::open(path)?;
         if let Some(is) = is {
             // Someone may have changed it since.
@@ -908,9 +917,19 @@ impl Node {
         };
         let read =
             waiting(|| fsio::as_it_waits(&all, |((_, len), places)| read(places.as_ref()?, *len)));
+        let bytes: usize = read.iter().flatten().map(Vec::len).sum();
+        let own = {
+            let mut st = self.inner.st.lock().unwrap();
+            // That may have ended while it was read.
+            let own = self.of(&st, &peer, &id).map(|of| of.own());
+            if let Some(own) = own.filter(|_| bytes > 0) {
+                st.gave_to(&own, &id, &peer, bytes as u64);
+            }
+            own
+        };
         let (mut what, mut data, mut lost) = (Vec::new(), Vec::new(), Vec::new());
         for ((at, _), read) in all.into_iter().zip(read) {
-            match read {
+            match read.filter(|_| own.is_some()) {
                 Some(read) => {
                     what.push(at);
                     data.extend(read);
@@ -925,15 +944,6 @@ impl Node {
         if what.is_empty() {
             return out;
         }
-        let own = {
-            let mut st = self.inner.st.lock().unwrap();
-            let own = st.keeps.get(&id).map(|k| k.own);
-            let own = own.or_else(|| self.shared(&st, &peer, &id));
-            if let Some(own) = own {
-                st.gave_to(&own, &id, &peer, data.len() as u64);
-            }
-            own
-        };
         if let Some(own) = own {
             let more = self.with(&own, Transfer::more);
             self.emit_progress(own, more.flatten());
@@ -1335,7 +1345,10 @@ mod proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{get::Where, ranges::NOTED};
+    use crate::{
+        engine::{get::Where, ranges::NOTED},
+        transport::MemNetwork,
+    };
 
     /// Each part is one's own for exactly one of them, and the next in turn for at most one, who in
     /// the long run get as much of it as the others.
@@ -1521,5 +1534,60 @@ mod tests {
         assert_eq!((o.has.parts(), o.has.has(1)), (NOTED, true));
         o.asked(std::iter::repeat_n(0..many * 3, 1000));
         assert_eq!(o.soon[0].parts(), LOOKS);
+    }
+
+    /// Who isn't one of them any more gets nothing, also of what was being read as that ended.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_is_being_read_is_only_for_who_still_belongs() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let cfg = NodeConfig::new(at("state"), at("elsewhere"));
+        let net = Arc::new(MemNetwork::new().transport("ann"));
+        let ann = NodeBuilder::new(Identity::generate(), cfg).transport(net);
+        let ann = ann.start().await.unwrap();
+        let [bob, sender] = [1, 2].map(|n| Identity::from_seed([n; 32]).peer_id());
+        std::fs::create_dir(at("got")).unwrap();
+        std::fs::write(at("got/file"), "1").unwrap();
+        let mut list = List::new(at("list")).unwrap();
+        let file = std::fs::metadata(at("got/file")).unwrap();
+        list.push(walk::entry("file".into(), &file)).unwrap();
+        list.save().unwrap();
+        let id = TransferId([7; 16]);
+        let got = Got {
+            placed: [0..1].into_iter().collect(),
+            ..Got::default()
+        };
+        let keeps = Keeps {
+            own: id,
+            sender,
+            with: vec![ann.peer_id(), bob],
+            list,
+            got,
+            dest: at("got"),
+            has: [0..1].into_iter().collect(),
+            others: HashSet::new(),
+            given: HashMap::new(),
+            until: Instant::now() + KEEP,
+            metered: true,
+            held: false,
+        };
+        ann.inner.st.lock().unwrap().keeps.insert(id, keeps);
+        for stays in [true, false] {
+            let all = HashSet::from([ann.peer_id(), bob, sender]);
+            ann.inner.policy.set_groups(vec![all]);
+            let hangs = disk::Hangs::new(&at("got"));
+            let node = ann.clone();
+            let asked = async move { node.passes_on(bob, id, (0, 1), &Asked::default()) };
+            let asked = tokio::spawn(asked);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if !stays {
+                ann.inner.policy.set_groups(Vec::new());
+            }
+            drop(hangs);
+            let served = asked.await.unwrap();
+            assert_eq!(served.pieces.is_some(), stays);
+            assert_eq!(served.said.is_empty(), stays);
+        }
     }
 }
