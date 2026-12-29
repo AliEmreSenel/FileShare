@@ -26,7 +26,7 @@ use std::{
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
 /// There's room for this much in an announcement on the local network.
 const MAX_SENT_BYTES: usize = 6 * 1024;
-const MAX_ADDRESSES: usize = 64;
+const MAX_ADDRESSES: usize = if cfg!(kani) { 3 } else { 64 };
 const MAX_NAME_BYTES: usize = 128;
 /// How wrong a clock may be. One that has the local time where UTC should be,
 /// as computers with two systems often have, is up to 14 hours off.
@@ -64,6 +64,16 @@ impl PeerRecord {
     /// Whether it's out of date, whatever is wrong with the clocks.
     pub(crate) fn is_over(&self, now: u64) -> bool {
         self.expires_at.saturating_add(CLOCK_SLACK_SECS) < now
+    }
+
+    /// After its own addresses, those that only an older one has, as far as
+    /// there's room.
+    fn add_older(&mut self, older: PeerRecord) {
+        for a in older.addresses {
+            if self.addresses.len() < MAX_ADDRESSES && !self.addresses.contains(&a) {
+                self.addresses.push(a);
+            }
+        }
     }
 
     /// Signed, as `encode` writes it. If that has no room for all of it, it
@@ -411,22 +421,17 @@ pub fn merge(records: Vec<SignedPeerRecord>, only: Option<PeerId>) -> Vec<PeerRe
     join(valid.filter(|r| only.is_none_or(|p| p == r.peer)).collect())
 }
 
-/// The newest of each device, and after its own addresses those that only older ones have, as far
-/// as there's room.
+/// The newest of each device, with what older ones know besides.
 fn join(mut all: Vec<PeerRecord>) -> Vec<PeerRecord> {
     all.sort_by_key(|r| (r.peer, Reverse(r.seq)));
-    all.dedup_by(|older, r| {
-        if older.peer != r.peer {
-            return false;
+    let mut newest: Vec<PeerRecord> = Vec::new();
+    for r in all {
+        match newest.last_mut() {
+            Some(last) if last.peer == r.peer => last.add_older(r),
+            _ => newest.push(r),
         }
-        for a in older.addresses.drain(..) {
-            if r.addresses.len() < MAX_ADDRESSES && !r.addresses.contains(&a) {
-                r.addresses.push(a);
-            }
-        }
-        true
-    });
-    all
+    }
+    newest
 }
 
 /// In-memory discovery for tests and single-process setups.
@@ -569,12 +574,12 @@ mod tests {
             record(&id, 1, 50..90),
             record(&other, 9, 0..1),
         ];
-        let right = record(&id, 3, 0..64).verify(0).unwrap();
+        let right = [record(&id, 3, 0..64).verify(0).unwrap()];
         for order in (0..256).map(|n| [n % 4, n / 4 % 4, n / 16 % 4, n / 64]) {
             if (0..4).all(|n| order.contains(&n)) {
                 let mut some: Vec<_> = order.map(|n| all[n].clone()).to_vec();
                 some.push(some[0].clone());
-                assert_eq!(merge(some.clone(), Some(id.peer_id())), [right.clone()]);
+                assert_eq!(merge(some.clone(), Some(id.peer_id())), right);
                 let both = merge(some, None);
                 let of_other = both.iter().find(|r| r.peer == other.peer_id());
                 assert!(both.len() == 2 && of_other.unwrap().addresses.len() == 1);
@@ -828,5 +833,138 @@ mod tests {
             assert!(found.iter().all(|r| r.peer == peer), "{three:?}");
             assert!(found.iter().all(|r| r.name.as_deref() == Some("exegpj")));
         }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use std::{
+        cmp::{Ordering, PartialEq as Same, PartialOrd as Less},
+        mem::{forget, transmute},
+    };
+
+    fn same(a: &PeerId, b: &PeerId) -> bool {
+        a.0[0] == b.0[0]
+    }
+
+    fn less(a: &PeerId, b: &PeerId) -> Option<Ordering> {
+        a.0[0].partial_cmp(&b.0[0])
+    }
+
+    /// The one with that number, which is its length: nothing in here looks at what it says.
+    fn address(number: usize) -> Address {
+        static SAYS: [u8; 4] = [0; 4];
+        unsafe { transmute(String::from_raw_parts(SAYS.as_ptr().cast_mut(), number, 0)) }
+    }
+
+    fn number(a: &Address) -> usize {
+        a.as_str().len()
+    }
+
+    fn same_address(a: &Address, b: &Address) -> bool {
+        number(a) == number(b)
+    }
+
+    fn record(peer: u8, seq: u64, addresses: Vec<Address>) -> PeerRecord {
+        PeerRecord {
+            peer: PeerId([peer; 32]),
+            seq,
+            expires_at: 0,
+            name: None,
+            handle: None,
+            addresses,
+        }
+    }
+
+    /// Any of four, also doubled.
+    fn any_addresses<const N: usize>() -> ([usize; N], Vec<Address>) {
+        let numbers = [(); N].map(|_| kani::any_where(|a| *a < 4));
+        let mut all = Vec::with_capacity(MAX_ADDRESSES);
+        for number in numbers {
+            all.push(address(number));
+        }
+        (numbers, all)
+    }
+
+    fn adds_two_to<const N: usize>() {
+        let (own, addresses) = any_addresses::<N>();
+        let ([a, b], older) = any_addresses();
+        let mut r = record(0, 1, addresses);
+        r.add_older(record(0, 0, older));
+        let at = |n: usize| r.addresses.get(n).map(number);
+        for n in 0..N {
+            assert!(at(n) == Some(own[n]));
+        }
+        let new = [a, b].map(|it| !own.contains(&it));
+        let new = match new {
+            [true, true] if a != b => [Some(a), Some(b)],
+            [true, _] => [Some(a), None],
+            [_, true] => [Some(b), None],
+            _ => [None; 2],
+        };
+        assert!(at(N) == new[0]);
+        assert!(at(N + 1) == new[1].filter(|_| N + 1 < MAX_ADDRESSES));
+        kani::cover!(new[1].is_some());
+        forget(r);
+    }
+
+    /// Its own stay first, as they were. Then those come that only the older one has, each once and
+    /// in their order, until there's no room.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(<Address as Same>::eq, same_address)]
+    fn its_own_come_first() {
+        match kani::any_where(|n| *n < 3) {
+            0 => adds_two_to::<0>(),
+            1 => adds_two_to::<1>(),
+            _ => adds_two_to::<2>(),
+        }
+    }
+
+    /// What was added to what, by their numbers.
+    static mut ADDED: [Option<(u64, u64)>; 2] = [None; 2];
+
+    fn note(r: &mut PeerRecord, older: PeerRecord) {
+        let added = unsafe { &mut *std::ptr::addr_of_mut!(ADDED) };
+        let free = usize::from(added[0].is_some());
+        added[free] = Some((r.seq, older.seq));
+        forget(older);
+    }
+
+    /// Of three records in any order the newest of each device is left, and gets what the others
+    /// have from the newest to the oldest.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::stub(<PeerId as Same>::eq, same)]
+    #[kani::stub(<PeerId as Less>::partial_cmp, less)]
+    #[kani::stub(PeerRecord::add_older, note)]
+    fn the_newest_wins() {
+        let peers = [(); 3].map(|_| kani::any_where(|p: &u8| *p < 2));
+        let seqs: [u64; 3] = kani::any();
+        kani::assume(seqs[0] != seqs[1] && seqs[1] != seqs[2] && seqs[0] != seqs[2]);
+        let mut all = Vec::with_capacity(3);
+        for n in 0..3 {
+            all.push(record(peers[n], seqs[n], Vec::new()));
+        }
+        let all = join(all);
+        let two = peers[0] != peers[1] || peers[1] != peers[2];
+        assert!(all.len() == 1 + usize::from(two));
+        let [one, another] = [0, 1].map(|n| all.get(n).map(|r| r.seq));
+        let left = |n: usize| one == Some(seqs[n]) || another == Some(seqs[n]);
+        let [first, second] = unsafe { ADDED };
+        assert!(first.is_some() && second.is_some() != two);
+        // Any two of them.
+        let [a, b] = [(); 2].map(|_| kani::any_where(|n: &usize| *n < 3));
+        if peers[a] == peers[b] && seqs[a] > seqs[b] {
+            let its = Some((seqs[a], seqs[b]));
+            assert!(!left(b) && (!left(a) || first == its || second == its));
+            kani::cover!(two && first == its);
+            kani::cover!(second == its);
+        }
+        if let (Some((_, first)), Some((_, second))) = (first, second) {
+            assert!(first > second);
+        }
+        forget(all);
     }
 }
