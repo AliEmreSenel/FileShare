@@ -255,7 +255,9 @@ impl Node {
                 if let Err(e) = saved {
                     return t.lost_track(e.into());
                 }
-                let Some(list) = &t.list else { return };
+                // Of one that was offered anew meanwhile, more may be to come.
+                let list = t.list.as_ref().filter(|_| t.is_listed());
+                let Some(list) = list else { return };
                 (t.rec.files, t.rec.bytes) = (list.files(), list.bytes());
                 (t.rec.listed, t.stale) = (true, true);
                 if t.takes() {

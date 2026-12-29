@@ -493,7 +493,10 @@ impl State {
     }
 
     /// Remember how it ended, for who may ask.
-    pub fn is_over(&mut self, p: &PeerId, id: TransferId, how: End) {
+    pub fn is_over(&mut self, p: &PeerId, id: TransferId, how: End, came: bool) {
+        if came {
+            self.came.insert(id, how);
+        }
         if self.sessions(p).is_empty() {
             return;
         }
@@ -503,8 +506,9 @@ impl State {
     }
 
     pub(super) fn how_it_ended(&self, p: &PeerId, id: &TransferId) -> Option<End> {
-        let over = self.over.get(p)?;
-        over.iter().find(|(of, _)| of == id).map(|(_, how)| *how)
+        let mut over = self.over.get(p).into_iter().flatten();
+        let over = over.find(|(of, _)| of == id).map(|(_, how)| how);
+        over.or_else(|| self.came.get(id)).copied()
     }
 }
 
@@ -602,8 +606,9 @@ impl Node {
             return;
         };
         let (peer, end) = (t.rec.peer, t.rec.deal.end());
+        let came = !t.sends() && t.rec.dest.is_some();
         if let Some(how) = end {
-            st.is_over(&peer, *id, how);
+            st.is_over(&peer, *id, how, came);
         }
         let left = st.transfers.get_mut(id).map(|t| self.left(t));
         st.transfers.remove(id);

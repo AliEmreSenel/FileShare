@@ -538,8 +538,10 @@ mod tests {
         discovery::MemDiscovery,
         engine::{
             asked::{Asked, ServeReq, What},
+            deal::Offer,
             disk::{self, Hangs},
             list::{Entry, List},
+            rules::Deal,
             AcceptOptions, Ctl, NodeBuilder, NodeConfig, Reason, SendOptions, SessCtx, Status,
             Wait,
         },
@@ -1074,6 +1076,30 @@ mod tests {
             panic!("{:?}", its.status);
         };
         assert!(by_local && reason.contains("more than they offered"));
+    }
+
+    /// Bob got something from Ann and took it off his list. She was set back to a time before that, and
+    /// offers it once more: Bob knows how it ended, and doesn't begin it anew.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_was_received_is_not_begun_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path()).await;
+        let id = send(&ann, &bob, &dir.path().join("a"), &dir.path().join("b")).await;
+        until(&bob, id, |s| *s == Status::Completed).await;
+        bob.remove(id).unwrap();
+        assert!(happens(|| bob.with(&id, |_| ()).is_none()).await);
+        let ctx = told(&ann, &bob, id, &[], 0).await;
+        // They weren't connected in between.
+        bob.inner.st.lock().unwrap().over.clear();
+        let offer = Offer {
+            said: Deal::give().mine,
+            note: None,
+            share: None,
+            pages: 1,
+            page: page(dir.path(), "a"),
+        };
+        bob.on_offer(&ctx, id, offer).unwrap();
+        assert!(bob.with(&id, |_| ()).is_none());
     }
 
     /// A page may come twice, or late, by another session than the last that was asked for it: the list

@@ -540,6 +540,9 @@ struct State {
     /// Ended, by connected peer, and not among the `transfers`: an offer of
     /// one may still be on its way over a slower connection.
     over: HashMap<PeerId, VecDeque<(TransferId, End)>>,
+    /// The same of those that were received here since the start. Some of one may still be written or
+    /// moved: so it's never begun anew.
+    came: HashMap<TransferId, End>,
     /// What's kept for others who are sent the same, by what it's called there.
     keeps: HashMap<TransferId, shares::Keeps>,
     /// Of those that are over: folders that couldn't be deleted yet, and when to try again.
