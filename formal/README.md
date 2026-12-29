@@ -40,6 +40,8 @@ for all of them. A state is valid if, among other things:
 | Whatever isn't over goes on: something is under way, or the loop does the next step when it's time, or it waits for the user or the other side and says so | `someone_wakes_it`, `engine/deal.rs` |
 | Nothing is asked for before someone said yes, or after it's over, whatever the other side says, and also after a restart. What the user left out isn't asked for either | `nothing_comes_without_a_yes`, `what_is_asked_about_fits` |
 | Whatever worked takes nothing back: a byte only gets further, until its file is in its place. Only what failed is done again | `check_on` in most steps |
+| Whatever worked gets it further: what's asked about and answered is looked for or waits for its turn, then comes, is written, saved, and put in its place. Whatever has the same content comes with it, or instead | `it_is_known_what_they_are`, `it_is_found`, `it_is_asked_for`, `it_comes`, `it_is_written`, `it_is_safe`, `it_is_moved`, `engine/pieces.rs` |
+| If all that's left can't be had now, it waits, and says why | `it_waits_for_what_cannot_be_had` |
 
 ### Two devices, or more
 
@@ -66,6 +68,7 @@ first, and then that they do nothing but what the proof takes for granted
 | Proven | Limits | Where |
 | --- | --- | --- |
 | Which bytes and files are here, wanted, or left out: what's put in is in, what's taken out isn't, nothing else changes, and what comes next is the first there is | Sets with up to two separate parts, as nothing looks further than the next one | `engine/ranges.rs` |
+| The first file or part that's in none of several sets is found, and none before it is passed over | Up to seven sets with one part each | `engine/ranges.rs` |
 | The list of files stays whole: a page that someone sends is added, or nothing changes, also if the disk fails halfway, and then it's taken the next time. A saved list that was cut is noticed, and one that wasn't saved goes on after its last whole page | Pages of up to two files, saved lists of two pages | `engine/list.rs` |
 | Every file is found by its number and by any byte of it, and each begins where the one before it ends. Whenever the list can be read, it says the same | Lists of up to three pages with up to two files each, of any size | `engine/list.rs` |
 | Whatever a file is called, it's put in its folder, on every system. No two files of a list have the same place, and none is where another one has its folder, also if folders get new names | Names of up to 6 letters and paths of up to 5, of ASCII. New names of one letter | `manifest.rs`, `engine/list.rs` |
@@ -183,6 +186,8 @@ a pairing code. The checks don't run them.
   the same key, because someone copied FileShare's folder.
 * That it always finishes with modules: one can always keep a transfer waiting.
 * What the proofs above take for granted:
+  * That it gets further takes a sender that answers what it was asked, and cuts a file in the
+    same way each time. One that doesn't can only keep it waiting.
   * Rust's own maps and sets work.
   * What was synced is on the disk, a rename is there after a crash as a whole or not at all,
     and a disk that lost something says so once. Nobody else writes into the folder for
