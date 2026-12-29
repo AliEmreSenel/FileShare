@@ -14,6 +14,7 @@ use futures::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering::SeqCst},
@@ -401,32 +402,26 @@ where
 /// Verify, filter to `only` (if given) and merge records per peer. What's too
 /// old to be of use is for each way to know that found them.
 pub fn merge(records: Vec<SignedPeerRecord>, only: Option<PeerId>) -> Vec<PeerRecord> {
-    let mut by_peer: HashMap<PeerId, PeerRecord> = HashMap::new();
-    for s in records {
-        let Ok(r) = s.verify(0) else { continue };
-        if only.is_some_and(|p| p != r.peer) {
-            continue;
+    let valid = records.iter().filter_map(|r| r.verify(0).ok());
+    join(valid.filter(|r| only.is_none_or(|p| p == r.peer)).collect())
+}
+
+/// The newest of each device, and after its own addresses those that only older ones have, as far
+/// as there's room.
+fn join(mut all: Vec<PeerRecord>) -> Vec<PeerRecord> {
+    all.sort_by_key(|r| (r.peer, Reverse(r.seq)));
+    all.dedup_by(|older, r| {
+        if older.peer != r.peer {
+            return false;
         }
-        match by_peer.get_mut(&r.peer) {
-            None => {
-                by_peer.insert(r.peer, r);
-            }
-            Some(cur) => {
-                let (mut newer, older) = if r.seq > cur.seq {
-                    (r, cur.clone())
-                } else {
-                    (cur.clone(), r)
-                };
-                for a in older.addresses {
-                    if !newer.addresses.contains(&a) && newer.addresses.len() < MAX_ADDRESSES {
-                        newer.addresses.push(a);
-                    }
-                }
-                *cur = newer;
+        for a in older.addresses.drain(..) {
+            if r.addresses.len() < MAX_ADDRESSES && !r.addresses.contains(&a) {
+                r.addresses.push(a);
             }
         }
-    }
-    by_peer.into_values().collect()
+        true
+    });
+    all
 }
 
 /// In-memory discovery for tests and single-process setups.
@@ -542,6 +537,42 @@ mod tests {
                     let shown = shown.and_then(crate::manifest::shown_name);
                     assert_eq!(taken.name, shown);
                 }
+            }
+        }
+    }
+
+    /// In whatever order they come, what's newer comes first, and only what's oldest is left out.
+    #[test]
+    fn the_newest_wins() {
+        let (id, other) = (Identity::generate(), Identity::generate());
+        let record = |id: &Identity, seq: u64, addresses: std::ops::Range<u8>| {
+            let address = |i| Address::new(format!("tcp://10.0.0.{i}:1")).unwrap();
+            let record = PeerRecord {
+                peer: id.peer_id(),
+                seq,
+                expires_at: 1000,
+                name: Some(format!("{seq}")),
+                handle: None,
+                addresses: addresses.map(address).collect(),
+            };
+            record.sign(id).unwrap()
+        };
+        // Three of one with more addresses than there's room for, one of them doubled.
+        let all = [
+            record(&id, 3, 0..30),
+            record(&id, 2, 20..60),
+            record(&id, 1, 50..90),
+            record(&other, 9, 0..1),
+        ];
+        let right = record(&id, 3, 0..64).verify(0).unwrap();
+        for order in (0..256).map(|n| [n % 4, n / 4 % 4, n / 16 % 4, n / 64]) {
+            if (0..4).all(|n| order.contains(&n)) {
+                let mut some: Vec<_> = order.map(|n| all[n].clone()).to_vec();
+                some.push(some[0].clone());
+                assert_eq!(merge(some.clone(), Some(id.peer_id())), [right.clone()]);
+                let both = merge(some, None);
+                let of_other = both.iter().find(|r| r.peer == other.peer_id());
+                assert!(both.len() == 2 && of_other.unwrap().addresses.len() == 1);
             }
         }
     }
