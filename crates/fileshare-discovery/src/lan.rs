@@ -253,8 +253,19 @@ struct Entry<T> {
 }
 
 impl<K: Clone + Eq + std::hash::Hash, T> Heard<K, T> {
+    /// Only what's of use at `now`.
+    fn prune(&mut self, now: u64) {
+        self.0.retain(|_, e| {
+            // The clock was put back: no longer than if it was heard now.
+            let ahead = e.at.saturating_sub(now);
+            (e.at, e.until) = (e.at - ahead, e.until - ahead);
+            e.until >= now
+        });
+    }
+
     /// Keep `it`, and of all others at most `max`: those heard of last.
     fn add(&mut self, about: K, it: T, now: u64, until: u64, max: usize) {
+        self.prune(now);
         self.0.insert(about.clone(), Entry { it, at: now, until });
         while self.0.len() > max.max(1) {
             let oldest = self.0.iter().min_by_key(|(k, e)| (e.at, **k == about));
@@ -336,10 +347,11 @@ impl LanState {
     }
 
     fn prune(&mut self, now: u64) {
-        self.peers.0.retain(|_, e| e.until >= now);
-        self.nameplates.0.retain(|_, e| e.until >= now);
-        self.relays.0.retain(|_, e| e.until >= now);
-        self.unknown.0.retain(|_, e| e.until >= now);
+        self.listed.prune(now);
+        self.peers.prune(now);
+        self.nameplates.prune(now);
+        self.relays.prune(now);
+        self.unknown.prune(now);
         self.local_nameplates.retain(|_, (_, until)| *until >= now);
         self.local_relay.take_if(|(_, until)| *until <= now);
     }
@@ -1309,6 +1321,17 @@ mod tests {
         assert_eq!(state.nameplates.0.len(), 1);
         state.prune(now + cfg.nameplate_ttl_secs + 1);
         assert!(state.nameplates.0.is_empty());
+    }
+
+    /// Just after it started, a computer may have been wrong about the time.
+    #[test]
+    fn who_left_is_gone_also_if_the_clock_is_put_back() {
+        let (now, right) = (1_000_000, 900_000);
+        let (mut state, cfg) = heard_at(now, &Identity::generate(), now);
+        state.prune(right);
+        assert_eq!(state.peers.0.len(), 1);
+        state.prune(right + cfg.peer_ttl_secs + 1);
+        assert!(state.peers.0.is_empty() && state.nameplates.0.len() == 1);
     }
 
     #[test]
