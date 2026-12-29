@@ -1516,22 +1516,15 @@ async fn a_module_that_lies_cannot_change_what_arrives() {
     t.await;
     assert_eq!(std::fs::read(there).unwrap(), noise);
 
-    // It undoes a change wrongly: nothing of that is kept.
+    // It undoes a change wrongly: nothing of that is kept, and it's said that it does.
     let (a, b, _, dir, _) = with_changers(true).await;
     b.node.changers().add(liar());
-    let mut events = b.node.subscribe();
     let id = offer_and_accept(&a, &b, &dir.join("b.jpg")).await;
-    let refused = async {
-        loop {
-            match events.recv().await.unwrap() {
-                Event::Warning { message, .. } if message.contains("arrived damaged") => break,
-                _ => {}
-            }
-        }
+    let named = |t: &TransferSummary| {
+        let why = why(t, Reason::Module);
+        why.is_some_and(|why| why.contains("mask: what it gave back isn't what was sent"))
     };
-    let refused = tokio::time::timeout(Duration::from_secs(10), refused);
-    refused.await.unwrap();
-    let t = b.node.transfer(&id).unwrap();
+    let t = wait(&b.node, id, 10, "a reason", named).await;
     assert_eq!((t.status, t.bytes_done), (Status::Active, 0));
     assert!(!b.dir.join("downloads/b.jpg").exists());
 }
