@@ -549,3 +549,142 @@ impl DatagramSocket for TurnClient {
         Err(io::ErrorKind::BrokenPipe.into())
     }
 }
+
+/// What's proven of the above: see `formal/README.md`.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::turn::table::proofs as server;
+    use std::{
+        cmp::PartialEq as Same,
+        net::{Ipv4Addr, Ipv6Addr},
+    };
+
+    const YEARS: u64 = 1 << 32;
+
+    fn any_time() -> Duration {
+        let nanos = kani::any_where(|nanos| *nanos < 1_000_000_000);
+        Duration::new(kani::any_where(|secs| *secs < YEARS), nanos)
+    }
+
+    /// What the clocks say then.
+    fn at(awake: Duration, date: Duration) -> Now {
+        let zero: Instant = unsafe { std::mem::transmute([0u64; 2]) };
+        Now(zero + awake, SystemTime::UNIX_EPOCH + date)
+    }
+
+    fn any_known(asked: Now, peer: SocketAddr) -> Known {
+        let its = || Permission {
+            peer,
+            asked,
+            last_used: at(any_time(), any_time()).0,
+        };
+        let its = kani::any::<bool>().then(|| (peer.ip(), its()));
+        Known {
+            asked,
+            lifetime: Duration::from_secs(kani::any_where(|secs: &u32| *secs <= 86_400).into()),
+            permissions: HashMap::of([its, None, None]),
+        }
+    }
+
+    /// It's asked for something, which the server hears of later. Whenever that's used, as long as it
+    /// is here, the server knows of it, however long the computer slept: one of the clocks saw all
+    /// the time that went by.
+    #[kani::proof]
+    #[kani::stub(<Ipv4Addr as Same>::eq, server::same_v4)]
+    #[kani::stub(<Ipv6Addr as Same>::eq, server::same_v6)]
+    #[kani::unwind(5)]
+    fn the_server_never_forgets_first() {
+        let (asked, awake, date) = (any_time(), any_time(), any_time());
+        let (heard, later) = (any_time(), any_time());
+        kani::assume(heard <= later && awake.max(date) >= later && awake <= later);
+        let from = any_time();
+        let (first, now) = (at(asked, from), at(asked + awake, from + date));
+        let (mut table, me) = server::any();
+        let peer = server::any_address();
+        let mut known = any_known(first, peer);
+        let secs = known.lifetime.as_secs() as u32;
+        let server = |after| at(asked + after, from).0;
+        if table.refresh(&me, secs, server(heard)) && secs > 0 && known.has_address(now) {
+            assert!(table.get(&me, server(later)).is_some());
+            kani::cover!(awake < later, "it slept");
+        }
+        known.lifetime = Duration::ZERO;
+        assert!(!known.has_address(now), "the server said that it's gone");
+    }
+
+    #[kani::proof]
+    #[kani::stub(<Ipv4Addr as Same>::eq, server::same_v4)]
+    #[kani::stub(<Ipv6Addr as Same>::eq, server::same_v6)]
+    #[kani::unwind(5)]
+    fn nor_who_may_send_something() {
+        let (asked, awake, date) = (any_time(), any_time(), any_time());
+        let (heard, later) = (any_time(), any_time());
+        kani::assume(heard <= later && awake.max(date) >= later && awake <= later);
+        let from = any_time();
+        let (first, now) = (at(asked, from), at(asked + awake, from + date));
+        let (mut table, me) = server::alone();
+        let peer = server::any_address();
+        let mut known = any_known(first, peer);
+        let server = |after| at(asked + after, from).0;
+        if table.permit(&me, &[peer], None, server(heard)).is_ok() {
+            known.permitted(peer, first);
+            if known.uses(peer.ip(), now) && table.get(&me, server(later)).is_some() {
+                assert!(server::permission(&table, &me, peer.ip(), server(later)).is_some());
+                kani::cover!(awake < later, "it slept");
+                kani::cover!(heard > Duration::from_secs(5), "it heard of it late");
+            }
+        }
+    }
+
+    /// Up to more than a day, in steps of a few milliseconds.
+    fn some_time() -> Duration {
+        let steps = kani::any_where(|steps: &u32| *steps < 200);
+        Duration::new(kani::any_where(|secs| *secs < 1 << 17), steps << 22)
+    }
+
+    /// How much later than it said it may look again: as long as two requests take that nobody
+    /// answers.
+    fn late() -> Duration {
+        kani::any_where(|late: &Duration| *late <= Duration::from_secs(30))
+    }
+
+    /// Unless the address is renewed at once, it is before more than half of its time is over, but
+    /// for how late it is. Only how long it's been counts, so it was asked for at the very start.
+    #[kani::proof]
+    fn there_is_time_to_try_again() {
+        let (awake, date, late) = (some_time(), some_time(), late());
+        let mut known = any_known(at(Duration::ZERO, Duration::ZERO), ([9; 4], 1).into());
+        known.permissions = HashMap::new();
+        let (wait, due) = known.next(at(awake, date));
+        assert!(due == wait.is_zero() && wait <= LOOK);
+        kani::assume(!due);
+        let then = at(awake + wait + late, date + wait + late);
+        let (_, due) = known.next(then);
+        let half = known.lifetime / 2;
+        assert!(then.since(known.asked) <= half + late);
+        assert!(due || then.since(known.asked) < half);
+        kani::cover!(due);
+        kani::cover!(!due);
+    }
+
+    /// Whoever is in use and needn't be renewed yet still is allowed to the next time, for as long as
+    /// it takes to ask once more.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn also_for_who_may_send_something() {
+        let (awake, date, late) = (some_time(), some_time(), late());
+        let known = any_known(at(Duration::ZERO, Duration::ZERO), ([9; 4], 1).into());
+        let its = known.permissions.values().next();
+        kani::assume(its.is_some_and(|its| {
+            let unused = at(awake, date).0.saturating_duration_since(its.last_used);
+            unused < IN_USE
+        }));
+        kani::assume(known.due(at(awake, date)).is_empty());
+        let wait = kani::any_where(|wait: &Duration| *wait <= LOOK) + late;
+        let then = at(awake + wait, date + wait);
+        let long = then.since(known.asked);
+        assert!(long + Duration::from_secs(10) <= PERMISSION_LIFETIME);
+        kani::cover!(!known.due(then).is_empty());
+    }
+}
