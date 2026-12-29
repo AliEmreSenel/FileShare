@@ -113,6 +113,10 @@ What each does by itself:
 | Relays | What's written into a link comes out of the one it was opened with, in order and without a gap, or whoever has it hears that it ended. Whoever dials is told if it's refused. Two clients and the relay between them, with any two channels: what's on its way, and which message follows which call, is written down in the proof | `fileshare-rendezvous`, `links.rs`, `channels.rs` |
 | Relays | One that's known to be another is never taken for the one asked for. One that's wanted, used, or was just taken isn't closed for another, and what nobody uses ends. Up to three relays | `fileshare-rendezvous`, `book.rs` |
 | Relays, Bluetooth LE | However it's cut, what's read is what was sent, in order, and it only ends after all of it | `fileshare-rendezvous`, `client.rs`; `fileshare-bluetooth`, `l2cap.rs` |
+| Finding devices | In whatever order records of a device are found, the newest counts and its addresses come first. Older ones only fill up what's left, the oldest last. Up to three records | `fileshare-core`, `discovery.rs` |
+| BitTorrent, IPFS, Nostr | Whoever looks for a device tries a name under which it said last where it is, also when a week ends, and doesn't take that for too old. That's if the clocks' difference and the time since then are 15 hours at most together | `fileshare-core`, `hidden.rs` |
+| Local network | Whatever is said there, and wherever the clock is put: whoever is shown was heard of a moment ago, or mDNS has them and they were heard of within the hour. After a goodbye they go. There are never more than allowed | `fileshare-discovery`, `lan.rs` |
+| Bluetooth LE | Whoever is shown was read within the last minutes, with the newest they said. Nobody who is there has to go for another | `fileshare-bluetooth`, `ble.rs` |
 | TURN server | Whatever is asked for, and whenever: something is only carried to and from whom the client allowed, as long as it's allowed, and never to the server itself, unless private addresses are. Nobody has more than they may. Up to three clients with three permissions and channels | `fileshare-nat`, `turn/table.rs` |
 | TURN client | However many answers are lost, and however long the computer slept: what the server may have forgotten isn't used, and there's time to renew it | `fileshare-nat`, `turn/client.rs` |
 | QUIC, ICE | They share a port. What one side sends to get through a router, or to connect, gets to the part of the other that it's for, and never to another one | `fileshare-nat`, `datagram.rs` |
@@ -120,8 +124,8 @@ What each does by itself:
 | Bluetooth, sending to other devices | A file arrives whole or not at all, and is only said to have arrived if it did. Anything the other side sends is read without a crash, and never more is kept than was allowed | `fileshare-bluetooth`, `obex.rs` |
 | Compression, and parts that are here already | What they give is taken, or fails, in a valid state: `something_comes_packed`, `it_stays_packed`, `it_is_found`, `it_is_not_found_here` | `fileshare-core`, `engine/whole.rs` |
 
-TCP, WebRTC, the server, the local network, BitTorrent, IPFS and Nostr have no
-rules of their own beyond what's said above. That they connect and find devices is tested.
+TCP, WebRTC and the server have no rules of their own, nor have BitTorrent, IPFS and
+Nostr beyond what's said above. That they connect and find devices is tested.
 
 ## Someone in between
 
@@ -163,7 +167,7 @@ a pairing code. The checks don't run them.
 * That whatever looks the same is taken for the same name. What does is Unicode's
   list of letters that are easily confused.
 * That devices find each other over the DHT or Nostr when their clocks differ by
-  more than 15 hours. On the same network and at a server the clock is no matter.
+  more than 15 hours, less the time since it was last said (10 minutes at most, mostly). On the same network and at a server the clock is no matter.
 * What happens when the disk loses what it had saved, or when two devices have
   the same key, because someone copied FileShare's folder.
 * That it always finishes with modules: one can always keep a transfer waiting.
