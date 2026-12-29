@@ -42,6 +42,7 @@ for all of them. A state is valid if, among other things:
 | Whatever worked takes nothing back: a byte only gets further, until its file is in its place. Only what failed is done again | `check_on` in most steps |
 | Whatever worked gets it further: what's asked about and answered is looked for or waits for its turn, then comes, is written, saved, and put in its place. Whatever has the same content comes with it, or instead | `it_is_known_what_they_are`, `it_is_found`, `it_is_asked_for`, `it_comes`, `it_is_written`, `it_is_safe`, `it_is_moved`, `engine/pieces.rs` |
 | If all that's left can't be had now, it waits, and says why | `it_waits_for_what_cannot_be_had` |
+| As long as pages of the list are missing, the next one is on its way on an open connection, or asked for again, elsewhere if it's late. Each one that comes leaves one less | `engine/take.rs`, `pages` |
 
 ### Two devices, or more
 
@@ -76,6 +77,8 @@ first, and then that they do nothing but what the proof takes for granted
 | Every part of a large file is asked about unless it's here, and none twice | Files of up to two parts of 16 MiB | `engine/get.rs` |
 | Wherever a file may be cut, its chunks are all of it: none is empty or too long, and only the last is shorter than the shortest | Files of 12 bytes, 4 places to cut, chunks of 2 to 5 bytes | `cdc.rs` |
 | What's asked for is asked on a connection that answers, and what's stuck goes to another one | Up to three connections of any speed, with anything on its way | `engine/paths.rs` |
+| Whatever is noted as asked for was asked for on that connection, once. Whatever ends for it (an answer, a no, a connection that's gone, starting over) takes it out, and nothing else does | Two connections, for any one piece and part of the list, with up to two noted and two new ones at once | `engine/take.rs`, `requests`; `engine/shares.rs` |
+| If a piece was asked for on two connections and both answer, in any order, it's written, or asked for again | Two connections | `both_say_no`, `who_is_late_sends_it`, `who_is_asked_last_sends_it`, `both_send_it` |
 | What's asked for, or waits for a slow disk or module, is never more than there's room for. Whatever a sender sends, also unasked or longer than asked for: what's kept is never more than half as much again, and two messages of each transfer | Any sizes, and any number of transfers | `engine/line.rs` |
 | What's asked about, what's said of it, and what's sent together is never more than the other side takes | Up to three pieces that wait to go together | `engine/get.rs`, `cdc.rs`, `engine/give.rs` |
 
@@ -132,7 +135,7 @@ What each does by itself:
 | QUIC, ICE | They share a port. What one side sends to get through a router, or to connect, gets to the part of the other that it's for, and never to another one | `fileshare-nat`, `datagram.rs` |
 | ICE | Anything that anyone sends there is read without a crash, and the address one side writes is the one the other reads | `fileshare-nat`, `stun/codec.rs` |
 | Bluetooth, sending to other devices | A file arrives whole or not at all, and is only said to have arrived if it did. Anything the other side sends is read without a crash, and never more is kept than was allowed | `fileshare-bluetooth`, `obex.rs` |
-| Changing pieces, compression too | What modules did to a piece is undone last one first, and it's what it was, however many there are. If one is another one by then, the hash or the length shows it | `fileshare-core`, `engine/change.rs` |
+| Changing pieces, compression too | What modules did to a piece is undone last one first, and it's what it was, however many there are. If one is another one by then, the hash or the length shows it, and it's named | `fileshare-core`, `engine/change.rs` |
 | Changing pieces | Whatever modules come, go or fail on either side, and whenever: pieces are only changed by what both have, as far as each knows, or that's about to be agreed on anew. If one is missing, the transfer waits, says why, and tries again | `fileshare-core`, `engine/change.rs` |
 | Compression, and parts that are here already | What they give is taken, or fails, in a valid state: `something_comes_packed`, `it_stays_packed`, `it_is_found`, `it_is_not_found_here` | `fileshare-core`, `engine/whole.rs` |
 
@@ -165,8 +168,6 @@ a pairing code. The checks don't run them.
   trust does. The user trusts them with it.
 * What a module that can `receive` reads in the folder for received files. The
   user is told when they add it.
-* That a module which gives back something wrong of the right length is named. The piece
-  isn't taken, but it's said that the file has changed.
 * That a device's name for a week in a public network can't be told from any
   other's without its ID. That's how Tor hides its onion services, too. What a
   device's addresses give away by themselves, to whoever runs such a network,
