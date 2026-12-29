@@ -352,6 +352,11 @@ impl NodeBuilder {
             let id = rec.id;
             let mut t = Transfer::restore(rec, &store, &drives);
             t.meets(self.identity.peer_id());
+            // They were blocked, and it ended before this was over too.
+            let blocked = state.peers.get(&t.rec.peer).is_some_and(|p| p.blocked);
+            if blocked && t.rec.deal.say(rules::Says::Stops) {
+                (t.rec.why, t.stale) = (None, true);
+            }
             state.transfers.insert(id, t);
         }
         state.sort_people();
@@ -2269,13 +2274,6 @@ impl Node {
         if self.is_shut_down() {
             return; // a dial that finished after shutdown must not revive us
         }
-        if self.is_blocked(&ch.remote) {
-            tracing::debug!(
-                "dropping session with blocked device {}",
-                ch.remote.fingerprint()
-            );
-            return;
-        }
         let SecureChannel {
             remote,
             suite,
@@ -2298,6 +2296,11 @@ impl Node {
         let (learn, refused);
         {
             let mut st = self.inner.st.lock().unwrap();
+            // They may just have been blocked.
+            if st.peers.get(&remote).is_some_and(|p| p.blocked) {
+                tracing::debug!("{} is blocked", remote.fingerprint());
+                return;
+            }
             if !st.let_in(&remote) {
                 tracing::debug!("too many strangers: not {}", remote.fingerprint());
                 return;

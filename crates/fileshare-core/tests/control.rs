@@ -1183,3 +1183,27 @@ async fn events_dont_have_all_of_many_files() {
         }
     }
 }
+
+/// It ended just after a device was blocked, and what they sent wasn't over yet: it is after the
+/// restart. Nobody else is asked for it either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_is_blocked_has_nothing_going_after_a_restart() {
+    let (net, disc, a, mut b, src, _) = setup(&[("a", 100_000)]).await;
+    let them = a.node.peer_id();
+    let took = offer(&a, &b, &src).await;
+    b.node.accept(took, AcceptOptions::default()).unwrap();
+    let id = offer(&a, &b, &src).await;
+    let done = |t: &TransferSummary| t.status == Status::Completed;
+    wait(&b.node, took, 10, "done", done).await;
+    b.node.shutdown();
+    let at = b.dir.join("state/peers.json");
+    let mut all: Vec<PeerEntry> = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+    let one = all.iter_mut().find(|p| p.peer == Some(them)).unwrap();
+    one.blocked = true;
+    std::fs::write(&at, serde_json::to_vec(&all).unwrap()).unwrap();
+    b.restart(&net, &disc).await;
+    let its = b.node.transfer(&id).unwrap().status;
+    assert!(matches!(its, Status::Cancelled { by_local: true, .. }));
+    assert!(b.node.accept(id, AcceptOptions::default()).is_err());
+    assert!(done(&b.node.transfer(&took).unwrap()));
+}
