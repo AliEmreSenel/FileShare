@@ -1268,12 +1268,6 @@ step! {
         let mut out = Asks::default();
         let next = all.0.asks_about_next(&[lane()], &mut out);
         let more = !matches!(next, Ok(None));
-        if let Ok(Some(of)) = &next {
-            let its = of.files.contains(&one().file);
-            assert!(!its || is && !held, "nobody wants it");
-            kani::cover!(its, "it's asked about");
-            kani::cover!(!its, "others are");
-        }
         if next.is_err() {
             all.0.lost_track(Error::Closed);
         }

@@ -1165,7 +1165,7 @@ mod questions {
     }
 
     /// Whatever the list is, and whatever was asked about before: what's asked about next is never
-    /// more than the sender takes.
+    /// more than the sender takes, and nothing that isn't wanted.
     #[kani::proof]
     #[kani::unwind(4)]
     #[kani::stub(Ranges::insert, crate::engine::ranges::known::insert)]
@@ -1183,10 +1183,13 @@ mod questions {
         any_one();
         let mut it = ManuallyDrop::new(known::any(None));
         let list = ManuallyDrop::new(list::known::any());
+        let wanted = known::is_wanted(&it) && !known::is_held(&it);
         let Ok(Some(of)) = it.next_region(&list) else {
             return;
         };
-        assert!(of.fits());
+        let its = of.files.contains(&one().file);
+        assert!(of.fits() && (wanted || !its));
+        kani::cover!(its, "it's asked about");
         kani::cover!(of.files.end - of.files.start == FILES, "many files");
         kani::cover!(of.bytes.end - of.bytes.start == WINDOW, "a lot");
     }
