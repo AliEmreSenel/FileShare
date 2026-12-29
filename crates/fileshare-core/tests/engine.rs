@@ -1833,6 +1833,16 @@ async fn modules_get_all_that_arrived() {
     for again in [true, false] {
         b.restart(&net, &disc).await;
         let keeper = Arc::new(Keeper::default());
+        if again {
+            // The first time nobody can say which files came.
+            let list = b.dir.join(format!("state/transfers/{id}/list"));
+            let away = b.dir.join("away");
+            std::fs::rename(&list, &away).unwrap();
+            b.node.changers().add(keeper.clone());
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(keeper.asked.load(Ordering::Relaxed), 0);
+            std::fs::rename(&away, &list).unwrap();
+        }
         b.node.changers().add(keeper.clone());
         if again {
             until("again", &|| !keeper.got.lock().unwrap().is_empty()).await;

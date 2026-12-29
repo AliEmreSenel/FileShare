@@ -819,13 +819,13 @@ impl Node {
                 }
                 Ok(all)
             });
-            let there = match there.await {
-                Ok(Ok(there)) => there,
-                Ok(Err(e)) => {
-                    tracing::warn!("what arrived with {} isn't handed on: {e}", about.id);
+            let there = match super::joined(there.await) {
+                Ok(there) => there,
+                Err(e) => {
+                    tracing::warn!("what arrived with {} isn't handed on yet: {e}", about.id);
+                    node.with(&about.id, |t| t.handing = false);
                     return;
                 }
-                Err(_) => return,
             };
             let named = |(of, _): &(super::list::Listed, PathBuf)| Named {
                 name: of.entry.path.clone(),
