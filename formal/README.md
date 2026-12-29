@@ -21,6 +21,9 @@ these leads to a valid one:
 * the disk writes, saves and moves, fails to, is full, or isn't there any more
 * the list of files can't be read, at any time
 * FileShare ends, at any time, and starts again with what was saved
+* its user or FileShare itself says yes, also before all of the list is here; more of the list
+  comes, and all of it is here, safe or not
+* someone answers late, whatever they were asked before it was cancelled, ended, or started over
 * the user pauses, goes on, wants other files, tries again, or goes on without some
 
 That's done for one file and one byte of it that nothing is said of, so it holds
@@ -43,13 +46,17 @@ for all of them. A state is valid if, among other things:
 | Whatever worked gets it further: what's asked about and answered is looked for or waits for its turn, then comes, is written, saved, and put in its place. Whatever has the same content comes with it, or instead | `it_is_known_what_they_are`, `it_is_found`, `it_is_asked_for`, `it_comes`, `it_is_written`, `it_is_safe`, `it_is_moved`, `engine/pieces.rs` |
 | If all that's left can't be had now, it waits, and says why | `it_waits_for_what_cannot_be_had` |
 | As long as pages of the list are missing, the next one is on its way on an open connection, or asked for again, elsewhere if it's late. Each one that comes leaves one less | `engine/take.rs`, `pages` |
+| Whatever comes after a transfer is over changes nothing of what's here of it. Only a file that was on its way gets its place, and it's deleted if its user wanted that | `nothing_is_…_once_it_is_over`, `it_gets_its_place_once_it_is_over` |
+| What's made safe is what was there when that began, not what comes meanwhile, nor what someone was still at when FileShare ended | `what_came_meanwhile_is_not_safe_yet`, `what_is_made_safe_stays_first_…`, `fileshare_ends` |
+| Nothing is said of a file that isn't in the list yet, whatever is done with others. Then it's asked about like any other | `it_stays_unknown_if_…`, `it_comes_into_the_list` |
+| If several are written or made safe together and the first fails, the others are taken as if they were alone | `it_is_written_after_…`, `it_is_safe_after_…` |
 
 ### Two devices, or more
 
 | Proven | Where |
 | --- | --- |
 | Sender and receiver may do anything at any time (pause, resume, accept, cancel, start again, lose the connection), and messages may come late, twice, or in another order. Files move only if both want that and nobody waits. Once they're connected, both know the same after three messages, and nobody waits for ever for something that's over | `engine/rules.rs` |
-| One set back to an older state, as from a backup, catches up. Whatever the other one says, also against all rules, changes only what's known of that one | same |
+| One set back to an older state, as from a backup, catches up. Whatever the other one says, also against all rules, changes only what's known of that one, and it can always be ended here | same |
 | However many devices send the same to each other: one that promises something and doesn't send it is waited for once at most, and in the end the sender is asked | `engine/shares.rs` |
 | Whatever is asked of a sender, also beyond the end or for somebody else's transfer: only what's sent to that device, and not left out, is read, from where it is in its file. Each piece and page asked for gets one answer, or it's over, or it's tried again. What's asked for over another connection is taken back from the first, and that's said there | `engine/give.rs` |
 | Files that can't be read are held once each, with the reason, and looked for again as long as there are any. Once one can be read again, the receiver is told to ask again | `engine/give.rs` |
@@ -58,6 +65,68 @@ for all of them. A state is valid if, among other things:
 
 A receiver takes anything from anyone, as the steps above do. So with any number of
 devices, honest or not, each of them stays in a valid state.
+
+### Why both end with the same files
+
+No proof says that by itself, since it takes any number of steps. It follows from the others, for
+two honest devices, if from some time on nobody changes their mind, files, modules and disks work
+and stay as they are, whatever was begun ends, and whenever one looks for the other they're
+connected for long enough to get answers.
+
+1. **Nothing leads out of a valid state.** It begins in one (`it_begins`, `it_is_accepted`,
+   `it_starts`), and whatever happens leads from one to another (`engine/whole.rs`,
+   `whatever_happens`). That's all that can happen: see the list below.
+2. **Both know what the other one wants.** As long as it isn't over, one of them looks for the other,
+   unless both wait and know that (`one_of_them_looks_for_the_other`). Once they're connected, three
+   messages are enough. Then both say that it's over, with the same end, or that it runs, or who
+   waits for what (`after_three_messages_both_know_the_same`).
+3. **If it runs and something is missing, something is under way or is next**
+   (`something_is_left_to_do`, `it_never_stands_still`), and the loop does that when it's time
+   (`someone_wakes_it`).
+4. **What's under way ends.** Whatever is asked for is noted with the connection it was asked over
+   (`what_is_asked_for_is_noted`, `what_is_asked_about_is_noted`, `the_next_page_is_asked_for`).
+   There it's answered, or taken back and that's said (`engine/asked.rs`, `each_piece_has_an_answer`,
+   `a_page_has_an_answer`, `what_was_asked_for_is_cut`, `what_is_taken_back_is_said`), or the
+   connection ends. Each of these takes the note away, and nothing else does (`requests` in
+   `engine/take.rs`). If it was late and asked for over another one too, either answer will do
+   (`both_send_it`).
+5. **Then it's further than before.** For each byte there are eight steps: it's asked what it's part
+   of, that's looked for here, it waits for its turn, it's asked for, written, here, safe, and in its
+   place. What each is for gets it to the next one at least, and there's room for what was asked for
+   (`there_is_room_for_all_that_comes`). Of the list a page less is missing (`a_page_comes`). Only
+   what failed leads back, and that's over by now. So it can't go on for ever.
+6. **In the end nothing is missing.** Then it says that it's complete, and that's so
+   (`it_is_settled`), and by 2. both say it. Or the sender can't read what's missing: then both say
+   that it waits, and why (`it_waits_for_what_cannot_be_had`), and it's looked for again within about
+   a minute (`it_is_looked_at_again_soon`).
+
+With others who are sent the same, 4. holds too: what one of them doesn't send is asked of the sender
+in the end (`a_promise_counts_once`, `the_sender_is_asked_in_the_end`). Whoever isn't honest can keep
+their own transfer waiting, or send what's wrong. That's noticed and never counts
+(`it_is_something_else`), and nobody else's waits for it (`each_line_has_its_turn`).
+
+That nothing else changes a transfer was found by reading: every function that changes what a valid
+state is about, and what shows that it leads to another one.
+
+| Changed by | Shown by |
+| --- | --- |
+| `Transfer::{new, read, restore}`, `Get::new` | `it_begins`, `it_starts_again` |
+| `accepts`, `choose` | `it_is_accepted`, `others_are_wanted` |
+| `on_list`, `hears_page`, `has_list` | `a_page_comes`, `more_of_its_list_comes`, `it_comes_into_the_list`, `all_of_its_list_is_here` |
+| `learns`, `asks_about_next`, `next_region`, `next_window` | `it_asks_about_files`, `what_is_asked_about_is_noted`, `what_nobody_answers_is_asked_elsewhere` |
+| `knows`, `known`, `asks_later`, `unseek` | `it_is_known_…`, `it_is_told_…` |
+| `not_these`, `hold`, `unhold`, `leave`, `leave_held`, `tries_all` | `some_are_gone`, `it_goes_on_without_some`, `all_is_tried_again` |
+| `finds`, `not_here` | `it_is_found…`, `it_is_not_found_here` |
+| `asks_for`, `ask`, `rescue` | `it_is_asked_for`, `what_is_late_is_asked_for_elsewhere` |
+| `comes`, `expects`, `expects_one`, `places`, `comes_packed`, `stays_packed` | `it_comes…`, `another_sends_it`, `something_comes_packed`, `it_stays_packed` |
+| `comes_not`, `hears_without`, `nothing_comes`, `they_lost` | `it_does_not_come`, `two_do_not_come`, `a_session_ends`, `another_…` |
+| `wrote`, `notes`, `not_written`, `is_wrong` | `it_is_written…`, `it_is_something_else`, `it_cannot_be_written`, `its_folder_is_not_there` |
+| `starts_keeping`, `unsafe_ones`, `kept`, `lose` | `it_is_made_safe`, `it_is_safe…`, `some_of_it_is_lost…`, `it_cannot_be_made_safe`, `what_came_meanwhile_is_not_safe_yet` |
+| `moved`, `has_place`, `has_no_place`, `placed`, `not_saved` | `it_is_being_moved`, `it_is_moved`, `it_cannot_be_moved`, `it_cannot_be_noted_where_it_goes`, `it_gets_its_place_once_it_is_over` |
+| `looks`, `looked`, `found`, `lose_files`, `closes`, `lost_track`, `starts_over` | `it_is_looked_for…`, `it_is_looked_at`, `it_cannot_be_looked_at`, `it_starts_over`, and every step in which the list fails |
+| `stops`, `nothing_waits`, `rests` | `it_stops…`, `it_rests` |
+| `settles`, `cancels`, `ends`, `let_go`, `close` | `it_is_settled`, `its_user_ends_it`, `it_ends_by_itself`, `it_is_let_go`, `fileshare_ends` |
+| `Pieces::…`, `Ranges::…` | in the steps above, and the real ones in `engine/pieces.rs` and `engine/ranges.rs` |
 
 ### What it stands on
 
@@ -75,11 +144,13 @@ first, and then that they do nothing but what the proof takes for granted
 | Whatever a file is called, it's put in its folder, on every system. No two files of a list have the same place, and none is where another one has its folder, also if folders get new names | Names of up to 6 letters and paths of up to 5, of ASCII. New names of one letter | `manifest.rs`, `engine/list.rs` |
 | Every piece that's known and not here is in one state. Of those with the same content one comes, and whoever waits for it gets it too, or one of those that wait comes instead | Any state of up to two pieces, and one more | `engine/pieces.rs` |
 | Every part of a large file is asked about unless it's here, and none twice | Files of up to two parts of 16 MiB | `engine/get.rs` |
+| It's known of each file how much of it there has to be: up to its last byte that's here | Up to two files and bytes | `engine/get.rs` |
 | Wherever a file may be cut, its chunks are all of it: none is empty or too long, and only the last is shorter than the shortest | Files of 12 bytes, 4 places to cut, chunks of 2 to 5 bytes | `cdc.rs` |
 | What's asked for is asked on a connection that answers, and what's stuck goes to another one | Up to three connections of any speed, with anything on its way | `engine/paths.rs` |
 | Whatever is noted as asked for was asked for on that connection, once. Whatever ends for it (an answer, a no, a connection that's gone, starting over) takes it out, and nothing else does | Two connections, for any one piece and part of the list, with up to two noted and two new ones at once | `engine/take.rs`, `requests`; `engine/shares.rs` |
 | If a piece was asked for on two connections and both answer, in any order, it's written, or asked for again | Two connections | `both_say_no`, `who_is_late_sends_it`, `who_is_asked_last_sends_it`, `both_send_it` |
 | What's asked for, or waits for a slow disk or module, is never more than there's room for. Whatever a sender sends, also unasked or longer than asked for: what's kept is never more than half as much again, and two messages of each transfer | Any sizes, and any number of transfers | `engine/line.rs` |
+| If there's no room for all that came, what stays is what was asked for, once each, with its own bytes | Two pieces, of two bytes and one | `engine/take.rs` |
 | What's asked about, what's said of it, and what's sent together is never more than the other side takes | Up to three pieces that wait to go together | `engine/get.rs`, `cdc.rs`, `engine/give.rs` |
 
 ### What waits, and limits
@@ -201,6 +272,7 @@ a pairing code. The checks don't run them.
     (`engine/fsio.rs`).
   * Connections and queues keep what's in them in order. A relay's number for a channel is
     only used again, 2^31 channels later, once nothing is on its way for the last one.
+  * Whatever creates an unfinished file is done with that before the file is moved.
   * Whatever is begun ends at some time, well or not: writing, saving, moving, and
     what a module was asked to do.
   * What's done with many files or parts one after the other is as many steps, so
