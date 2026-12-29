@@ -46,6 +46,9 @@ for all of them. A state is valid if, among other things:
 | Sender and receiver may do anything at any time (pause, resume, accept, cancel, start again, lose the connection), and messages may come late, twice, or in another order. Files move only if both want that and nobody waits. Once they're connected, both know the same after three messages, and nobody waits for ever for something that's over | `engine/rules.rs` |
 | One set back to an older state, as from a backup, catches up. Whatever the other one says, also against all rules, changes only what's known of that one | same |
 | However many devices send the same to each other: one that promises something and doesn't send it is waited for once at most, and in the end the sender is asked | `engine/shares.rs` |
+| Whatever is asked of a sender, also beyond the end or for somebody else's transfer: only what's sent to that device, and not left out, is read, from where it is in its file. Each piece and page asked for gets one answer, or it's over, or it's tried again. What's asked for over another connection is taken back from the first, and that's said there | `engine/give.rs` |
+| Files that can't be read are held once each, with the reason, and looked for again as long as there are any. Once one can be read again, the receiver is told to ask again | `engine/give.rs` |
+| What several are sent is only passed on if it's here, and only while everybody agrees, also if that ends while it's read | `engine/shares.rs` |
 
 A receiver takes anything from anyone, as the steps above do. So with any number of
 devices, honest or not, each of them stays in a valid state.
@@ -192,8 +195,9 @@ a pairing code. The checks don't run them.
   * One transfer changes fewer than 2^64 times.
   * The clock of a device that made a group isn't behind what it said before it was set
     back to a backup.
-* How the sender finds and reads what it's asked for. What's wrong with it is noticed by the
-  receiver, which is proven. That it answers at all is tested.
+* How a sender picks the transfer and the connection that a message is about, how the proven
+  parts of an answer are joined, and pieces that a module other than compression changes
+  before they're sent. What's wrong with those is noticed by the receiver, which is proven.
 * How fast anything is: tested.
 * That what the proven parts decide is done: reading, sending, and deleting what's left
   of a transfer. That's tested, also with everything happening at random (`engine/chaos.rs`).
