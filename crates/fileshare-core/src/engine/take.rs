@@ -2485,3 +2485,702 @@ mod pages {
         }
     }
 }
+
+/// The same for pieces, and for what files are made of: for one piece and one region that nothing else is
+/// said of, with two sessions and another one of each at once.
+#[cfg(kani)]
+mod requests {
+    use super::*;
+    use crate::engine::{
+        crash::kept,
+        get::known::maybe,
+        line, list,
+        pieces::{self, Pieces},
+        shares,
+        whole::{anything, elapsed, now},
+    };
+    use std::{
+        alloc::Allocator, cmp::PartialEq as Same, mem::ManuallyDrop, ops::Range, ptr::write,
+    };
+
+    /// Who sends it, and one of the others.
+    const WHO: [PeerId; 2] = [PeerId([1; 32]), PeerId([2; 32])];
+
+    /// In place of [`paths`]'s, which are proven there: any of the paths that there are, or none.
+    fn pick(lanes: &[Lane], _: u64, _: u64, _: bool) -> Option<usize> {
+        kani::any_where(|on: &Option<usize>| on.is_none_or(|on| on < lanes.len()))
+    }
+
+    fn rescuer(lanes: &[Lane], from: usize, _: u64, _: (Duration, bool)) -> Option<usize> {
+        kani::any_where(|on: &Option<usize>| on.is_none_or(|on| on < lanes.len() && on != from))
+    }
+
+    /// In place of [`Vec`]'s: it takes up room for four the first time, and more isn't needed here.
+    fn push<T, A: Allocator>(all: &mut Vec<T, A>, one: T) {
+        let n = all.len();
+        unsafe {
+            if all.capacity() == 0 {
+                let new = Vec::with_capacity_in(4, std::ptr::read(all.allocator()));
+                write(all, new);
+            }
+            assert!(n < 4 && all.capacity() >= 4);
+            write(all.as_mut_ptr().add(n), one);
+            all.set_len(n + 1);
+        }
+    }
+
+    fn push_all<T: Clone, A: Allocator>(all: &mut Vec<T, A>, some: &[T]) {
+        match some {
+            [] => {}
+            [one] => push(all, one.clone()),
+            _ => panic!("that's more than a byte"),
+        }
+    }
+
+    fn reserve<T, A: Allocator>(all: &mut Vec<T, A>, more: usize) {
+        assert!(all.capacity() - all.len() >= more);
+    }
+
+    /// In any order.
+    fn sort<T, F: FnMut(&T, &T) -> bool>(all: &mut [T], _: &mut F) {
+        if all.len() == 2 && kani::any() {
+            all.swap(0, 1);
+        }
+    }
+
+    /// Only when it should be there depends on that.
+    fn finish(_: &Lane, _: u64) -> Option<f64> {
+        None
+    }
+
+    fn time(_: f64) -> Duration {
+        Duration::new(kani::any_where(|s| *s <= 600), 0)
+    }
+
+    /// Up to two that wait. That these are two, and none if nothing is left, is proven of the real one.
+    fn next_pieces(
+        _: &mut Transfer,
+        _: &PeerId,
+        _: (usize, u64),
+        _: Instant,
+    ) -> (get::Few<At>, bool) {
+        let mut some = get::Few::default();
+        let (a, b): (At, At) = kani::any();
+        kani::assume(a.0 != b.0);
+        if kani::any() {
+            some.push(a);
+            if kani::any() {
+                some.push(b);
+            }
+        }
+        let none = some.is_empty() && kani::any();
+        (some, none)
+    }
+
+    kept! {
+        /// What's asked for next waits, and nothing is in it twice. None are left only if none wait.
+        #[kani::unwind(4)]
+        fn what_waits_is_next() {
+            let mut t = any([None; 2]);
+            let piece = || Piece { len: kani::any_where(|n| *n > 0), ..anything() };
+            let both = [(piece(), kani::any()), (piece(), kani::any())];
+            t.get.pieces = pieces::known::both(both);
+            let most = (kani::any(), kani::any());
+            let (some, none) = t.next_pieces(&WHO[0], most, now());
+            let [a, b, c] = some.each();
+            assert!(c.is_none() && (a.is_none() || a.map(|a| a.0) != b.map(|b| b.0)));
+            for one in [a, b].into_iter().flatten() {
+                assert!(t.get.pieces.place(one.0) == Some(Where::Todo));
+            }
+            assert!(!none || some.is_empty());
+            let waits = both[0].1 == Where::Todo || both[1].1 == Where::Todo;
+            assert!(none != waits);
+            kani::cover!(some.len() == 2, "both wait");
+            kani::cover!(waits && some.is_empty(), "no more is to come now");
+            kani::cover!(none, "none are left");
+        }
+    }
+
+    fn nothing(_: &mut Transfer, _: &mut [Lane], _: &mut Asks) -> Result<()> {
+        Ok(())
+    }
+
+    /// Some of those that someone else was asked for.
+    fn late(t: &Transfer, lanes: &[Lane], _: &PeerId, _: Instant) -> Vec<At> {
+        let mut some = Vec::new();
+        for one in t.inflight.each() {
+            if let Some((at, c)) = one {
+                if kani::any() && lanes[0].sess != c.sess && lanes[1].sess != c.sess {
+                    some.push((*at, c.len as u32));
+                }
+            }
+        }
+        some
+    }
+
+    fn soon(_: &Lane, _: u64) -> Option<f64> {
+        maybe(|| 1.0)
+    }
+
+    kept! {
+        /// What others are late with was asked of someone else than who it's about to be asked of, and
+        /// nothing is in it twice.
+        #[kani::unwind(4)]
+        #[kani::stub(std::vec::Vec::push, push)]
+        #[kani::stub(std::vec::Vec::reserve, reserve)]
+        #[kani::stub(core::slice::sort::unstable::sort, sort)]
+        #[kani::stub(Lane::finish, soon)]
+        #[kani::stub(Ranges::has_all, crate::engine::ranges::known::has_all)]
+        #[kani::stub(<PeerId as Same>::eq, shares::proofs::is_who)]
+        fn what_others_are_late_with_is_theirs() {
+            crate::engine::whole::any_one();
+            let mut t = any(kani::any());
+            t.swarm = maybe(|| shares::proofs::with_others([WHO[1], PeerId([3; 32])]));
+            let (lanes, at) = (two_lanes(), kani::any());
+            unsafe { AT = at };
+            let was = sess_of(&t, at);
+            let all = t.late(&lanes, &WHO[usize::from(kani::any::<bool>())], now());
+            let n = count(&all);
+            let theirs = was.is_some_and(|on| lanes[0].sess != on && lanes[1].sess != on);
+            assert!(n == 0 || n == 1 && theirs);
+            kani::cover!(all.len() == 2 && n == 1, "both are");
+            kani::cover!(n == 0 && theirs, "it's about to come");
+            std::mem::forget(all);
+        }
+    }
+
+    fn lane(sess: u64) -> Lane {
+        let few = || kani::any_where(|n| *n < 1 << 50);
+        Lane {
+            sess,
+            rate: None,
+            chunks: few() as _,
+            queued: few(),
+            benched: kani::any(),
+            silent: false,
+            was_idle: false,
+            recent: 0.0,
+            careful: false,
+        }
+    }
+
+    /// One that's being received, with up to two pieces and two regions that were asked for.
+    fn any(on_the_way: [Option<u64>; 2]) -> ManuallyDrop<Transfer> {
+        let mut t = ManuallyDrop::new(anything::<Transfer>());
+        let some = [region(), region()];
+        kani::assume(some[0] != some[1]);
+        let asked = |r| kani::any::<bool>().then(|| (r, question()));
+        let [a, b] = some;
+        unsafe {
+            write(&mut t.rec.id, TransferId([0; 16]));
+            write(&mut t.rec.peer, WHO[0]);
+            write(&mut t.rec.deal, kani::any());
+            write(&mut t.rec.why, None);
+            write(&mut t.folder, Folder::There);
+            write(&mut t.list, Some(list::known::any()));
+            write(&mut t.regions, HashMap::of([asked(a), asked(b), None]));
+            write(&mut t.inflight, line::known::two(on_the_way));
+            write(&mut t.line, line::known::line(None));
+            write(&mut t.page_from, None);
+            write(&mut t.swarm, None);
+            write(&mut t.get, get::known::any(None));
+            write(&mut t.looked, kani::any_where(|n| *n < 1 << 30));
+        }
+        // No list has more bytes, see [`List::add`].
+        kani::assume(on_the_way.iter().flatten().all(|at| *at < 1 << 60));
+        kani::assume(t.takes() && t.is_moving());
+        t
+    }
+
+    fn region() -> Region {
+        let ends = |r: &Range<u64>| r.start < r.end && r.end < 1 << 50;
+        Region {
+            files: kani::any_where(ends),
+            bytes: kani::any_where(ends),
+        }
+    }
+
+    fn question() -> Question {
+        Question {
+            sess: kani::any(),
+            at: now(),
+            waited: elapsed(&now()),
+        }
+    }
+
+    fn sess_of(t: &Transfer, at: u64) -> Option<u64> {
+        t.inflight.get(&at).map(|c| c.sess)
+    }
+
+    fn sess_about(t: &Transfer, of: &Region) -> Option<u64> {
+        t.regions.get(of).map(|q| q.sess)
+    }
+
+    /// The piece that nothing else is said of, and how often it's asked for over each of the two paths.
+    static mut AT: u64 = 0;
+    static mut SAID: [u32; 2] = [0; 2];
+
+    fn count(all: &[At]) -> u32 {
+        let mut n = 0;
+        for (at, _) in all {
+            n += u32::from(*at == unsafe { AT });
+        }
+        n
+    }
+
+    /// In place of [`Transfer::said`]: that this is what's asked for is proven of it below.
+    fn say(_: &Transfer, _: &PeerId, asks: &[Vec<At>], _: &mut Asks) {
+        unsafe { SAID = [count(&asks[0]), count(&asks[1])] };
+    }
+
+    /// If it was asked for, it was once, and that's where it's noted. If not, nothing is noted anew.
+    fn is_noted((was, now): (Option<u64>, Option<u64>), said: [u32; 2], lanes: &[Lane; 2]) {
+        match said {
+            [0, 0] => assert!(now == was, "it's noted, but nobody was asked"),
+            [1, 0] => assert!(now == Some(lanes[0].sess), "it's noted elsewhere"),
+            [0, 1] => assert!(now == Some(lanes[1].sess), "it's noted elsewhere"),
+            _ => panic!("it's asked for more than once"),
+        }
+    }
+
+    fn two_lanes() -> [Lane; 2] {
+        let lanes = [lane(kani::any()), lane(kani::any())];
+        kani::assume(lanes[0].sess != lanes[1].sess);
+        lanes
+    }
+
+    kept! {
+        /// What was collected for each path is said there, all of it, once: to the sender under the one
+        /// name, to the others under the one that all know.
+        #[kani::unwind(4)]
+        #[kani::stub(<PeerId as Same>::eq, shares::proofs::is_who)]
+        fn what_is_collected_is_said() {
+            let mut t = any([None; 2]);
+            let to = usize::from(kani::any::<bool>());
+            t.rec.id = TransferId([1; 16]);
+            t.swarm = maybe(|| shares::proofs::with_others([WHO[1], PeerId([3; 32])]));
+            let [a, b, c]: [At; 3] = kani::any();
+            let asks = [vec![a, b], vec![c]];
+            unsafe { AT = kani::any() };
+            let all = [count(&asks[0]), count(&asks[1])];
+            let mut out = Asks::default();
+            t.said(&WHO[to], &asks, &mut out);
+            let mut said = [0; 2];
+            for (on, m) in &out.said {
+                let Msg::Get { id, what } = m else {
+                    unreachable!()
+                };
+                let common = to == 1 && t.swarm.is_some();
+                assert!(id.0[0] == u8::from(!common));
+                said[*on] += count(what);
+            }
+            assert!(said[0] == all[0] && said[1] == all[1]);
+            kani::cover!(said[0] > 0 && said[1] > 0, "over both");
+            kani::cover!(said[0] + said[1] == 0, "only others");
+            std::mem::forget((asks, out));
+        }
+    }
+
+    kept! {
+        /// What doesn't come soon is asked for over another path: it's noted there from then on, and
+        /// it's asked for there once.
+        #[kani::unwind(4)]
+        #[kani::stub(core::slice::sort::unstable::sort, sort)]
+        #[kani::stub(std::vec::Vec::push, push)]
+        #[kani::stub(std::vec::Vec::reserve, reserve)]
+        #[kani::stub(paths::rescuer, rescuer)]
+        #[kani::stub(Lane::finish, finish)]
+        #[kani::stub(Duration::from_secs_f64, time)]
+        fn what_is_late_is_asked_for_elsewhere() {
+            let mut t = any(kani::any());
+            let mut lanes = two_lanes();
+            let at = kani::any();
+            unsafe { AT = at };
+            let was = sess_of(&t, at);
+            let mut asks = [Vec::new(), Vec::new()];
+            t.rescue(now(), (WHO[0], &mut lanes), &mut asks);
+            let said = [count(&asks[0]), count(&asks[1])];
+            let new = said[0] + said[1] > 0;
+            let now = sess_of(&t, at);
+            is_noted((was, now), said, &lanes);
+            assert!(!new || was.is_some() && was != now);
+            kani::cover!(asks[0].len() + asks[1].len() == 2 && new, "two at once");
+            kani::cover!(!new && was.is_some(), "it's left where it is");
+            std::mem::forget(asks);
+        }
+    }
+
+    /// In place of [`Transfer::rescue`], as proven above.
+    fn rescue(
+        t: &mut Transfer,
+        now: Instant,
+        (who, lanes): (PeerId, &mut [Lane]),
+        asks: &mut [Vec<At>],
+    ) {
+        let one = t.inflight.iter().next().map(|(at, c)| (*at, c.sess, c.len));
+        let Some((at, sess, len)) = one.filter(|_| kani::any()) else {
+            return;
+        };
+        let to = usize::from(lanes[0].sess == sess);
+        if lanes[1 - to].sess == sess {
+            t.ask(now, (who, &mut lanes[to]), at, len);
+            asks[to].push((at, len as u32));
+        }
+    }
+
+    fn asks(others: bool) {
+        let mut t = any([kani::any(), None]);
+        let whose = usize::from(others && kani::any());
+        if others {
+            t.swarm = Some(shares::proofs::with_others([WHO[1], PeerId([3; 32])]));
+        }
+        let mut lanes = two_lanes();
+        let mut cfg = ManuallyDrop::new(anything::<NodeConfig>());
+        cfg.max_inflight = kani::any_where(|n| *n < 1 << 20);
+        let at = kani::any();
+        unsafe { AT = at };
+        let was = sess_of(&t, at);
+        let room = kani::any_where(|n| *n < 1 << 60);
+        let done = t.asks(&cfg, WHO[whose], &mut lanes, kani::any(), room);
+        std::mem::forget(done.unwrap_or_else(|_| unreachable!()));
+        let (said, now) = (unsafe { SAID }, sess_of(&t, at));
+        is_noted((was, now), said, &lanes);
+        let new = said[0] + said[1] > 0;
+        kani::cover!(new && was.is_none(), "it's asked for");
+        kani::cover!(
+            new && was.is_some() && was != now,
+            "it's asked for elsewhere"
+        );
+        kani::cover!(!new && now.is_some(), "it's on its way");
+    }
+
+    /// Of what's asked for only that's looked at, and not how fast anything is.
+    macro_rules! asked {
+        ($(#[$about:meta])* fn $name:ident() $what:block) => {
+            kept! {
+                $(#[$about])*
+                #[kani::unwind(4)]
+                #[kani::stub(std::vec::Vec::push, push)]
+                #[kani::stub(std::vec::Vec::reserve, reserve)]
+                #[kani::stub(Transfer::learns, nothing)]
+                #[kani::stub(Transfer::next_pieces, next_pieces)]
+                #[kani::stub(Transfer::late, late)]
+                #[kani::stub(Transfer::rescue, rescue)]
+                #[kani::stub(Transfer::said, say)]
+                #[kani::stub(paths::pick, pick)]
+                #[kani::stub(Lane::finish, finish)]
+                #[kani::stub(Pieces::put, pieces::known::put)]
+                #[kani::stub(Pieces::waiting, pieces::known::waiting)]
+                #[kani::stub(Pieces::len, pieces::known::len)]
+                #[kani::stub(get::Get::wanted, get::known::wanted)]
+                #[kani::stub(get::Get::bytes, get::known::count)]
+                #[kani::stub(Duration::from_secs_f64, time)]
+                #[kani::stub(<PeerId as Same>::eq, shares::proofs::is_who)]
+                #[kani::stub(Instant::now, now)]
+                fn $name() $what
+            }
+        };
+    }
+
+    asked! {
+        /// Whatever is noted was asked for on that session, once, and whatever was asked for is noted.
+        fn what_is_asked_for_is_noted() { asks(false) }
+    }
+
+    asked! {
+        /// The same with one of the others who are sent it too, or if there are any.
+        fn what_is_asked_of_others_is_noted() { asks(true) }
+    }
+
+    /// In place of the real one: whichever is next, if any.
+    fn next_region(_: &mut get::Get, _: &List) -> Result<Option<Region>> {
+        fails()?;
+        Ok(maybe(region))
+    }
+
+    fn none_are_next(_: &mut get::Get, _: &List) -> Result<Option<Region>> {
+        Ok(None)
+    }
+
+    /// No list has more, see [`List::add`].
+    fn bytes<H: Ord + Copy>(_: &Pieces<H>) -> u64 {
+        kani::any_where(|n| *n < 1 << 60)
+    }
+
+    fn how_many<H: Ord + Copy>(_: &Pieces<H>) -> usize {
+        kani::any_where(|n| *n < 1 << 60)
+    }
+
+    fn nothing_said() -> Asks {
+        Asks {
+            said: Vec::with_capacity(4),
+            bytes: 0,
+            late: Vec::with_capacity(4),
+        }
+    }
+
+    /// How often this was asked, and on which session.
+    fn is_asked(said: &[(usize, Msg)], of: &Region, lanes: &[Lane; 2]) -> (u32, Option<u64>) {
+        let mut asked = (0, None);
+        for (on, m) in said {
+            let Msg::GetCuts { of: its, .. } = m else {
+                unreachable!()
+            };
+            if its == of {
+                asked = (asked.0 + 1, Some(lanes[*on].sess));
+            }
+        }
+        asked
+    }
+
+    kept! {
+        /// If nobody says what files are made of, that's asked elsewhere, once, and noted there.
+        #[kani::unwind(4)]
+        #[kani::stub(std::vec::Vec::push, push)]
+        #[kani::stub(get::Get::next_region, none_are_next)]
+        #[kani::stub(Pieces::waiting, bytes)]
+        #[kani::stub(Pieces::len, how_many)]
+        #[kani::stub(Instant::now, now)]
+        #[kani::stub(Instant::elapsed, elapsed)]
+        fn what_nobody_answers_is_asked_elsewhere() {
+            let mut t = any([None; 2]);
+            let (mut lanes, of, mut out) = (two_lanes(), region(), nothing_said());
+            let was = sess_about(&t, &of);
+            assert!(t.learns(&mut lanes, &mut out).is_ok());
+            let (n, on) = is_asked(&out.said, &of, &lanes);
+            let now = sess_about(&t, &of);
+            assert!(n <= 1 && now == on.or(was) && (n == 0 || was.is_some() && was != now));
+            kani::cover!(n == 1, "it's asked elsewhere");
+            kani::cover!(out.said.len() == 2, "both are");
+            kani::cover!(n == 0 && now.is_some(), "it's not that long ago");
+            std::mem::forget(out);
+        }
+    }
+
+    kept! {
+        /// One question after the other: each is asked once, and noted where it was. If the list can't
+        /// be read, nothing is noted anew.
+        #[kani::unwind(4)]
+        #[kani::stub(std::vec::Vec::push, push)]
+        #[kani::stub(get::Get::next_region, next_region)]
+        #[kani::stub(Instant::now, now)]
+        fn what_is_asked_about_is_noted() {
+            let mut t = any([None; 2]);
+            let (lanes, of, mut out) = (two_lanes(), region(), nothing_said());
+            let was = sess_about(&t, &of);
+            let next = t.asks_about_next(&lanes, &mut out);
+            let (n, on) = is_asked(&out.said, &of, &lanes);
+            let now = sess_about(&t, &of);
+            assert!(n <= 1 && now == on.or(was));
+            assert!(next.is_ok() || out.said.is_empty());
+            kani::cover!(n == 1 && was.is_none(), "it's asked");
+            kani::cover!(n == 0 && now.is_some(), "another one is asked, or none");
+            kani::cover!(next.is_err(), "nobody knows which they are");
+            std::mem::forget((next, out));
+        }
+    }
+
+    fn text(_: std::fmt::Arguments<'_>) -> String {
+        String::from(".")
+    }
+
+    fn unseek(_: &mut get::Get, _: &Region, _: &List) {}
+
+    fn fails() -> Result<()> {
+        match kani::any() {
+            true => Ok(()),
+            false => Err(Error::Closed),
+        }
+    }
+
+    fn starts_over(_: &mut get::Get, _: &List) -> Result<()> {
+        fails()
+    }
+
+    kept! {
+        /// Some sessions end: whatever was asked for there isn't noted any more, and all else is.
+        /// If it starts over, that's all of it.
+        #[kani::unwind(4)]
+        #[kani::stub(get::Get::unseek, unseek)]
+        #[kani::stub(get::Get::starts_over, starts_over)]
+        #[kani::stub(Pieces::put, pieces::known::put)]
+        #[kani::stub(Pieces::place, pieces::known::place)]
+        #[kani::stub(<PeerId as Same>::eq, shares::proofs::is_who)]
+        #[kani::stub(Instant::now, now)]
+        #[kani::stub(std::fmt::format, text)]
+        fn what_ends_takes_its_notes_along() {
+            let mut t = any(kani::any());
+            t.page_from = maybe(|| (kani::any(), now()));
+            let (at, of) = (kani::any(), region());
+            let noted = |t: &Transfer| {
+                [sess_of(t, at), sess_about(t, &of), t.page_from.map(|(on, _)| on)]
+            };
+            let was = noted(&t);
+            let (over, gone): (bool, [u64; 2]) = kani::any();
+            let ends = |on: u64| over || on == gone[0] || on == gone[1];
+            match over {
+                true => t.starts_over(),
+                false => t.nothing_comes(ends),
+            }
+            let now = noted(&t);
+            for n in 0..3 {
+                assert!(now[n] == was[n].filter(|on| !ends(*on)));
+                kani::cover!(was[n].is_some() && now[n].is_none() && !over, "it came from there");
+                kani::cover!(now[n].is_some(), "it comes from elsewhere");
+            }
+            assert!(!over || t.regions.is_empty() && t.inflight.is_empty());
+            kani::cover!(over && t.folder == Folder::New, "it can't start over yet");
+        }
+    }
+
+    kept! {
+        /// Someone says of two pieces that they don't come. If that's who was asked last, they aren't
+        /// noted any more. If it was asked for elsewhere since, that still counts.
+        #[kani::unwind(4)]
+        #[kani::stub(Pieces::put, pieces::known::put)]
+        #[kani::stub(Pieces::place, pieces::known::place)]
+        fn only_who_was_asked_last_can_say_no() {
+            let mut t = any(kani::any());
+            let (at, on, [a, b]): (_, _, [At; 2]) = kani::any();
+            let was = sess_of(&t, at);
+            t.hears_without(on, &[a, b], &[]);
+            let now = sess_of(&t, at);
+            let its = (a.0 == at || b.0 == at) && was == Some(on);
+            assert!(now == was.filter(|_| !its));
+            kani::cover!(its && !t.inflight.is_empty(), "they send the other one");
+            kani::cover!(its && t.inflight.is_empty(), "both don't come");
+            kani::cover!(!its && a.0 == at && now.is_some(), "it was asked for elsewhere");
+        }
+    }
+
+    fn nowhere(_: &mut Transfer, _: u64, _: u32) -> Vec<get::Write> {
+        Vec::new()
+    }
+
+    kept! {
+        /// If there's no room for all that comes, whatever was asked for and isn't longer than that is
+        /// let in still, once.
+        #[kani::unwind(4)]
+        #[kani::stub(std::vec::Vec::push, push)]
+        #[kani::stub(std::vec::Vec::extend_from_slice, push_all)]
+        #[kani::stub(Full::takes, room)]
+        fn what_was_asked_for_has_room() {
+            let t = any(kani::any());
+            let (at, a, b) = kani::any();
+            unsafe { AT = at };
+            let asked = t.inflight.get(&at).is_some_and(|c| c.len > 0);
+            let all = line::known::full(t.load());
+            let (what, data) = t.only_asked(vec![(a, 1), (b, 1)], vec![0; 2], &all);
+            let n = count(&what);
+            let its = u32::from(a == at) + u32::from(b == at);
+            assert!(n <= its && (!asked || its == 0 || n > 0));
+            assert!(data.len() == what.len(), "it's something else that's let in");
+            kani::cover!(asked && its == 1 && what.len() == 1, "only this one is");
+            kani::cover!(asked && its == 2 && n == 1, "it comes twice, and there's room for one");
+            kani::cover!(its > 0 && n == 0, "nobody asked for it");
+            std::mem::forget((what, data));
+        }
+    }
+
+    /// Whether there is any depends on much else.
+    fn room(_: &Full, _: u64, _: u64, _: u64) -> bool {
+        kani::any()
+    }
+
+    fn all_of_it(_: &Transfer, what: Vec<At>, data: Vec<u8>, _: &Full) -> (Vec<At>, Vec<u8>) {
+        (what, data)
+    }
+
+    kept! {
+        /// Whatever is let in isn't noted any more, whoever sends it and if it's wanted or not. All else
+        /// is noted as before.
+        #[kani::unwind(4)]
+        #[kani::stub(Transfer::only_asked, all_of_it)]
+        #[kani::stub(Transfer::places, nowhere)]
+        #[kani::stub(Pieces::put, pieces::known::put)]
+        #[kani::stub(Pieces::place, pieces::known::place)]
+        fn what_comes_is_not_waited_for() {
+            let mut t = any(kani::any());
+            let (at, a, b) = kani::any();
+            let was = sess_of(&t, at);
+            let all = line::known::full(t.load());
+            std::mem::forget(t.expects(None, vec![(a, 1), (b, 1)], Vec::new(), &all, None));
+            let now = sess_of(&t, at);
+            let its = a == at || b == at;
+            assert!(now == was.filter(|_| !its));
+            kani::cover!(its && was.is_some() && t.inflight.is_empty(), "it's one of them");
+            kani::cover!(a == b && its && was.is_some(), "it comes twice at once");
+            kani::cover!(!its && was.is_some(), "others come");
+        }
+    }
+
+    kept! {
+        /// The same if it has to be changed back first.
+        #[kani::unwind(4)]
+        #[kani::stub(Pieces::put, pieces::known::put)]
+        #[kani::stub(Pieces::place, pieces::known::place)]
+        fn what_comes_packed_is_not_waited_for() {
+            let mut t = any(kani::any());
+            let (at, of): (u64, At) = kani::any();
+            t.line = line::known::line(maybe(kani::any));
+            let was = sess_of(&t, at);
+            let all = line::known::full(t.load());
+            let packed = Packed { at: of, by: Vec::new(), data: Vec::new() };
+            let goes = t.comes_packed(packed, &all);
+            let now = sess_of(&t, at);
+            assert!(now == was.filter(|_| of.0 != at));
+            kani::cover!(of.0 == at && was.is_some() && goes.is_some(), "it's changed back");
+            kani::cover!(of.0 == at && was.is_some() && goes.is_none(), "nobody wants it any more");
+            kani::cover!(now.is_some(), "it's another one");
+            std::mem::forget(goes);
+        }
+    }
+
+    fn not_these(_: &mut Transfer, _: &[Not]) -> Result<Ranges> {
+        fails().map(|()| Ranges::default())
+    }
+
+    fn known(
+        _: &mut get::Get,
+        _: &Region,
+        _: Vec<(u32, Hash)>,
+        _: &Ranges,
+        _: &List,
+    ) -> Result<get::Few<Piece>> {
+        match kani::any() {
+            0u8 => Ok(Default::default()),
+            1 => Err(ErrorKind::Other.into()).map_err(Error::Io),
+            _ => Err(Error::Closed),
+        }
+    }
+
+    fn hold(_: &mut get::Get, _: Range<u64>, _: Why, _: Option<String>, _: &List) -> Result<()> {
+        fails()
+    }
+
+    kept! {
+        /// Whoever was asked says what some files are made of, or that they can't, or nonsense: nobody
+        /// waits for that any more, but for all else that was asked.
+        #[kani::unwind(4)]
+        #[kani::stub(get::Get::unseek, unseek)]
+        #[kani::stub(get::Get::known, known)]
+        #[kani::stub(get::Get::hold, hold)]
+        #[kani::stub(Transfer::not_these, not_these)]
+        #[kani::stub(Instant::now, now)]
+        #[kani::stub(std::fmt::format, text)]
+        fn what_is_answered_is_not_asked() {
+            let mut t = any([None; 2]);
+            let (its, of) = (region(), region());
+            let was = sess_about(&t, &of);
+            let cuts = Vec::new();
+            let not = [Not { files: 0..1, why: Why::Left, said: 0 }];
+            let not = &not[..kani::any_where(|n| *n <= 1)];
+            std::mem::forget(t.hears_cuts(&its, cuts, not, |_| kani::any()));
+            let now = sess_about(&t, &of);
+            // If the list can't be read, it's noted until it starts over.
+            assert!(now == was.filter(|_| its != of) || t.folder == Folder::New && now == was);
+            kani::cover!(its == of && was.is_some(), "it's this one");
+            kani::cover!(its != of && was.is_some(), "it's another one");
+        }
+    }
+}

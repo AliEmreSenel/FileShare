@@ -1267,6 +1267,19 @@ pub(super) mod known {
         }
     }
 
+    /// Up to two that were.
+    pub fn two(at: [Option<u64>; 2]) -> OnTheWay {
+        kani::assume(at[0].is_none() || at[0] != at[1]);
+        let [mut a, mut b] = at.map(asked);
+        let bytes = a.bytes + b.bytes;
+        let [a, b] = [&mut a, &mut b].map(|one| std::mem::take(&mut one.all).drain().next());
+        OnTheWay {
+            all: HashMap::of([a, b, None]),
+            bytes,
+            back: Back::default(),
+        }
+    }
+
     /// One that's being changed back, if any.
     pub fn line(unpacked: Option<u64>) -> Line {
         let here = kani::any_where(|n| *n <= 1 << 50);

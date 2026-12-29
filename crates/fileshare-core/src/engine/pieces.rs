@@ -515,6 +515,20 @@ pub(super) mod known {
         }
     }
 
+    /// These two that are somewhere, as proven of all above.
+    pub fn both<H: Ord + Copy>([a, b]: [(Piece<H>, Where); 2]) -> Pieces<H> {
+        kani::assume(a.0.at != b.0.at);
+        let waits = |(p, place): &(Piece<H>, Where)| (*place == Where::Todo).then_some((0, p.at));
+        let len = |of| waits(of).map_or(0, |_| u64::from(of.0.len));
+        let entry = |(p, place): (Piece<H>, Where)| Some((p.at, known(p, place)));
+        Pieces {
+            todo: BTreeSet::of([waits(&a), waits(&b), None]),
+            waiting: len(&a) + len(&b),
+            all: BTreeMap::of([entry(a), entry(b), None]),
+            ..Pieces::default()
+        }
+    }
+
     fn known<H>(piece: Piece<H>, place: Where) -> Known<H> {
         let rank = 0;
         Known { piece, place, rank }

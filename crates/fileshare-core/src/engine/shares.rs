@@ -1349,6 +1349,54 @@ pub(super) mod proofs {
         std::mem::forget((some, it));
     }
 
+    /// It's the next one's turn, or nobody's yet.
+    fn next<'a: 'a>(_: &Choice<'a>, at: u64) -> Option<u64> {
+        static mut SKIPS: bool = false;
+        let skips = unsafe { std::mem::replace(&mut *std::ptr::addr_of_mut!(SKIPS), true) };
+        kani::any_where(|on: &Option<u64>| {
+            if skips {
+                *on == Some(at)
+            } else {
+                on.is_none_or(|on| on >= at)
+            }
+        })
+    }
+
+    /// What someone is asked for next waits, and nothing is in it twice.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::stub(Ranges::has_all, crate::engine::ranges::known::has_all)]
+    #[kani::stub(Choice::next, next)]
+    fn nobody_is_asked_twice_at_once() {
+        any_one();
+        let piece = || Piece {
+            at: kani::any_where(|at| *at < 1 << 60),
+            len: kani::any_where(|n| *n > 0),
+            ..anything()
+        };
+        let both = [(piece(), kani::any()), (piece(), kani::any())];
+        let it = crate::engine::pieces::known::both::<u8>(both);
+        let has = any();
+        let choice = Choice {
+            has: kani::any::<bool>().then_some(&has),
+            round: 0,
+            part: 1,
+            turn: (0, 0),
+            have: Vec::new(),
+            soon: Vec::new(),
+        };
+        let mut from = kani::any();
+        let (some, _) = choice.some(&it, &mut from, 2, u64::MAX);
+        let [a, b, c] = some.each();
+        assert!(c.is_none() && (a.is_none() || a.map(|a| a.0) != b.map(|b| b.0)));
+        for one in [a, b].into_iter().flatten() {
+            assert!(it.place(one.0) == Some(crate::engine::get::Where::Todo));
+        }
+        kani::cover!(some.len() == 2, "both");
+        kani::cover!(some.is_empty(), "none");
+        std::mem::forget((some, it));
+    }
+
     /// Whatever one of the others says that they'll have soon, and how often: for the same byte
     /// nobody waits for longer than until it's looked through twice, and never again after that.
     #[kani::proof]
