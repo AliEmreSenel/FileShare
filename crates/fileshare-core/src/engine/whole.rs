@@ -2006,6 +2006,179 @@ step! {
     }
 }
 
+// ----- what comes once it's over ----------------------------------------------------
+
+/// What's so once it has ended, although who was at it may not be done yet.
+fn is_ended((t, jobs): &Any) -> bool {
+    let safe = one().bytes.is_empty() || ranges::known::has_byte(&t.get.got.safe);
+    let to_come = t.keeping && !get::known::is_done(&t.get).0 && (t.unwanted || safe);
+    let quiet = t.regions.is_empty() && t.inflight.is_empty();
+    !t.sends() && !t.is_open() && quiet && (!jobs.moves || to_come)
+}
+
+/// It ends like this while it's received. One that nobody has said yes to has nothing yet.
+fn it_ends(how: impl FnOnce(&mut Transfer)) {
+    let mut all = any();
+    let was = all.0.keeping;
+    how(&mut all.0);
+    kani::assume(!all.0.is_open());
+    all.0.ends();
+    assert!(is_ended(&all), "something still goes on");
+    kani::cover!(all.1.moves || was, "someone is still at it");
+}
+
+step! {
+    /// Its user doesn't want it any more, or not even what's here of it.
+    #[kani::stub(Transfer::placed_at, nothing_there)]
+    fn its_user_ends_it() {
+        it_ends(|t| {
+            let delete = kani::any();
+            assert!(t.cancels(delete).is_ok());
+            assert!(!delete || has(t) == (false, false, false));
+            kani::cover!(delete, "it's to be deleted");
+        });
+    }
+}
+
+/// Which files are to be deleted then isn't what this is about.
+fn nothing_there(_: &Transfer) -> Vec<(Listed, PathBuf)> {
+    Vec::new()
+}
+
+step! {
+    /// The other side ends it, or can't know of it any more. Or it has everything.
+    fn it_ends_by_itself() {
+        it_ends(|t| match kani::any() {
+            0u8 => _ = t.rec.deal.hear(kani::any(), kani::any()),
+            1 => t.rec.deal.over(kani::any()),
+            _ => _ = t.settles(),
+        });
+    }
+}
+
+/// One that has ended: see the last two.
+fn over() -> Any {
+    let all = some();
+    kani::assume(is_ended(&all));
+    all
+}
+
+/// What's said to be here of it: the byte, whether that's safe, and whether the file has its place.
+fn has(t: &Transfer) -> (bool, bool, bool) {
+    let safe = ranges::known::has_byte(&t.get.got.safe);
+    let (placed, _) = get::known::is_done(&t.get);
+    (get::known::is_here(&t.get).0, safe, placed)
+}
+
+/// Whatever comes of what was begun before that: nothing more of it is here, or goes on.
+fn nothing_comes_of(does: impl Fn(&mut Any)) {
+    let mut all = over();
+    let before = has(&all.0);
+    let was = all.0.rec.deal;
+    // Every way there is, one after the other: then the prover need not look at what isn't done.
+    let mut ended = |mine, theirs: Option<Says>| {
+        kani::assume(mine == was.mine.says && theirs.is_none_or(|says| says == was.theirs.says));
+        let deal = &mut all.0.rec.deal;
+        (deal.sends, deal.mine.says) = (false, mine);
+        if let Some(says) = theirs {
+            deal.theirs.says = says;
+        }
+        does(&mut all);
+        assert!(has(&all.0) == before, "something comes after it's over");
+        assert!(!all.0.is_open() && !all.0.takes());
+        kani::cover!(before.0, "some of it was here");
+    };
+    match kani::any() {
+        0u8 => ended(Says::Has, None),
+        1 => ended(Says::No, None),
+        2 => ended(Says::Stops, None),
+        3 => ended(Says::Thinks, Some(Says::Stops)),
+        _ => ended(Says::Takes, Some(Says::Stops)),
+    }
+}
+
+step! {
+    fn nothing_is_written_once_it_is_over() {
+        nothing_comes_of(|all| {
+            let piece = pieces::known::its(&all.0.get.pieces).map(|(piece, _)| piece);
+            let w = write(piece.unwrap_or_else(anything));
+            let out = all.0.wrote([(w, any_how())], kani::any(), kani::any());
+            assert!(out.said.is_none());
+            std::mem::forget(out);
+        });
+    }
+}
+
+step! {
+    fn nothing_is_safe_once_it_is_over() {
+        nothing_comes_of(|all| {
+            let (file, count, lost) = kani::any();
+            let how = if kani::any() { Ok(Vec::new()) } else { Err(ErrorKind::Other.into()) };
+            let kept = Kept { file, to: small::Arc::any(), count, lost, how };
+            let whole = all.0.kept(Ok([kept]));
+            assert!(whole.is_empty(), "it's moved after it's over");
+            assert!(!all.0.keeping);
+        });
+    }
+}
+
+step! {
+    fn nothing_is_found_once_it_is_over() {
+        nothing_comes_of(|all| {
+            let file = kani::any_where(|file| *file < one().files);
+            let found = Found {
+                folder: kani::any(),
+                within: kani::any(),
+                parts: small::BTreeMap::of([Some((file, kani::any())), None, None]),
+                placed: small::BTreeSet::of([Some(file), None, None]),
+            };
+            let begun = get::Begun::one(Some((file, kani::any())));
+            let done = all.0.looked((found, begun), Ok(()), None);
+            assert!(done.is_empty() && !all.0.looking);
+            all.0.has_list(Ok(()));
+            assert!(!all.0.looking);
+        });
+    }
+}
+
+step! {
+    /// It's on its way to its place when it ends. If it gets there it has it, unless its user wants
+    /// nothing of it: then it's only deleted.
+    fn it_gets_its_place_once_it_is_over() {
+        let mut all = over();
+        kani::assume(all.1.moves);
+        let (before, unwanted) = (has(&all.0), all.0.unwanted);
+        assert!(all.0.keeping, "nobody waits for it");
+        assert!(!before.2, "it has its place already");
+        if kani::any() {
+            all.0.has_no_place(one().file);
+            assert!(!has(&all.0).2);
+            return;
+        }
+        all.0.has_place(&its_entry(), &PathBuf::new());
+        assert!(has(&all.0) == (before.0, before.1, !unwanted));
+        assert!(unwanted || one().bytes.is_empty() || before.1, "it isn't all there");
+        kani::cover!(unwanted, "it's to be deleted");
+        kani::cover!(!unwanted, "it stays");
+    }
+}
+
+step! {
+    /// All that's left of it is what's shown, once nobody is at it any more.
+    fn it_is_let_go() {
+        let mut all = over();
+        kani::assume(all.0.is_over());
+        assert!(!all.0.keeping, "a file is still on its way");
+        // Nothing is sent of one that's received.
+        unsafe { std::ptr::write(&mut all.0.give, Default::default()) };
+        let before = has(&all.0);
+        all.0.let_go();
+        assert!(has(&all.0) == before && all.0.list.is_none());
+        assert!(all.0.regions.is_empty() && all.0.inflight.is_empty());
+        kani::cover!(before.2, "it has its place");
+    }
+}
+
 step! {
     /// What the next files are made of is asked about, as long as there are any.
     fn it_asks_about_files() {
