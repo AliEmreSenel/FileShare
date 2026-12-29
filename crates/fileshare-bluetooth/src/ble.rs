@@ -330,14 +330,9 @@ impl Discovery for BleDiscovery {
 
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
         self.shared.circle.seek(*peer);
-        Ok(self
-            .shared
-            .seen
-            .lock()
-            .unwrap()
-            .get(peer)
-            .map(|s| vec![s.record.clone()])
-            .unwrap_or_default())
+        let seen = self.shared.seen.lock().unwrap();
+        let here = seen.get(peer).filter(|s| s.is_nearby());
+        Ok(here.map(|s| s.record.clone()).into_iter().collect())
     }
 
     async fn nearby(&self) -> Result<Vec<SignedPeerRecord>> {
@@ -414,6 +409,30 @@ mod tests {
         assert_eq!(shared.peer_at("AA"), Some(id.peer_id()));
         assert_eq!(shared.found("AA", b"junk"), None);
         assert_eq!(shared.nearby().len(), 1);
+    }
+
+    /// Whoever looks for it would take that for an answer, and wait less for others.
+    #[tokio::test]
+    async fn who_left_is_not_found() {
+        let id = Identity::generate();
+        let ble = BleDiscovery::new(id.clone(), Arc::new(Off), Arc::default());
+        ble.shared.circle.seek(id.peer_id());
+        let value = trimmed(&record(&id, 2), &id, None, &Circle::default()).unwrap();
+        ble.shared.found("AA", &value);
+        assert_eq!(ble.lookup(&id.peer_id()).await.unwrap().len(), 1);
+        for seen in ble.shared.seen.lock().unwrap().values_mut() {
+            seen.at -= NEARBY_FOR;
+        }
+        assert!(ble.nearby().await.unwrap().is_empty());
+        assert!(ble.lookup(&id.peer_id()).await.unwrap().is_empty());
+    }
+
+    struct Off;
+    #[async_trait]
+    impl Beacon for Off {
+        async fn start(&self, _: Arc<Shared>) -> std::io::Result<Box<dyn Running>> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
     }
 
     #[test]
