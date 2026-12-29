@@ -154,6 +154,26 @@ impl Transfer {
         self.stale = true;
     }
 
+    /// These can't be read right now, whatever was wrong with some of them before.
+    fn holds(&mut self, files: Range<u64>, why: Why, what: Option<String>) {
+        if self.give.held.is_empty() {
+            self.looked = 0;
+            self.look_later();
+        }
+        let held = &mut self.give.held;
+        while let Some((&from, &(to, ..))) = held.range(..files.end).next_back() {
+            if to <= files.start {
+                break;
+            }
+            held.remove(&from);
+            // It's only some of them by now, and they don't know that of the others.
+            if from < files.start || to > files.end {
+                self.rec.deal.again();
+            }
+        }
+        held.insert(files.start, (files.end, why, what));
+    }
+
     /// The files that are something else by now, and where they are.
     pub fn changed(&self) -> Vec<(u64, PathBuf)> {
         let Some(list) = self.list.as_ref().filter(|_| self.rec.listed) else {
@@ -867,18 +887,8 @@ impl Node {
             all.push((files, why, what));
         }
         self.deals(id, |t| {
-            let none = t.give.held.is_empty();
             for (files, why, what) in &all {
-                let it = (files.end, *why, what.clone());
-                let before = t.give.held.insert(files.start, it);
-                // It's only this one by now, and they don't know that of the others.
-                if before.is_some_and(|(to, ..)| to > files.end) {
-                    t.rec.deal.again();
-                }
-            }
-            if none {
-                t.looked = 0;
-                t.look_later();
+                t.holds(files.clone(), *why, what.clone());
             }
         });
         self.emit_update(id);
@@ -1200,4 +1210,24 @@ fn read_source(
         seen.worth = Some(worth);
     }
     Ok((data, seen))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// First a whole folder isn't there, then only one file in it, then the folder again: each file
+    /// counts once, and they ask again for those that may be back.
+    #[test]
+    fn what_cannot_be_read_counts_once() {
+        let rec = Record::new(TransferId([0; 16]), PeerId([0; 32]), Deal::give());
+        let mut t = Transfer::new(rec, &Drives::default());
+        t.holds(0..5, Why::Away, None);
+        let before = t.rec.deal.mine.n;
+        t.holds(3..4, Why::Changed, None);
+        assert_eq!(t.give.held, [(3, (4, Why::Changed, None))].into());
+        assert!(t.rec.deal.mine.n > before);
+        t.holds(0..5, Why::Away, None);
+        assert_eq!(t.give.held, [(0, (5, Why::Away, None))].into());
+    }
 }
