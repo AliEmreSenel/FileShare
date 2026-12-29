@@ -399,3 +399,116 @@ mod tests {
         assert!(accepted > 1000, "{accepted}");
     }
 }
+
+#[cfg(kani)]
+pub(crate) mod proofs {
+    use super::*;
+
+    /// Any text of up to so many letters. Others than these are never more than letters to a disk.
+    pub fn text<const N: usize>() -> &'static str {
+        let all: &'static [u8; N] = Box::leak(Box::new(kani::any()));
+        let len = kani::any_where(|n| *n <= N);
+        for n in 0..N {
+            kani::assume(n >= len || all[n] < 128);
+        }
+        unsafe { std::str::from_utf8_unchecked(&all[..len]) }
+    }
+
+    /// The same as the standard library's, which looks at several at once.
+    pub fn first(letter: u8, of: &[u8]) -> Option<usize> {
+        let mut n = 0;
+        while n < of.len() {
+            if of[n] == letter {
+                return Some(n);
+            }
+            n += 1;
+        }
+        None
+    }
+
+    fn nothing(_: fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    /// Windows drops spaces and dots at the end, takes what's after a colon for something else, and
+    /// has devices by some names in every folder, whatever follows them.
+    fn is_plain(name: &[u8]) -> bool {
+        let mut end = first(b'.', name).unwrap_or(name.len());
+        while end > 0 && name[end - 1] == b' ' {
+            end -= 1;
+        }
+        let mut stem = [0; 6];
+        for n in 0..end.min(6) {
+            stem[n] = name[n].to_ascii_lowercase();
+        }
+        let device = match (end, &stem) {
+            (3, b"con\0\0\0" | b"prn\0\0\0" | b"aux\0\0\0" | b"nul\0\0\0") => true,
+            (4, [b'c', b'o', b'm', b'1'..=b'9', ..]) => true,
+            (4, [b'l', b'p', b't', b'1'..=b'9', ..]) => true,
+            (end, stem) => end == 6 && stem == b"conin$",
+        };
+        !device && !matches!(name, [.., b' ' | b'.']) && first(b':', name).is_none()
+    }
+
+    /// Whatever a name is that's taken, for every system it's one in this folder, and only that.
+    fn is_one(name: &[u8]) -> bool {
+        let no = |letter| first(letter, name).is_none();
+        no(b'/') && no(b'\\') && no(0) && is_plain(name)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::stub(core::slice::memchr::memchr, first)]
+    fn a_name_is_the_same_everywhere() {
+        let name = text::<6>();
+        // They're cut there.
+        kani::assume(first(b'/', name.as_bytes()).is_none());
+        let fits = unfit(name).is_none();
+        assert!(!fits || is_one(name.as_bytes()) && is_unfit(name).is_none());
+        kani::cover!(fits && name.len() == 6, "it's taken");
+        kani::cover!(
+            !fits && !is_plain(name.as_bytes()),
+            "it's something else on Windows"
+        );
+    }
+
+    /// These at least aren't taken.
+    fn is_unfit(name: &str) -> Option<&'static str> {
+        matches!(name.as_bytes(), b"" | b"." | b"..").then_some("")
+    }
+
+    /// What was added to the folder.
+    static mut ADDED: ([u8; 8], usize) = ([0; 8], 0);
+
+    /// The real one goes elsewhere if that's not just a name. If it is, it's added.
+    fn push<P: AsRef<Path>>(_: &mut PathBuf, name: P) {
+        let name = name.as_ref().as_os_str().as_encoded_bytes();
+        assert!(!matches!(name, b"" | b"." | b"..") && first(b'/', name).is_none());
+        let (all, len) = unsafe { &mut *std::ptr::addr_of_mut!(ADDED) };
+        all[*len] = b'/';
+        for n in 0..name.len() {
+            all[*len + 1 + n] = name[n];
+        }
+        *len += 1 + name.len();
+    }
+
+    /// Whatever someone sends, it's in the folder: under the name that it has there, and nowhere else.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::stub(core::slice::memchr::memchr, first)]
+    #[kani::stub(unfit, is_unfit)]
+    #[kani::stub(std::path::PathBuf::push, push)]
+    #[kani::stub(std::fmt::format, nothing)]
+    fn it_stays_in_its_folder() {
+        let path = text::<4>();
+        let joined = safe_join(Path::new("b"), path);
+        if joined.is_ok() {
+            let (added, len) = unsafe { ADDED };
+            assert!(added[0] == b'/' && len == path.len() + 1);
+            let n: usize = kani::any();
+            assert!(n >= path.len() || added[n + 1] == path.as_bytes()[n]);
+            kani::cover!(path.starts_with("a/"), "it may be in a folder of its own");
+        }
+        std::mem::forget(joined);
+    }
+}
