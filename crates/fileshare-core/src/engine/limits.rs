@@ -295,6 +295,7 @@ mod proofs {
             let (one, more) = (Duration::new(0, long), Duration::new(0, long + 1));
             assert!(let_through(rate, more) - let_through(rate, one) == i128::from(rate));
             assert!(let_through(rate, Duration::from_secs(1)) == i128::from(rate) * NANOS);
+            kani::cover!(one.is_zero());
         }
     }
 
