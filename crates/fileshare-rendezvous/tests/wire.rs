@@ -91,7 +91,6 @@ fn wire() -> Value {
                 name: Some("Alice".into()),
             },
         ),
-        ("Waiting", Msg::Waiting { files: 3 }),
         ("Signal", Msg::Signal { data: b"{}".into() }),
         (
             "Offer",
@@ -189,6 +188,7 @@ fn wire() -> Value {
             }),
         ),
         ("SharesGone", shares(Sharing::Gone)),
+        ("Waiting", Msg::Waiting { files: 3 }),
     ];
 
     let encoded_msgs: serde_json::Map<String, Value> = msgs

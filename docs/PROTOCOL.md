@@ -114,10 +114,11 @@ versions, for ever:
 | `Hello` | 0 | `version`, `agent`, `features`, `oldest` |
 | `Ping { n }`, `Pong { n }` | 1, 2 | `n` |
 | `Profile { name }` | 3 | what I call myself |
-| `Waiting { files }` | 4 | so many files wait here for you |
+| `Waiting { files }` | 17 | so many files wait here for you |
 
 A later version can add something at the end of one, which others don't look at.
-They ignore everything else. For that, the preamble, and `noise5-…` as one of the
+They ignore everything else. The first devices with version 5 left out `oldest`,
+which counts as 0. For that, the preamble, and `noise5-…` as one of the
 suites, have to stay as well.
 
 Version 0.2 knows nothing of this, and hangs up on any other. It's told in its own

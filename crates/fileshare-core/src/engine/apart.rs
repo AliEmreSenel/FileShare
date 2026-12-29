@@ -362,7 +362,7 @@ mod tests {
             (Msg::Ping { n: 7 }, b"\x01\x07"),
             (Msg::Pong { n: 7 }, b"\x02\x07"),
             (name, b"\x03\x01\x03Ann"),
-            (Msg::Waiting { files: 9 }, b"\x04\x09"),
+            (Msg::Waiting { files: 9 }, b"\x11\x09"),
         ];
         for (m, bytes) in all {
             assert_eq!(m.clone().encode().unwrap(), bytes);
@@ -370,6 +370,13 @@ mod tests {
             // A later one may say more.
             let more = [bytes, b"more"].concat();
             assert_eq!(Msg::decode_common(&more), Some(m));
+        }
+        // The first ones with version 5 end there, and all works with them.
+        match Msg::decode_common(b"\x00\x05\x02ab\x00") {
+            Some(Msg::Hello {
+                version, oldest, ..
+            }) => assert_eq!(Version::of(version, oldest), None),
+            other => panic!("{other:?}"),
         }
         let id = TransferId([7; 16]);
         let ours = Msg::Over { id, how: None }.encode().unwrap();
