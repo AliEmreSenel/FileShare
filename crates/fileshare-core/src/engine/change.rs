@@ -25,6 +25,7 @@ use crate::{
     Error, Result, PROTOCOL_VERSION,
 };
 use async_trait::async_trait;
+use futures::{future::BoxFuture, FutureExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -384,6 +385,30 @@ fn of(c: &dyn Changer) -> impl Fn(Error) -> Error + '_ {
     |e| Error::Other(format!("{}: {e}", c.name()))
 }
 
+/// What a piece of this length was before those changed it, the last one first. Each is asked for
+/// when it's needed.
+async fn unpack<'a>(
+    by: &'a [String],
+    piece: &Piece,
+    len: u32,
+    mut data: Vec<u8>,
+    there: impl Fn(&'a str) -> BoxFuture<'a, Result<Arc<dyn Changer>>>,
+) -> Result<Vec<u8>> {
+    for (before, name) in by.iter().enumerate().rev() {
+        let c = there(name).await?;
+        data = c.unpack(piece, &data).await.map_err(of(&*c))?;
+        let fits = match before {
+            0 => data.len() == len as usize,
+            _ => data.len() <= MAX_PACKED,
+        };
+        if !fits {
+            let why = "what it gave back isn't as long as it was";
+            return Err(of(&*c)(Error::Other(why.into())));
+        }
+    }
+    Ok(data)
+}
+
 impl Node {
     pub fn changers(&self) -> &Arc<Changers> {
         &self.inner.changers
@@ -623,46 +648,47 @@ impl Node {
     }
 
     async fn unpack(&self, ctx: &SessCtx, id: TransferId, packed: Packed) -> Result<Vec<u8>> {
-        let Packed { at, by, mut data } = packed;
-        let of_it = |t: &mut Transfer| {
-            let of = t.list.as_ref()?.at(at.0).ok()?;
-            Some((of, t.begins.clone()))
-        };
-        let (of_it, begins) = self.with(&id, of_it).flatten().ok_or_else(no_transfer)?;
+        let Packed { at, by, data } = packed;
+        let of_it = |t: &mut Transfer| t.list.as_ref()?.at(at.0).ok();
+        let of_it = self.with(&id, of_it).flatten().ok_or_else(no_transfer)?;
         let piece = Piece {
             id,
             file: of_it.index,
             index: at.0,
             name: of_it.entry.path,
         };
-        for name in by.iter().rev() {
-            let c = match name.as_str() {
-                ZSTD => Arc::new(Zstd),
-                name => self.changer(name).await?,
-            };
-            // Told only once of all the files, before the first chunk.
-            let begun = || self.with(&id, |t| t.begun.contains(name)) == Some(true);
-            if !begun() {
-                let _one = begins.lock().await;
-                let about = self.with(&id, |t| {
-                    let new = !t.begun.contains(name);
-                    new.then(|| About::of(t, true))
-                });
-                if let Some(mut about) = about.flatten() {
-                    about.theirs = self.theirs(&ctx.peer).remove(name);
-                    if !c.begin(&about).await.map_err(of(&*c))? {
-                        let why = "it doesn't take part here".into();
-                        return Err(of(&*c)(Error::Unsupported(why)));
-                    }
-                    self.with(&id, |t| t.begun.insert(name.clone()));
-                }
-            }
-            data = c.unpack(&piece, &data).await.map_err(of(&*c))?;
-            if data.len() > MAX_PACKED {
-                return Err(of(&*c)(Error::malformed("the piece grew too large")));
-            }
+        let there = |name| self.begun(ctx, &id, name).boxed();
+        unpack(&by, &piece, at.1, data, there).await
+    }
+
+    /// The changer that undoes something in a transfer. It's told only once of all the files,
+    /// before the first chunk.
+    async fn begun(&self, ctx: &SessCtx, id: &TransferId, name: &str) -> Result<Arc<dyn Changer>> {
+        if name == ZSTD {
+            return Ok(Arc::new(Zstd));
         }
-        Ok(data)
+        let c = self.changer(name).await?;
+        let begun = || self.with(id, |t| t.begun.contains(name)) == Some(true);
+        if begun() {
+            return Ok(c);
+        }
+        let begins = self
+            .with(id, |t| t.begins.clone())
+            .ok_or_else(no_transfer)?;
+        let _one = begins.lock().await;
+        let about = self.with(id, |t| {
+            let new = !t.begun.contains(name);
+            new.then(|| About::of(t, true))
+        });
+        if let Some(mut about) = about.flatten() {
+            about.theirs = self.theirs(&ctx.peer).remove(name);
+            if !c.begin(&about).await.map_err(of(&*c))? {
+                let why = "it doesn't take part here".into();
+                return Err(of(&*c)(Error::Unsupported(why)));
+            }
+            self.with(id, |t| t.begun.insert(name.into()));
+        }
+        Ok(c)
     }
 
     /// Where modules put the files they make for a transfer: next to where
@@ -1035,6 +1061,146 @@ fn check(new: &[SourceFile], given: &[SourceFile], out: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        cdc::How,
+        discovery::MemDiscovery,
+        engine::{AcceptOptions, NodeBuilder, NodeConfig, Reason, SendOptions, Status},
+        store::RateLimits,
+        transport::MemNetwork,
+        Identity,
+    };
+    use std::sync::atomic::AtomicU32;
+    use tokio::sync::Semaphore;
+
+    /// Locks each piece with its key, and opens it with the one the other side said it has.
+    struct Lock {
+        key: u8,
+        /// The last one it was told, or 0.
+        theirs: AtomicU32,
+        /// It leaves this much out of what it opens.
+        less: usize,
+        /// It's only told of a transfer once it may be.
+        may: Semaphore,
+        /// How often it was.
+        told: AtomicU32,
+    }
+
+    impl Lock {
+        fn new(key: u8) -> Self {
+            Self {
+                key,
+                theirs: AtomicU32::default(),
+                less: 0,
+                may: Semaphore::new(999),
+                told: AtomicU32::default(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Changer for Lock {
+        fn name(&self) -> &str {
+            "lock"
+        }
+        fn does(&self) -> Does {
+            Does {
+                pack: true,
+                ..Does::default()
+            }
+        }
+        fn says(&self) -> String {
+            self.key.to_string()
+        }
+        async fn begin(&self, about: &About) -> Result<bool> {
+            self.told.fetch_add(1, Ordering::SeqCst);
+            self.may.acquire().await.unwrap().forget();
+            let theirs = about.theirs.as_deref().map(|key| key.parse().unwrap());
+            self.theirs.store(theirs.unwrap_or(0), Ordering::SeqCst);
+            Ok(theirs.is_some())
+        }
+        async fn pack(&self, _: &Piece, data: &[u8]) -> Result<Option<Vec<u8>>> {
+            Ok(Some(data.iter().map(|b| b ^ self.key).collect()))
+        }
+        async fn unpack(&self, _: &Piece, data: &[u8]) -> Result<Vec<u8>> {
+            let key = self.theirs.load(Ordering::SeqCst) as u8;
+            let data = &data[self.less.min(data.len())..];
+            Ok(data.iter().map(|b| b ^ key).collect())
+        }
+    }
+
+    /// Ann and Bob with these modules, and a file that Bob takes from Ann, slowly.
+    async fn sent(dir: &Path, [one, other]: [Option<Arc<Lock>>; 2]) -> ([Node; 2], TransferId) {
+        let (net, found) = (MemNetwork::new(), MemDiscovery::default());
+        let start = async |name: &'static str, lock: Option<Arc<Lock>>| {
+            let at = dir.join(name);
+            let mut cfg = NodeConfig::new(at.join("state"), at.join("got"));
+            (cfg.cut, cfg.tick) = (How::Each(16 << 10), Duration::from_millis(25));
+            cfg.request_timeout = Duration::from_secs(1);
+            let node = NodeBuilder::new(Identity::generate(), cfg)
+                .transport(Arc::new(net.transport(name)))
+                .discovery(Arc::new(found.clone()));
+            let node = node.start().await.unwrap();
+            if let Some(lock) = lock {
+                node.changers().add(lock);
+            }
+            node.announce().await;
+            node
+        };
+        let (ann, bob) = (start("ann", one).await, start("bob", other).await);
+        slowly(&ann, Some(100_000));
+        let file = dir.join("file");
+        let mut data = vec![0; 1 << 20];
+        blake3::Hasher::new().finalize_xof().fill(&mut data);
+        std::fs::write(&file, data).unwrap();
+        let id = ann.send(bob.peer_id(), vec![file], SendOptions::default());
+        let id = id.await.unwrap();
+        let asks = || is(&bob, id, Status::AwaitingDecision);
+        assert!(happens(asks).await);
+        bob.accept(id, AcceptOptions::default()).unwrap();
+        ([ann, bob], id)
+    }
+
+    fn slowly(node: &Node, upload: Option<u64>) {
+        node.set_rate_limits(RateLimits {
+            upload,
+            ..RateLimits::default()
+        });
+    }
+
+    fn is(node: &Node, id: TransferId, status: Status) -> bool {
+        node.transfer(&id).is_some_and(|t| t.status == status)
+    }
+
+    /// It waits for a module, and says that it's this one.
+    fn waits(node: &Node, id: TransferId) -> bool {
+        let t = node.transfer(&id).unwrap();
+        let mut all = t.waits.iter();
+        all.any(|w| w.mine && w.reason == Reason::Module && w.text.contains("lock"))
+    }
+
+    async fn happens(it: impl Fn() -> bool) -> bool {
+        let it = async {
+            while !it() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(Duration::from_secs(20), it).await.is_ok()
+    }
+
+    /// What isn't as long as it was can't be right: it says which module does that, and goes on
+    /// once that one works.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_says_which_one_leaves_something_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut less = Lock::new(2);
+        less.less = 1;
+        let locks = [Lock::new(1), less].map(|lock| Some(Arc::new(lock)));
+        let ([ann, bob], id) = sent(dir.path(), locks).await;
+        assert!(happens(|| waits(&bob, id)).await);
+        bob.changers().add(Arc::new(Lock::new(2)));
+        slowly(&ann, None);
+        assert!(happens(|| is(&bob, id, Status::Completed)).await);
+    }
 
     /// Makes every piece as long as that.
     struct Makes(usize);
