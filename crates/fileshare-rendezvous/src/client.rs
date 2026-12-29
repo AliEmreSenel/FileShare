@@ -9,8 +9,8 @@ use crate::links::Links;
 use crate::open::{open, BoxHubStream, Opened, To};
 use crate::pass::{SignedRelayPass, MAX_PASSES_PER_AUTH};
 use crate::proto::{
-    decode_relay_frame, encode_relay_frame, B64Bytes, ClientMsg, HubFrame, Limits, RelayUsage,
-    ServerMsg, TurnCredential, LOGIN_BY_KEY, MAX_RELAY_PAYLOAD_BYTES, MAX_TEXT_FRAME_BYTES,
+    decode_relay_frame, encode_relay_frame, B64Bytes, ClientMsg, HubFrame, Limits, ProtoError,
+    RelayUsage, ServerMsg, TurnCredential, LOGIN_BY_KEY, MAX_TEXT_FRAME_BYTES,
 };
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
@@ -32,7 +32,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, Weak,
     },
-    task::{Context, Poll},
+    task::{ready, Context, Poll},
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -51,7 +51,7 @@ const DEFAULT_CHANNEL_OUT_FRAMES: usize = 32;
 const DEFAULT_CHANNEL_IN_FRAMES: usize = 128;
 const DEFAULT_INBOUND_LINKS_CAP: usize = 64;
 const SIGNAL_BROADCAST_CAP: usize = 256;
-const RELAY_WRITE_CHUNK: usize = 32 * 1024;
+const RELAY_WRITE_CHUNK: usize = if cfg!(kani) { 2 } else { 32 * 1024 };
 /// How long a channel may take nothing before it counts as dead.
 const STALL: Duration = Duration::from_secs(20);
 /// How long what was still to be sent may take once the client ends.
@@ -1326,20 +1326,34 @@ impl AsyncRead for RelayStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        while self.current.is_empty() {
-            match self.in_rx.poll_recv(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
-                Poll::Ready(Some(chunk)) => {
-                    self.current = chunk;
-                }
-            }
-        }
-        let n = self.current.len().min(buf.remaining());
-        buf.put_slice(&self.current[..n]);
-        self.current.advance(n);
-        Poll::Ready(Ok(()))
+        let Self { current, in_rx, .. } = &mut *self;
+        read(current, buf, || in_rx.poll_recv(cx)).map(Ok)
     }
+}
+
+/// Read what's left of the last frame, or else of the next one that isn't empty. Nothing is read
+/// only at the end.
+fn read<B: Buf>(
+    current: &mut B,
+    buf: &mut ReadBuf<'_>,
+    mut next: impl FnMut() -> Poll<Option<B>>,
+) -> Poll<()> {
+    while !current.has_remaining() {
+        match ready!(next()) {
+            None => return Poll::Ready(()),
+            Some(frame) => *current = frame,
+        }
+    }
+    let n = current.chunk().len().min(buf.remaining());
+    buf.put_slice(&current.chunk()[..n]);
+    current.advance(n);
+    Poll::Ready(())
+}
+
+/// As much of it as goes into one frame, and how much that is.
+fn to_frame(chan: u32, data: &[u8]) -> Result<(Vec<u8>, usize), ProtoError> {
+    let n = data.len().min(RELAY_WRITE_CHUNK);
+    Ok((encode_relay_frame(chan, &data[..n])?, n))
 }
 
 impl AsyncWrite for RelayStream {
@@ -1355,11 +1369,7 @@ impl AsyncWrite for RelayStream {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(_)) => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
             Poll::Ready(Ok(())) => {
-                let n = data
-                    .len()
-                    .min(RELAY_WRITE_CHUNK)
-                    .min(MAX_RELAY_PAYLOAD_BYTES);
-                let frame = encode_relay_frame(self.chan, &data[..n])
+                let (frame, n) = to_frame(self.chan, data)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
                 Pin::new(&mut self.out_tx)
                     .start_send(frame)
@@ -1415,5 +1425,71 @@ fn map_server_err(code: &str, message: &str) -> Error {
         "auth_failed" | "forbidden" => Error::Auth(message.to_string()),
         "relay_disabled" => Error::Unsupported(message.to_string()),
         _ => Error::Protocol(format!("{code}: {message}")),
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// However much is read at a time: it's what comes next, all that's left of it is still to
+    /// come, and it only ends once there's nothing left.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn what_is_read_is_what_came() {
+        // Some is left of one frame, up to `at`. The next ones end at `ends`, or there's none.
+        let all: [u8; 4] = kani::any();
+        let (at, ends): (usize, [Option<usize>; 2]) = kani::any();
+        let [one, two] = [ends[0].unwrap_or(at), ends[1].or(ends[0]).unwrap_or(at)];
+        kani::assume(
+            at <= one && one <= two && two <= 4 && (ends[0].is_some() || ends[1].is_none()),
+        );
+        let mut current = &all[..at];
+        let (mut came, mut asked) = (at, 0);
+        let mut room = [0; 3];
+        let mut buf = ReadBuf::new(&mut room[..kani::any_where(|n| *n <= 3)]);
+        let free = buf.remaining();
+        let got = read(&mut current, &mut buf, || {
+            if kani::any() {
+                return Poll::Pending;
+            }
+            asked += 1;
+            // After those two, it's over.
+            let end = if asked <= 2 { ends[asked - 1] } else { None };
+            let from = came;
+            came = end.unwrap_or(from);
+            Poll::Ready(end.map(|end| &all[from..end]))
+        });
+        let n = buf.filled().len();
+        assert!(*buf.filled() == all[..n] && *current == all[n..came]);
+        assert!(got.is_ready() || n == 0);
+        if got.is_ready() && n == 0 && free > 0 {
+            assert!(came == two && two == 0);
+            kani::cover!(asked == 3, "the end");
+        }
+        kani::cover!(
+            asked == 2 && n > 0 && n < came,
+            "a part of one after an empty one"
+        );
+        kani::cover!(got.is_pending(), "nothing yet");
+    }
+
+    /// A frame has what was written, from its beginning, and says how much of it.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn what_is_sent_is_what_was_written() {
+        let (chan, all): (u32, [u8; 3]) = kani::any();
+        for len in 0..=3 {
+            let data = &all[..len];
+            let Ok((frame, n)) = to_frame(chan, data) else {
+                unreachable!()
+            };
+            assert!(n <= len && (n > 0 || len == 0));
+            let Ok((to, sent)) = decode_relay_frame(&frame) else {
+                unreachable!()
+            };
+            assert!(to == chan && *sent == data[..n]);
+            kani::cover!(0 < n && n < len, "a part of it");
+        }
     }
 }
