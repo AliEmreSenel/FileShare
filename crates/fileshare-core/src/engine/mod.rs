@@ -2579,6 +2579,10 @@ impl Node {
             .map(|t| t.rec.id)
             .collect();
         drop(st);
+        if !away {
+            // It may have been the one that said more than the others.
+            self.agree_anew(peer);
+        }
         self.inner.wake.notify_one();
         tracing::debug!("session {sid} to {peer:?} down: {reason}");
         self.emit(Event::SessionDown { peer, reason });

@@ -1246,6 +1246,33 @@ mod tests {
         assert!(happens(|| is(&bob, id, Status::Completed)).await);
     }
 
+    /// A connection may end long after the device at its other end was started anew, without one of
+    /// its modules. From then on nothing is changed that it can't change back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_said_ends_with_its_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let ([ann, bob], id) = sent(dir.path(), [Some(Arc::new(Lock::new(1))), None]).await;
+        assert!(happens(|| some_came(&bob, id)).await);
+        {
+            let mut st = ann.inner.st.lock().unwrap();
+            let all = st.sessions.get_mut(&bob.peer_id()).unwrap();
+            let mut old = all[0].clone();
+            (old.id, old.feats) = (u64::MAX, Arc::default());
+            old.feats
+                .changers
+                .lock()
+                .unwrap()
+                .insert("lock".into(), "2".into());
+            all.push(old);
+        }
+        ann.agree_anew(bob.peer_id());
+        assert_eq!(ann.chain(&id).await.unwrap().len(), 2);
+        ann.on_session_down(bob.peer_id(), u64::MAX, "it's over".into(), true);
+        slowly(&ann, None);
+        assert_eq!(ann.chain(&id).await.unwrap().len(), 1);
+        assert!(happens(|| is(&bob, id, Status::Completed)).await);
+    }
+
     /// Makes every piece as long as that.
     struct Makes(usize);
 
