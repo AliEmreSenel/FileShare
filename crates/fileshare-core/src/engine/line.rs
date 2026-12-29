@@ -1152,6 +1152,35 @@ mod tests {
         }
     }
 
+    /// Ann can't read her list when Bob comes, so she can't say what she has for him. As soon as she
+    /// can he's asked, and not only when they connect the next time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_offer_that_could_not_be_said_is_said_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = two(dir.path()).await;
+        let from = dir.path().join("file");
+        std::fs::write(&from, noise(99)).unwrap();
+        bob.block_peer(ann.peer_id(), true).unwrap();
+        let sent = ann.send(bob.peer_id(), vec![from], SendOptions::default());
+        let id = sent.await.unwrap();
+        let (at, away) = (ann.inner.store.list(&id), dir.path().join("away"));
+        std::fs::rename(&at, &away).unwrap();
+        bob.block_peer(ann.peer_id(), false).unwrap();
+        let on = || {
+            let st = ann.inner.st.lock().unwrap();
+            let said = st.sessions(&bob.peer_id()).iter();
+            let mut said = said.filter(|s| s.feats.said_hello());
+            said.next().map(|s| s.id)
+        };
+        assert!(happens(|| on().is_some()).await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let session = on();
+        assert!(session.is_some() && bob.transfer(&id).is_none());
+        std::fs::rename(&away, &at).unwrap();
+        until(&bob, id, |s| *s == Status::AwaitingDecision).await;
+        assert_eq!(on(), session);
+    }
+
     /// A limit counts that's set while what's sent is looked for. But what was cancelled then
     /// stays so.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

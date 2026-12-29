@@ -619,6 +619,7 @@ impl Node {
                         t.rec.deal.wait(Waits::FILES, false);
                         t.rec.deal.wait(Waits::MODULE, false);
                         t.looked = 0;
+                        t.look_later();
                         return Ok(());
                     }
                     Err(e) => (Waits::FILES, e),

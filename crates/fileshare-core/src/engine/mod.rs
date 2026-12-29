@@ -3083,6 +3083,7 @@ impl Node {
             }
             Step::Shows => self.emit_update(&id),
             Step::Agrees => self.agree_once_more(&id),
+            Step::Offers => self.offers_again(&id),
             Step::LooksForHeld => {
                 self.apart(("held", id), |node, (_, id)| node.look_held(id));
             }
@@ -3188,6 +3189,8 @@ enum Step {
     /// See whether a module works by now.
     Agrees,
     LooksForHeld,
+    /// Say once more what there is for them.
+    Offers,
     /// Receiver: all of its list came.
     IsListed,
     Looks,
@@ -3208,7 +3211,8 @@ impl Transfer {
                 false => due.then_some(Step::Lists),
                 true if !due || self.looking => None,
                 true if waits.has(Waits::MODULE) => Some(Step::Agrees),
-                true => (!self.give.held.is_empty()).then_some(Step::LooksForHeld),
+                true if !self.give.held.is_empty() => Some(Step::LooksForHeld),
+                true => self.is_unheard().then_some(Step::Offers),
             };
         }
         if self.looking {

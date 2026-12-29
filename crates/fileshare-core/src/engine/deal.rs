@@ -679,6 +679,19 @@ impl Node {
         }
     }
 
+    /// They haven't answered an offer: it couldn't be read here when they came, or not be saved there.
+    pub(super) fn offers_again(&self, id: &TransferId) {
+        let mut st = self.inner.st.lock().unwrap();
+        let Some(t) = st.transfers.get_mut(id).filter(|t| t.is_unheard()) else {
+            return;
+        };
+        t.look_later();
+        let peer = t.rec.peer;
+        if st.knows(&peer) {
+            st.say(id);
+        }
+    }
+
     /// One that was taken off the list is forgotten once they know how it ended.
     fn settles(&self, st: &mut State, id: &TransferId) {
         let gone = |t: &Transfer| t.rec.removed && t.rec.deal.settled();
