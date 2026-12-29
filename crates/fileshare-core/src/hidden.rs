@@ -327,3 +327,59 @@ mod tests {
         assert!(!asks_for(&question, &Identity::generate().peer_id()));
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// In place of the hash: another name for each week.
+    fn by_week(_: &PeerId, week: u64) -> Result<Hidden> {
+        let mut name = [0; 32];
+        name[..8].copy_from_slice(&week.to_le_bytes());
+        Ok(Hidden {
+            name: PeerId(name),
+            key: [0; 32],
+            factor: Scalar::ZERO,
+        })
+    }
+
+    fn week_of(hidden: Result<Hidden>) -> u64 {
+        let name = hidden.unwrap().name.0;
+        u64::from_le_bytes(*name.first_chunk().unwrap())
+    }
+
+    /// If one said where it is, and another looks for it later: unless their clocks and the time
+    /// since then are too far apart, the only name it tries is one of those under which that was
+    /// said. So it's what was said last, and nothing that's left from before. Nor is it too old: it
+    /// was good for a while when it was said.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(Hidden::of, by_week)]
+    fn they_look_where_it_is() {
+        let peer = PeerId([0; 32]);
+        // By its own clock, and by the other's now. For thousands of weeks.
+        let some_time = || kani::any_where(|t: &u64| *t < 1 << 33);
+        let (said, now) = (some_time(), some_time());
+        kani::assume(now.abs_diff(said) <= CLOCK_SLACK_SECS);
+        let looks = week_of(Hidden::at(&peer, now));
+        let mut names = weeks(said).map(|week| week_of(Hidden::of(&peer, week)));
+        let (one, another) = (names.next(), names.next());
+        assert!(one == Some(looks) || another == Some(looks));
+        assert!(names.next().is_none());
+        let record = PeerRecord {
+            peer,
+            seq: 0,
+            expires_at: kani::any_where(|over| *over >= said),
+            name: None,
+            handle: None,
+            addresses: Vec::new(),
+        };
+        assert!(!record.is_over(now));
+        kani::cover!(another.is_none());
+        kani::cover!(
+            another == Some(looks),
+            "for the other one the next week has begun"
+        );
+        kani::cover!(another.is_some() && one == Some(looks));
+    }
+}

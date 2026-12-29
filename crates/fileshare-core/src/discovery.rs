@@ -61,6 +61,11 @@ impl PeerRecord {
         Ok(())
     }
 
+    /// Whether it's out of date, whatever is wrong with the clocks.
+    pub(crate) fn is_over(&self, now: u64) -> bool {
+        self.expires_at.saturating_add(CLOCK_SLACK_SECS) < now
+    }
+
     /// Signed, as `encode` writes it. If that has no room for all of it, it
     /// has one address of every kind before more of any, and those most likely
     /// to work from elsewhere first.
@@ -133,7 +138,7 @@ impl SignedPeerRecord {
             .try_into()
             .map_err(|_| Error::malformed("bad sig len"))?;
         r.peer.verify(Purpose::Record, &[&self.bytes], &sig)?;
-        if r.expires_at.saturating_add(CLOCK_SLACK_SECS) < now {
+        if r.is_over(now) {
             return Err(Error::Auth("peer record expired".into()));
         }
         r.check()?;
