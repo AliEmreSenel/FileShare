@@ -24,6 +24,8 @@ use std::io::{self, ErrorKind};
 /// What files are made of is known for so many bytes ahead of what's asked for. Of tiny ones, so
 /// many pieces, or questions.
 const AHEAD: u64 = 128 << 20;
+/// If there's a limit, no more is on its way from one than may come in so many seconds.
+const SECONDS: u64 = 2;
 const PIECES: usize = 1 << 16;
 const PIECES_OF_ALL: usize = 1 << 18;
 const REGIONS: usize = 8;
@@ -745,10 +747,14 @@ impl Node {
         ]);
         let budget = allowance.map(|a| if a > 0.0 { a.ceil() as u64 } else { 0 });
         let had = t.load();
-        let room = match t.stalls && budget.is_some() {
-            true => (had == 0).into(),
-            false => full.room(had),
-        };
+        let mut room = full.room(had);
+        let limits = [limit, peer_limit, t.rec.rate_limit];
+        if let Some(limit) = limits.into_iter().flatten().filter(|l| *l > 0).min() {
+            // A disk there may hang, and what doesn't come counts too.
+            let theirs = t.inflight.values().filter(|c| c.who == peer);
+            let asked = theirs.map(|c| c.len).sum();
+            room = room.min(limit.saturating_mul(SECONDS).saturating_sub(asked));
+        }
         let before = t.rec.deal;
         let asks = t.asks(&self.inner.cfg, peer, lanes, budget, room);
         full.bytes += t.load() - had;
@@ -995,7 +1001,6 @@ impl Transfer {
         if self.get.pieces.place(at) != Some(Where::Asked) || self.line.unpacked.contains_key(&at) {
             return None;
         }
-        self.stalls = false;
         if !stays {
             self.get.pieces.put(at, Where::Todo);
             return None;
@@ -1078,7 +1083,6 @@ impl Transfer {
                 return None;
             }
         } else {
-            self.stalls = false;
             (what, data) = self.only_asked(what, data, all);
         }
         let one = |(at, len)| (at, len, self.expects_one(at, len));

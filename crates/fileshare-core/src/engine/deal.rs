@@ -71,9 +71,6 @@ pub(super) struct Transfer {
     pub keeping: bool,
     /// Receiver: some of the last one is to be told.
     pub news: Ranges,
-    /// What was asked for last didn't come. If there's a limit, one piece at a time is enough until
-    /// something does.
-    pub stalls: bool,
     /// Receiver: when it last asked for something, and how much that was in all while there was a
     /// limit for all downloads.
     pub turn: Option<Instant>,
@@ -133,7 +130,6 @@ impl Transfer {
             line: Line::default(),
             keeping: false,
             news: Ranges::default(),
-            stalls: false,
             turn: None,
             had: 0,
             bucket: Bucket::default(),

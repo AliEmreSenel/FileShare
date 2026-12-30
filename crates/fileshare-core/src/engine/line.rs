@@ -756,22 +756,34 @@ mod tests {
         let [ann, bob] = two(dir.path()).await;
         let at = |name: &str| dir.path().join(name);
         let limits = |upload, download| crate::store::RateLimits { upload, download };
-        for (up, down) in [(Some(500_000), None), (None, Some(500_000))] {
+        for (up, down, some) in [(Some(500_000), None, 3), (None, Some(500_000), 1)] {
             let hangs = Hangs::new(&at("net"));
             ann.set_rate_limits(limits(up, None));
             bob.set_rate_limits(limits(None, down));
-            for n in 0..3 {
-                send(&ann, &bob, &at("net").join(format!("{n}")), &at("got")).await;
+            let mut stuck = Vec::new();
+            for n in 0..some {
+                let id = send(&ann, &bob, &at("net").join(format!("{n}")), &at("got")).await;
+                told(&ann, &bob, id, &noise(2_000_000), 2_000_000).await;
+                stuck.push(id);
             }
+            let asked = |id| bob.with(id, |t| t.inflight.bytes()).unwrap();
+            let least = down.map_or(1, |_| 800_000);
+            assert!(happens(|| stuck.iter().all(|id| asked(id) >= least)).await);
+            // What may come in two seconds at most.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(stuck.iter().all(|id| asked(id) <= 1_020_000));
             let began = std::time::Instant::now();
             let quick = send(&ann, &bob, &at("a/quick"), &at("there")).await;
             let some = || bob.with(&quick, |t| t.raw_bytes > 0) == Some(true);
             assert!(happens(some).await);
             let first = began.elapsed().as_secs_f64();
-            until(&bob, quick, |s| *s == Status::Completed).await;
+            // How long it takes until it's safe is up to the disk there.
+            let all = || bob.transfer(&quick).unwrap().bytes_done == 2_000_000;
+            assert!(happens(all).await);
             let took = began.elapsed().as_secs_f64();
             // Half a megabyte may go at once.
             assert!(first < 2.5 && took < 5.3, "{up:?} {first:.1} {took:.1}");
+            until(&bob, quick, |s| *s == Status::Completed).await;
             for node in [&ann, &bob] {
                 node.set_rate_limits(limits(None, None));
                 let all = node.transfers().into_iter().map(|t| t.id);

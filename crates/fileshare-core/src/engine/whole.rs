@@ -390,7 +390,6 @@ fn some() -> Any {
         line: line::known::line(its(kani::any())),
         keeping: kani::any(),
         news: ranges::known::any(),
-        stalls: kani::any(),
         turn: None,
         had: kani::any(),
         bucket: Default::default(),
