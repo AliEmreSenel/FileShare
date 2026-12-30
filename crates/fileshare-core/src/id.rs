@@ -10,11 +10,56 @@ use std::{fmt, str::FromStr};
 
 const B32: data_encoding::Encoding = data_encoding::BASE32_NOPAD;
 
+/// What a device's key signs something for. That's what the signed text starts with,
+/// so a signature for one is worth nothing for another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// Who it is, to who it's connected to.
+    Handshake,
+    /// Where it is, and what it's called.
+    Record,
+    /// To get in at a server known by its key.
+    LoginByKey,
+    /// To get in at a server only known by its name.
+    LoginByName,
+    /// Someone may use a relay.
+    Pass,
+    /// The same, maybe for anyone.
+    PassForAnyone,
+    /// It relays for others.
+    Relays,
+    /// Whatever a module likes, after its ID and a zero.
+    Module,
+}
+
+impl Purpose {
+    const fn start(self) -> &'static [u8] {
+        match self {
+            Self::Handshake => b"fileshare v2 noise identity\0",
+            Self::Record => b"fileshare v2 peer record\0",
+            Self::LoginByKey => b"fileshare v2 rendezvous login\0",
+            Self::LoginByName => b"fileshare v2 rendezvous auth\0",
+            Self::Pass => b"fileshare v2 relay pass\0",
+            Self::PassForAnyone => b"fileshare v2 relay pass v2\0",
+            Self::Relays => b"fileshare relay announcement v2\0",
+            Self::Module => b"fileshare module\0",
+        }
+    }
+
+    /// What's really signed.
+    fn text(self, data: &[&[u8]]) -> Vec<u8> {
+        let mut all = self.start().to_vec();
+        data.iter().for_each(|some| all.extend_from_slice(some));
+        all
+    }
+}
+
 /// A device's public identity: an Ed25519 public key.
 ///
 /// Serialises as its base32 string in human-readable formats (JSON, TOML)
 /// and as 32 raw bytes in binary formats (the wire protocol).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct PeerId(pub [u8; 32]);
 
 crate::id::fixed_id_serde!(PeerId, 32);
@@ -24,10 +69,11 @@ impl PeerId {
         &self.0
     }
 
-    pub fn verify(&self, msg: &[u8], sig: &[u8; 64]) -> Result<()> {
+    /// Whether it's from this device's key, for this purpose and data.
+    pub fn verify(&self, what: Purpose, data: &[&[u8]], sig: &[u8; 64]) -> Result<()> {
         let key = VerifyingKey::from_bytes(&self.0)
             .map_err(|_| Error::Auth("invalid public key".into()))?;
-        key.verify(msg, &Signature::from_bytes(sig))
+        key.verify(&what.text(data), &Signature::from_bytes(sig))
             .map_err(|_| Error::Auth("bad signature".into()))
     }
 
@@ -112,17 +158,13 @@ impl Identity {
         PeerId(self.key.verifying_key().to_bytes())
     }
 
-    pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
-        self.key.sign(msg).to_bytes()
+    /// Sign `data`, one after the other. If that leaves open where one of them ends,
+    /// their lengths have to be fixed.
+    pub fn sign(&self, what: Purpose, data: &[&[u8]]) -> [u8; 64] {
+        self.key.sign(&what.text(data)).to_bytes()
     }
 
-    /// The clamped X25519 scalar matching this key's Montgomery public key
-    /// (used to open sealed boxes; never leaves the process).
-    pub(crate) fn x25519_scalar(&self) -> [u8; 32] {
-        self.key.to_scalar_bytes()
-    }
-
-    /// Load the identity stored at `path`, creating it (mode 0600) if absent.
+    /// Load the identity stored at `path`, creating it if absent.
     pub fn load_or_create(path: &std::path::Path) -> Result<Self> {
         match std::fs::read(path) {
             Ok(bytes) => {
@@ -138,11 +180,6 @@ impl Identity {
                     std::fs::create_dir_all(dir)?;
                 }
                 crate::store::write_atomic(path, &id.seed())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-                }
                 Ok(id)
             }
             Err(e) => Err(e.into()),
@@ -288,12 +325,34 @@ mod tests {
     #[test]
     fn signatures_bind_to_key() {
         let id = Identity::generate();
-        let sig = id.sign(b"hello");
-        id.peer_id().verify(b"hello", &sig).unwrap();
-        assert!(id.peer_id().verify(b"hellp", &sig).is_err());
-        assert!(Identity::generate()
-            .peer_id()
-            .verify(b"hello", &sig)
-            .is_err());
+        let sig = id.sign(Purpose::Record, &[b"hello"]);
+        let is = |who: &Identity, what, data: &[u8]| who.peer_id().verify(what, &[data], &sig);
+        is(&id, Purpose::Record, b"hello").unwrap();
+        assert!(is(&id, Purpose::Record, b"hellp").is_err());
+        assert!(is(&id, Purpose::Module, b"hello").is_err());
+        assert!(is(&Identity::generate(), Purpose::Record, b"hello").is_err());
+    }
+
+    /// If no start begins with another, no data makes one purpose's text another's. And TLS, which
+    /// has the same key sign for a relay (`quic::identity_certificate`), signs what starts with a
+    /// space or a 0x30.
+    #[test]
+    fn a_signature_is_for_one_purpose() {
+        use Purpose::*;
+        let all = [
+            Handshake,
+            Record,
+            LoginByKey,
+            LoginByName,
+            Pass,
+            PassForAnyone,
+            Relays,
+            Module,
+        ];
+        for a in all {
+            assert!(a.start().starts_with(b"f"));
+            let same = all.iter().filter(|b| b.start().starts_with(a.start()));
+            assert_eq!(same.count(), 1, "{a:?}");
+        }
     }
 }

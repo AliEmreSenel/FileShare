@@ -35,9 +35,17 @@ export interface FileRequest {
   answer: Int32Array<SharedArrayBuffer>;
 }
 
+/** What all threads have in common: the last one's number, and from byte 8 on
+ * the latest time that one of them was told. */
+export function together(): SharedArrayBuffer {
+  const all = new SharedArrayBuffer(16);
+  new BigInt64Array(all, 8)[0] = BigInt(Date.now()) * 1_000_000n;
+  return all;
+}
+
 export function system(
   memory: WebAssembly.Memory,
-  threads: SharedArrayBuffer,
+  together: SharedArrayBuffer,
   files: MessagePort,
   env: Record<string, string>,
   post: (message: Message) => void,
@@ -46,7 +54,8 @@ export function system(
   const view = () => new DataView(memory.buffer);
   const answer = new Int32Array(new SharedArrayBuffer(8));
   const never = new Int32Array(new SharedArrayBuffer(4));
-  const lastThread = new Int32Array(threads);
+  const lastThread = new Int32Array(together, 0, 1);
+  const latest = new BigInt64Array(together, 8);
 
   const ask = (call: FileCall, ...args: (number | bigint)[]) => {
     Atomics.store(answer, 0, 0);
@@ -60,10 +69,25 @@ export function system(
 
   const variables = Object.entries(env).map(([k, v]) => new TextEncoder().encode(`${k}=${v}\0`));
 
-  const now = (clock: number) =>
-    clock === 0
-      ? BigInt(Date.now()) * 1_000_000n
-      : BigInt(Math.round((performance.timeOrigin + performance.now()) * 1000)) * 1000n;
+  /** From this worker's clock to the one of all. */
+  let ahead = 0n;
+  /** It never goes back, whichever thread asks. Each worker's own clock starts
+   * with the worker, and none of them says by how much later than another: that
+   * would have to be asked of the time of day, which goes on while the computer
+   * sleeps, as those don't. */
+  const steady = () => {
+    const own = BigInt(Math.round(performance.now() * 1000)) * 1000n;
+    for (let last = Atomics.load(latest, 0); ; ) {
+      if (own + ahead <= last) {
+        ahead = last - own;
+        return last;
+      }
+      const other = Atomics.compareExchange(latest, 0, last, own + ahead);
+      if (other === last) return own + ahead;
+      last = other;
+    }
+  };
+  const now = (clock: number) => (clock === 0 ? BigInt(Date.now()) * 1_000_000n : steady());
 
   return {
     env: { memory },

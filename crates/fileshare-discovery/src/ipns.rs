@@ -1,11 +1,11 @@
 //! Peer records as IPNS records, the only kind of signed value public IPFS
 //! (Amino) DHT nodes store besides public keys.
 //!
-//! A FileShare peer id is an Ed25519 key, which libp2p inlines in its peer
-//! id, so the IPNS name of a peer follows from its FileShare id alone and
-//! needs no `/pk/` record. The record's value is the path
-//! `/ipfs/<CIDv1 raw, identity multihash>` whose digest is the postcard
-//! signed peer record. DHT nodes check the IPNS signature and expiry;
+//! A device's name for the week ([`fileshare_core::hidden`]) is an Ed25519 key,
+//! which libp2p inlines in its peer id, so the IPNS name of a peer follows from
+//! its FileShare id alone and needs no `/pk/` record. The record's value is the
+//! path `/ipfs/<CIDv1 raw, identity multihash>` whose digest is the encrypted
+//! postcard signed peer record. DHT nodes check the IPNS signature and expiry;
 //! readers check the inner record's own signature as for any backend.
 //!
 //! Records carry the V2 signature over the DAG-CBOR `data` and the matching
@@ -14,7 +14,8 @@
 
 use crate::common::{decode_and_verify_record, encode_signed_record};
 use fileshare_core::{
-    discovery::{PeerRecord, SignedPeerRecord},
+    discovery::{PeerRecord, SignedPeerRecord, CLOCK_SLACK_SECS},
+    hidden::{Disguise, Hidden},
     Error, Identity, PeerId, Result,
 };
 
@@ -35,32 +36,34 @@ pub fn libp2p_peer_id_bytes(peer: &PeerId) -> [u8; 38] {
     out
 }
 
-/// DHT key of a peer's IPNS record: `/ipns/<binary peer id>`.
-pub fn record_key(peer: &PeerId) -> Vec<u8> {
+/// DHT key of the IPNS record of who goes by `name`: `/ipns/<binary peer id>`.
+pub fn record_key(name: &PeerId) -> Vec<u8> {
     let mut key = b"/ipns/".to_vec();
-    key.extend_from_slice(&libp2p_peer_id_bytes(peer));
+    key.extend_from_slice(&libp2p_peer_id_bytes(name));
     key
 }
 
-/// Wrap `record` (signed by `identity`) in an IPNS record signed by the
-/// same key. `parsed` is the verified content of `record`. Without some of
+/// Wrap `record` (signed by `identity`), encrypted, in an IPNS record signed
+/// by it as `me`. `parsed` is the verified content of `record`. Without some of
 /// its addresses, if there are too many for it.
 pub fn encode(
     identity: &Identity,
+    me: &Disguise,
     record: &SignedPeerRecord,
     parsed: &PeerRecord,
 ) -> Result<Vec<u8>> {
-    let encode = |record: &SignedPeerRecord| wrap(identity, record, parsed);
+    let encode = |record: &SignedPeerRecord| wrap(me, record, parsed);
     encode(record).or_else(|_| parsed.sign_fitting(identity, encode))
 }
 
-fn wrap(identity: &Identity, record: &SignedPeerRecord, parsed: &PeerRecord) -> Result<Vec<u8>> {
-    let inner = encode_signed_record(record)?;
+fn wrap(me: &Disguise, record: &SignedPeerRecord, parsed: &PeerRecord) -> Result<Vec<u8>> {
+    let inner = me.hidden.seal(&encode_signed_record(record)?)?;
     let mut cid = CID_PREFIX.to_vec();
     put_varint(&mut cid, inner.len() as u64);
     cid.extend_from_slice(&inner);
     let value = format!("{VALUE_PREFIX}{}", base32_lower(&cid)).into_bytes();
-    let validity = rfc3339(parsed.expires_at).into_bytes();
+    // Those who keep it refuse what's out of date by their clock.
+    let validity = rfc3339(parsed.expires_at.saturating_add(CLOCK_SLACK_SECS)).into_bytes();
     let seq = parsed.seq;
 
     // DAG-CBOR map, keys in length-then-bytewise order.
@@ -78,7 +81,7 @@ fn wrap(identity: &Identity, record: &SignedPeerRecord, parsed: &PeerRecord) -> 
 
     let mut msg = b"ipns-signature:".to_vec();
     msg.extend_from_slice(&data);
-    let sig = identity.sign(&msg);
+    let sig = me.sign(&msg)?;
 
     let mut out = Vec::with_capacity(2 * value.len() + data.len() + 128);
     pb_bytes(&mut out, 1, &value);
@@ -94,9 +97,14 @@ fn wrap(identity: &Identity, record: &SignedPeerRecord, parsed: &PeerRecord) -> 
     Ok(out)
 }
 
-/// Extract and verify the peer record inside an IPNS record found under
-/// `expected`'s key.
-pub fn decode(raw: &[u8], now: u64, expected: &PeerId) -> Result<SignedPeerRecord> {
+/// Extract and verify the peer record inside an IPNS record found where
+/// `expected` is `hidden`.
+pub fn decode(
+    raw: &[u8],
+    now: u64,
+    expected: &PeerId,
+    hidden: &Hidden,
+) -> Result<SignedPeerRecord> {
     if raw.len() > MAX_IPNS_RECORD_BYTES {
         return Err(Error::malformed("IPNS record too large"));
     }
@@ -116,7 +124,9 @@ pub fn decode(raw: &[u8], now: u64, expected: &PeerId) -> Result<SignedPeerRecor
     if inner.len() as u64 != len {
         return Err(Error::malformed("bad CID length"));
     }
-    decode_and_verify_record(inner, now, Some(expected)).map(|(rec, _)| rec)
+    let inner = hidden.open(inner);
+    let inner = inner.ok_or_else(|| Error::Auth("not from that device".into()))?;
+    decode_and_verify_record(&inner, now, Some(expected)).map(|(rec, _)| rec)
 }
 
 fn base32_lower(b: &[u8]) -> String {
@@ -232,7 +242,7 @@ fn cbor_bytes(out: &mut Vec<u8>, b: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileshare_core::{store::now_secs, transport::Address};
+    use fileshare_core::{hidden::weeks, store::now_secs, transport::Address};
 
     #[test]
     fn rfc3339_dates() {
@@ -264,10 +274,12 @@ mod tests {
             addresses: vec![Address::new("quic://192.0.2.1:4433").unwrap()],
         };
         let rec = parsed.clone().sign(&id).unwrap();
-        let raw = encode(&id, &rec, &parsed).unwrap();
-        assert_eq!(decode(&raw, now, &id.peer_id()).unwrap(), rec);
-        assert!(decode(&raw, now, &Identity::generate().peer_id()).is_err());
-        assert!(decode(&raw, now + 700, &id.peer_id()).is_err());
+        let me = Disguise::new(&id, weeks(now).next().unwrap()).unwrap();
+        let raw = encode(&id, &me, &rec, &parsed).unwrap();
+        let decode = |now, peer: &PeerId| decode(&raw, now, peer, &me.hidden);
+        assert_eq!(decode(now, &id.peer_id()).unwrap(), rec);
+        assert!(decode(now, &Identity::generate().peer_id()).is_err());
+        assert!(decode(now + 601 + CLOCK_SLACK_SECS, &id.peer_id()).is_err());
 
         // The V2 signature verifies against the key libp2p derives from the
         // record key, as DHT nodes check it.
@@ -276,7 +288,7 @@ mod tests {
         let mut msg = b"ipns-signature:".to_vec();
         msg.extend_from_slice(data);
         let pk = libp2p::identity::PublicKey::try_decode_protobuf(
-            &libp2p_peer_id_bytes(&id.peer_id())[2..],
+            &libp2p_peer_id_bytes(&me.hidden.name)[2..],
         )
         .unwrap();
         assert!(pk.verify(&msg, sig));

@@ -1,15 +1,17 @@
 // FileShare in a browser: the same program as everywhere else, compiled to
 // WebAssembly (crates/fileshare-web). It runs in workers; this is what it needs
 // a page for, and how the page asks it for things.
-import type { DragDrop, Host } from '../lib/host';
+import type { DragDrop, Host, MayNotify } from '../lib/host';
 import { codeLink } from '../lib/qr';
-import type { BackendEvent, ConnectionState, SharedBatch, TransferSummary } from '../lib/types';
+import type { BackendEvent, ConnectionState, FileSummary, SharedBatch, TransferSummary } from '../lib/types';
 import type { EngineStart, FromEngine } from './engine.worker';
 import type { PageRequest } from './files.worker';
 import program from './fileshare.wasm?url';
 import { decode, encode, In, Out, type Message } from './messages';
 import { apart, dropped, tops, type Picked } from './picked';
+import { handing, handOver, save, saveFile, thereNow, tidy } from './received';
 import { makePeer, type Peer } from './rtc';
+import { Turns } from './turns';
 
 /** The server this page is from. */
 const server = () => `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/v2/ws`;
@@ -44,7 +46,7 @@ function emit<K extends keyof Heard>(to: K, what: Heard[K]) {
 
 // ---- The program ------------------------------------------------------------
 
-/** A question to the program or the files, until it's answered. */
+/** A question to the program or its files, until it's answered. */
 interface Question {
   resolve(answer: unknown): void;
   reject(why: Error): void;
@@ -56,12 +58,14 @@ class Running {
   private questions = new Map<number, Question>();
   private next = 1;
   private peers = new Map<number, Peer>();
+  /** Why it runs no more. */
+  private over: string | null = null;
   readonly started: Promise<void>;
 
   constructor(private onCrash: (why: string) => void) {
     const { port1, port2 } = new MessageChannel();
     this.files = port1;
-    port1.onmessage = ({ data }) => this.answer(data.answer)?.resolve(data.file);
+    port1.onmessage = ({ data }) => this.answer(data)?.resolve(null);
     this.started = new Promise((resolve, reject) =>
       this.questions.set(0, { resolve: resolve as () => void, reject }),
     );
@@ -85,12 +89,13 @@ class Running {
     return this.ask((id) => this.tell({ kind: In.Call, id, data: encode(JSON.stringify({ name, args })) }));
   }
 
-  /** Of the files: the ones the user picked, and the ones that came in. */
-  file(what: { add: Picked[]; at: string } | { get: string } | { remove: string }): Promise<File | null> {
-    return this.ask((answer) => this.files.postMessage({ ...what, answer } as PageRequest)) as Promise<File | null>;
+  /** Files that the user picked. */
+  add(files: Picked[], at: string) {
+    return this.ask((answer) => this.files.postMessage({ add: files, at, answer } satisfies PageRequest));
   }
 
   stop(why: string) {
+    this.over = why;
     this.engine.terminate();
     for (const peer of this.peers.values()) peer.stop();
     for (const { reject } of this.questions.values()) reject(new Error(why));
@@ -99,13 +104,16 @@ class Running {
   }
 
   private crashed(why: string) {
-    console.error(`FileShare stopped: ${why}`);
-    this.stop(`FileShare stopped: ${why}`);
+    if (this.over) return;
+    why = `FileShare stopped: ${why}`;
+    console.error(why);
+    this.stop(why);
     this.onCrash(why);
   }
 
   private ask(how: (id: number) => void) {
     return new Promise((resolve, reject) => {
+      if (this.over) return reject(new Error(this.over));
       const id = this.next++;
       this.questions.set(id, { resolve, reject });
       how(id);
@@ -165,10 +173,26 @@ class Running {
 }
 
 let running: Promise<Running> | null = null;
+let latest: Running | null = null;
+
+// Safari keeps a page that one leaves, with all its workers and open files, for
+// when the user comes back: no other could start.
+window.addEventListener('pagehide', (e) => e.persisted && latest?.stop('This page was left.'));
+window.addEventListener('pageshow', (e) => e.persisted && location.reload());
+
+/** Another tab took it from this one: what's pressed here now isn't to happen
+ * once it's back, hours later. */
+let taken = false;
+
+/** FileShare in this tab, once it's this one's turn. */
+async function here(): Promise<Running> {
+  if (taken) throw new Error('FileShare is open in another tab.');
+  return (running ??= start());
+}
 
 async function call<T>(name: string, args: object = {}): Promise<T> {
   try {
-    return (await (await (running ??= start())).call(name, args)) as T;
+    return (await (await here()).call(name, args)) as T;
   } catch (e) {
     // As the desktop app says it.
     throw e instanceof Error ? e.message : e;
@@ -176,67 +200,98 @@ async function call<T>(name: string, args: object = {}): Promise<T> {
 }
 
 async function start(): Promise<Running> {
-  if (!globalThis.crossOriginIsolated || !navigator.storage?.getDirectory || !navigator.locks) {
+  try {
+    return await run();
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
+    if (typeof connection === 'string') emit('connection', { stopped: `FileShare can't run here. ${why}` });
+    throw e;
+  }
+}
+
+async function run(): Promise<Running> {
+  if (
+    !globalThis.crossOriginIsolated ||
+    !navigator.storage?.getDirectory ||
+    !navigator.locks ||
+    !('move' in FileSystemFileHandle.prototype)
+  ) {
     throw new Error(
       isSecureContext
-        ? "This browser is too old for it, or keeps nothing in private windows."
+        ? 'This browser is too old for it, or keeps nothing in private windows. Open this page in the one you usually use.'
         : 'It needs a secure connection. Open this page with https.',
     );
   }
   await onlyTab();
-  const it = new Running(() => emit('connection', 'unavailable'));
+  const it = (latest = new Running((stopped) => emit('connection', { stopped })));
   await it.started;
-  void handOver(it);
+  void receivedBefore(it).catch(() => {});
   if (connection !== 'back') emit('connection', 'back');
   return it;
 }
 
-// ---- One tab at a time: they would write to the same files --------------------
+// ---- One tab at a time ----------------------------------------------------------
 
-const tabs = new BroadcastChannel('fileshare');
-const NAME = 'fileshare';
+const turns = new Turns(new BroadcastChannel('fileshare'), navigator.locks);
+/** Kept while the page loads anew: FileShare was wanted in this tab. */
+const WANTED = 'fileshare.here';
 
 /** Wait until no other tab has it. */
 async function onlyTab() {
-  const have = await new Promise<boolean>((resolve) => {
-    void navigator.locks.request(NAME, { ifAvailable: true }, (lock) => {
-      resolve(!!lock);
-      return lock ? untilAsked() : undefined;
-    });
-  });
-  if (have) return;
-  emit('connection', 'elsewhere');
-  await new Promise<void>((resolve) => {
-    void navigator.locks.request(NAME, () => {
-      resolve();
-      return untilAsked();
-    });
-  });
+  const waited = await turns.turn(
+    () => {
+      emit('connection', 'elsewhere');
+      if (sessionStorage.getItem(WANTED)) useHere();
+    },
+    async () => {
+      const ours = running;
+      running = null;
+      taken = true;
+      (await ours?.catch(() => null))?.stop('FileShare is open in another tab.');
+      // Behind the one that asked.
+      setTimeout(() => (running ??= start()));
+    },
+  );
+  taken = false;
+  sessionStorage.removeItem(WANTED);
+  clearTimeout(noAnswer);
+  if (!waited || !(await outdated())) return;
+  // The others may have run a newer one by now, which keeps its files its way.
+  if (turns.mine) sessionStorage.setItem(WANTED, '1');
+  location.reload();
+  await new Promise(() => {});
 }
 
-/** Another tab wants it: leave it to that one, and wait in turn. */
-async function untilAsked() {
-  await new Promise((resolve) => (tabs.onmessage = resolve));
-  tabs.onmessage = null;
-  const ours = running;
-  running = null;
-  (await ours?.catch(() => null))?.stop('FileShare is open in another tab.');
-  // After the lock is let go.
-  setTimeout(() => (running ??= start()));
+let noAnswer: ReturnType<typeof setTimeout> | undefined;
+/** The user wants it in this tab. */
+function useHere() {
+  void turns.here();
+  clearTimeout(noAnswer);
+  // Phones stop tabs in the background, which hear nothing then.
+  noAnswer = setTimeout(() => emit('connection', 'asleep'), 5_000);
+}
+
+/** Whether the server has another version than this page's. */
+async function outdated() {
+  const ours = document.querySelector<HTMLScriptElement>('script[type=module]')?.src ?? location.href;
+  const page = await fetch('/').then((r) => (r.ok ? r.text() : null), () => null);
+  return page !== null && !page.includes(new URL(ours).pathname);
 }
 
 // ---- Files --------------------------------------------------------------------
 
 let picks = 0;
+/** Another page, or this one after a reload, may pick others with the same names. */
+const mine = crypto.getRandomValues(new Uint32Array(2)).join('');
 
 /** Paths for the program to files that stay where they are. */
 async function pathsOf(files: Picked[]): Promise<string[]> {
-  const it = await (running ??= start());
+  const it = await here();
   const paths: string[] = [];
   for (const together of apart(files)) {
-    const at = `picked/${++picks}`;
-    await it.file({ add: together, at });
-    paths.push(...tops(together).map((name) => `/${at}/${name}`));
+    const at = `picked/${mine}-${++picks}`;
+    await it.add(together, at);
+    for (const name of tops(together)) paths.push(`/${at}/${name}`);
   }
   return paths;
 }
@@ -244,9 +299,12 @@ async function pathsOf(files: Picked[]): Promise<string[]> {
 const asPicked = (files: Iterable<File>) =>
   [...files].map((file) => ({ path: file.webkitRelativePath || file.name, file }));
 
+/** Held on to while it's open: the browser may drop it with what's picked. */
+let picker: HTMLInputElement;
+
 function pickFiles(directory: boolean): Promise<string[] | null> {
   return new Promise((resolve, reject) => {
-    const input = document.createElement('input');
+    const input = (picker = document.createElement('input'));
     input.type = 'file';
     input.multiple = true;
     input.webkitdirectory = directory;
@@ -272,8 +330,13 @@ async function listenDrops(cb: (p: DragDrop) => void) {
     if (!e.dataTransfer?.types.includes('Files')) return;
     e.preventDefault();
     const at = position(e);
-    const paths = await dropped(e.dataTransfer).then(pathsOf).catch(() => []);
-    cb({ type: 'drop', paths, position: at });
+    const all = dropped(e.dataTransfer);
+    // A large folder takes a while.
+    cb({ type: 'reading', position: at });
+    let failed = 0;
+    const files = await all.catch(() => ((failed = 1), []));
+    const said = await pathsOf(files).then((paths) => ({ paths }), (e: Error) => ({ paths: [], error: e.message }));
+    cb({ type: 'drop', position: at, failed, ...said });
   };
   window.addEventListener('dragover', over);
   window.addEventListener('dragleave', leave);
@@ -289,6 +352,8 @@ async function listenDrops(cb: (p: DragDrop) => void) {
  * where web-public/sw.js left them. */
 async function takeShared(): Promise<SharedBatch[]> {
   const params = new URLSearchParams(location.search);
+  // It couldn't be kept (sw.js).
+  const failed = params.get('share') === 'failed' ? 1 : 0;
   if (params.has('share')) history.replaceState(null, '', location.pathname + location.hash);
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
     const asked = indexedDB.open('fileshare-share', 1);
@@ -296,125 +361,159 @@ async function takeShared(): Promise<SharedBatch[]> {
     asked.onsuccess = () => resolve(asked.result);
     asked.onerror = () => reject(asked.error);
   });
-  const batches = await new Promise<{ files: { name: string; blob: Blob }[] }[]>((resolve, reject) => {
-    const change = db.transaction('batches', 'readwrite');
-    const all = change.objectStore('batches').getAll();
-    change.objectStore('batches').clear();
-    change.oncomplete = () => resolve(all.result);
-    change.onerror = () => reject(change.error);
-  }).finally(() => db.close());
-  const files = batches.flatMap((b) => b.files).map(({ name, blob }) => ({ path: name, file: new File([blob], name) }));
-  return files.length > 0 ? [{ paths: await pathsOf(files), to: null }] : [];
-}
-
-// What comes in is first written to FileShare's own storage, and handed to the
-// browser as a download once it's complete. The browser needs a while to copy
-// it, and doesn't say when it has.
-const KEPT = 'fileshare.saved';
-const COPIED_AFTER = 30 * 60_000;
-/** When each was handed over. */
-const saved = (): Record<string, number> => JSON.parse(localStorage.getItem(KEPT) ?? '{}');
-const keep = (all: Record<string, number>) => localStorage.setItem(KEPT, JSON.stringify(all));
-
-/** Save a file that came in to where the browser saves files. */
-async function save(path: string) {
-  const file = await (await running!).file({ get: path });
-  if (!file) throw 'FileShare no longer has it. Look in your downloads.';
-  const link = document.createElement('a');
-  link.href = URL.createObjectURL(file);
-  link.download = path.slice(path.lastIndexOf('/') + 1);
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
-  keep({ ...saved(), [path]: Date.now() });
-}
-
-/** Save what isn't yet, and make room for more. */
-async function handOver(it: Running) {
-  const all = (await it.call('list_transfers', {})) as TransferSummary[];
-  const known = saved();
-  for (const { role, files } of all) {
-    for (const f of files) {
-      if (role === 'Receiver' && f.complete && f.destination && !known[f.destination]) {
-        // Those from long ago are gone.
-        await save(f.destination).catch(() => {});
-      }
-    }
+  const ask = <T>(what: (all: IDBObjectStore) => IDBRequest<T>) =>
+    new Promise<T>((resolve, reject) => {
+      const change = db.transaction('batches', 'readwrite');
+      const asked = what(change.objectStore('batches'));
+      change.oncomplete = () => resolve(asked.result);
+      change.onerror = () => reject(change.error);
+    });
+  try {
+    const keys = await ask((all) => all.getAllKeys());
+    const batches: { files: { name: string; blob: Blob }[] }[] = await ask((all) => all.getAll());
+    const files = batches.flatMap((b) => b.files).map(({ name, blob }) => ({ path: name, file: new File([blob], name) }));
+    const paths = await pathsOf(files);
+    // Not before: FileShare may not run here.
+    for (const key of keys) await ask((all) => all.delete(key));
+    return files.length + failed > 0 ? [{ paths, to: null, failed }] : [];
+  } finally {
+    db.close();
   }
-  const sweep = async () => {
-    for (const [path, at] of Object.entries(saved())) {
-      if (Date.now() - at < COPIED_AFTER) continue;
-      await it.file({ remove: path });
-      const { [path]: _, ...others } = saved();
-      keep(others);
-    }
-  };
-  await sweep();
-  setInterval(() => void sweep(), 5 * 60_000);
 }
+
+/** What came in and isn't handed over yet, and what needs no room any more. */
+async function receivedBefore(it: Running) {
+  const make = async () => {
+    // In this order: what's there is still to be listed otherwise.
+    const there = await thereNow();
+    await tidy(there, await list(it), whole);
+  };
+  await catchUp(it);
+  await make();
+  setInterval(() => void make().catch(() => {}), 5 * 60_000);
+}
+
+const list = async (it: Running) => (await it.call('list_transfers', {})) as TransferSummary[];
+/** Lists and events only have the first of its files. */
+async function whole(t: TransferSummary): Promise<TransferSummary> {
+  const most = 5000;
+  const files = [...t.files];
+  for (let last = most; last === most; ) {
+    const more = await call<FileSummary[]>('transfer_files', { id: t.id, from: files.length, most });
+    for (const f of more) files.push(f);
+    last = more.length;
+  }
+  return { ...t, files };
+}
+
+/** Nothing was heard of what happened until now. */
+async function catchUp(it: Running) {
+  const all = await list(it);
+  busy.clear();
+  all.forEach(note);
+  for (const t of all) await give(t);
+}
+
+/** Hand it over, if there's something to. */
+const give = (t: TransferSummary) =>
+  handOver(t, whole).catch((e) =>
+    emit('event', {
+      type: 'warning',
+      id: t.id,
+      peer: null,
+      message: `${typeof e === 'string' ? e : `Couldn't save it: ${(e as Error).message}`}. Press "Save" to try again.`,
+    }),
+  );
 
 // ---- Events -------------------------------------------------------------------
 
 /** Transfers that stop if the page is closed now. */
 const busy = new Set<string>();
-window.addEventListener('beforeunload', (e) => busy.size > 0 && e.preventDefault());
+window.addEventListener('beforeunload', (e) => busy.size + handing.size > 0 && e.preventDefault());
+
+function note({ id, status }: TransferSummary) {
+  // What's offered is only here as long as the page is.
+  if (status.state === 'active' || status.state === 'offered') busy.add(id);
+  else busy.delete(id);
+}
 
 function heard(event: BackendEvent) {
-  if (event.type === 'file_completed') void save(event.path).catch(() => {});
   if (event.type === 'transfer_updated') {
-    const { id, status } = event.transfer;
-    if (status === 'Active') busy.add(id);
-    else busy.delete(id);
+    note(event.transfer);
+    void give(event.transfer);
   }
+  if (event.type === 'transfer_removed') busy.delete(event.id);
+  if (event.type === 'missed') void running?.then(catchUp).catch(() => {});
   // There's something to lose now.
   if (event.type === 'session_up') void navigator.storage.persist();
   emit('event', event);
 }
 
-const canNotify = () => 'Notification' in window && Notification.permission === 'granted';
+/** iPhones have none until the page is on the Home Screen. */
+const mayNotify = (): MayNotify =>
+  'Notification' in window ? ({ granted: 'yes', denied: 'no', default: 'ask' } as const)[Notification.permission] : 'no';
 
 async function notify({ id, title, body }: { id: string; title: string; body: string }) {
-  if (!canNotify() || document.hasFocus()) return;
+  if (mayNotify() !== 'yes') return;
   // Phones only show those of a service worker.
   const worker = await navigator.serviceWorker?.getRegistration();
-  if (worker) await worker.showNotification(title, { body, tag: id, icon: '/icon-192.png' });
+  // Without words it's one that's settled.
+  if (!title) for (const old of (await worker?.getNotifications({ tag: id })) ?? []) old.close();
+  else if (document.hasFocus()) return;
+  else if (worker) await worker.showNotification(title, { body, tag: id, icon: '/icon-192.png' });
   else new Notification(title, { body, tag: id }).onclick = () => (window.focus(), emit('offer', id));
 }
-navigator.serviceWorker?.addEventListener('message', ({ data }) => emit('offer', data));
+navigator.serviceWorker?.addEventListener('message', ({ data, ports }) => {
+  // It's shown where FileShare runs.
+  if (connection === 'elsewhere' || connection === 'asleep') return;
+  ports[0]?.postMessage(null);
+  emit('offer', data);
+});
 
-/** Links to this page with a code (`/#code=…`). What's after the # is never
- * sent to the server. */
+/** Links to this page with a code or an offer. */
 function takeLink(): string[] {
-  const link = codeLink(new URL(location.href));
+  const url = new URL(location.href);
+  const offer = url.hash.match(/^#offer=(\w+)$/)?.[1];
+  const link = offer ? `fileshare://offer/${offer}` : codeLink(url);
+  // It stays in the address for the browser that this is opened in next.
+  if (typeof connection === 'object') return [];
   if (link) history.replaceState(null, '', location.pathname);
   return link ? [link] : [];
 }
+
+// Unlike the app, a page can be zoomed.
+document.body.style.touchAction = 'manipulation';
 
 const never = async () => () => {};
 
 export const host: Host = {
   call,
-  isMac: false,
   isMobile: matchMedia('(pointer: coarse)').matches,
+  startAtLogin: async () => null,
   canPickFolder: 'webkitdirectory' in HTMLInputElement.prototype,
   pickFilesOrFolders: pickFiles,
   pickDestinationFolder: async () => null,
-  openPath: async (path) => save(await call('received_path', { path })),
+  openPath: async (id, path) => saveFile(await call('received_path', { id, path })),
+  save: (t) => save(t, whole),
+  freeSpace: async () => {
+    const { quota, usage } = (await navigator.storage?.estimate?.()) ?? {};
+    return quota === undefined || usage === undefined ? null : quota - usage;
+  },
   revealPath: async () => {},
-  restart: async () => (connection === 'elsewhere' ? tabs.postMessage(null) : location.reload()),
+  restart: async () => (connection === 'elsewhere' ? useHere() : location.reload()),
   takeLinks: async () => takeLink(),
   takeShared,
   listenBackendEvents: listen('event'),
   listenConnection: listen('connection'),
   listenDeepLinks: async (cb) => {
-    const on = () => takeLink().forEach(cb);
-    window.addEventListener('hashchange', on);
-    return () => window.removeEventListener('hashchange', on);
+    window.addEventListener('hashchange', cb);
+    return () => window.removeEventListener('hashchange', cb);
   },
   // Sharing opens the page anew.
   listenShared: never,
   listenTraySend: never,
   listenOpenOffer: listen('offer'),
   listenDragDrop: listenDrops,
-  canNotify: async () => canNotify(),
-  askToNotify: async () => void (await Notification.requestPermission()),
+  mayNotify: async () => mayNotify(),
+  askToNotify: async () => (await Notification.requestPermission(), mayNotify()),
 };

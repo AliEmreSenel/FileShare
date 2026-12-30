@@ -8,11 +8,14 @@ import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import java.io.File
 
+/** The app's own already has the name of its class. */
+class SharedFiles : FileProvider()
+
 /**
  * "Send via Bluetooth": hands files to the system's Bluetooth sharing, which
  * asks for a device and sends them with Object Push (Android has no API for
  * it). Called from Rust over JNI (crates/fileshare-bluetooth/src/android.rs).
- * The files go out through the FileProvider android-patch.py declares.
+ * The files go out through [SharedFiles], which android-patch.py declares.
  */
 object BluetoothShare {
     /** "" once Bluetooth sharing has the files, otherwise why not. */

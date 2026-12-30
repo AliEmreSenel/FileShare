@@ -1,20 +1,35 @@
 <script lang="ts">
+  import { onMount, tick, type Snippet } from 'svelte';
   import Icon from './Icon.svelte';
+  import { steady } from '../lib/page';
 
   export let title: string;
   export let onClose: () => void;
   /** Show a back arrow instead of the close button. */
   export let onBack: (() => void) | null = null;
+  export let footer: Snippet | null = null;
+  export let children: Snippet;
+
+  let sheet: HTMLElement;
+  // For who can't see it open. The rest of the page is out of reach meanwhile
+  // (App.svelte), and gets the focus back.
+  const hold = () => {
+    if (sheet && !sheet.contains(document.activeElement)) sheet.focus();
+  };
+  onMount(hold);
+  // What was pressed may be gone with what it was on.
+  $: void (title, tick().then(hold));
 
   function onKey(e: KeyboardEvent) {
-    if (e.key === 'Escape') onClose();
+    // While writing Japanese, say, it takes the suggestions away.
+    if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) onClose();
   }
 </script>
 
 <svelte:window onkeydown={onKey} />
 
-<div class="backdrop" role="presentation" onclick={onClose}></div>
-<div class="sheet" role="dialog" aria-modal="true" aria-label={title}>
+<div class="backdrop" role="presentation" onclick={onClose} use:steady></div>
+<div class="sheet" role="dialog" aria-modal="true" aria-label={title} tabindex="-1" bind:this={sheet} use:steady>
   <header>
     {#if onBack}
       <button type="button" class="icon-btn" aria-label="Back" onclick={onBack}>
@@ -29,12 +44,10 @@
     </button>
   </header>
   <div class="body">
-    <slot />
+    {@render children()}
   </div>
-  {#if $$slots.footer}
-    <footer>
-      <slot name="footer" />
-    </footer>
+  {#if footer}
+    <footer>{@render footer()}</footer>
   {/if}
 </div>
 
@@ -61,6 +74,7 @@
     border-radius: 28px 28px 0 0;
     box-shadow: 0 -8px 40px rgba(8, 14, 40, 0.28);
     animation: rise 0.3s var(--ease);
+    outline: none;
   }
 
   @media (min-width: 700px) and (min-height: 560px) {

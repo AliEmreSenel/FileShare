@@ -60,13 +60,13 @@ final class ShareViewController: UIViewController {
             return
         }
 
-        var count = 0
+        var (count, failed) = (0, 0)
         var texts: [String] = []
         let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
         for item in items {
             for provider in item.attachments ?? [] {
                 if let type = fileType(of: provider) {
-                    if await copyFile(from: provider, type: type, into: batch) { count += 1 }
+                    if await copyFile(from: provider, type: type, into: batch) { count += 1 } else { failed += 1 }
                 } else if let text = await loadText(from: provider) {
                     texts.append(text)
                 }
@@ -76,19 +76,22 @@ final class ShareViewController: UIViewController {
             let file = uniqueURL(in: batch, name: "Shared text.txt")
             if (try? texts.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)) != nil {
                 count += 1
+            } else {
+                failed += 1
             }
         }
         guard count > 0 else {
             try? fm.removeItem(at: batch)
-            finish(error: "Nothing here can be sent as a file.")
+            finish(error: failed > 0 ? "This couldn't be read." : "Nothing here can be sent as a file.")
             return
         }
 
+        var about: [String: Any] = ["failed": failed]
         // A contact suggested by the share sheet (donated by the app).
-        if let intent = extensionContext?.intent as? INSendMessageIntent,
-           let key = intent.conversationIdentifier,
-           let data = try? JSONSerialization.data(withJSONObject: ["to": key])
-        {
+        if let intent = extensionContext?.intent as? INSendMessageIntent, let key = intent.conversationIdentifier {
+            about["to"] = key
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: about) {
             try? data.write(to: batch.appendingPathComponent(".fileshare-share.json"))
         }
         fm.createFile(atPath: batch.appendingPathComponent(".ready").path, contents: Data())
@@ -124,7 +127,10 @@ final class ShareViewController: UIViewController {
                     name = ext.isEmpty || s.hasSuffix(".\(ext)") ? s : "\(s).\(ext)"
                 }
                 let dest = self.uniqueURL(in: dir, name: name)
-                cont.resume(returning: (try? FileManager.default.copyItem(at: url, to: dest)) != nil)
+                let copied = (try? FileManager.default.copyItem(at: url, to: dest)) != nil
+                // Not half of it.
+                if !copied { try? FileManager.default.removeItem(at: dest) }
+                cont.resume(returning: copied)
             }
         }
     }

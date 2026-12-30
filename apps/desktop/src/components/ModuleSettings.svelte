@@ -1,11 +1,14 @@
 <script lang="ts">
   import ModuleActions from './ModuleActions.svelte';
+  import Toggle from './Toggle.svelte';
   import { onMount } from 'svelte';
   import { api, canPickFolder, pickDestinationFolder, pickFilesOrFolders } from '../lib/api';
   import type { Module, ModuleOffer, ModuleOffered, ModuleWords } from '../lib/types';
   import { modules } from '../lib/via';
 
   export let onChanged: () => Promise<void>;
+  /** Change a setting of FileShare's. */
+  export let onSet: (key: string, value: unknown) => Promise<void>;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
 
   let canAdd = false;
@@ -15,7 +18,7 @@
     words = await api.moduleWords().catch(() => words);
   });
 
-  /** Nothing to set here: what FileShare connects and finds devices with. */
+  /** Only on or off: what FileShare connects and finds devices with. */
   const quiet = ({ built_in, view: v }: Module) =>
     built_in && !v.problem && !v.note && v.people.length + v.actions.length === 0;
   $: shown = $modules.filter((m) => !quiet(m));
@@ -86,7 +89,7 @@
       if (!removed) onNotify('info', 'Its helper goes first. Your computer asks for your password.');
     });
 
-  const choose = (m: Module, what: { trusted?: boolean; folders?: string[]; always?: boolean }) =>
+  const choose = (m: Module, what: { trusted?: boolean; folders?: string[]; always?: boolean; update?: boolean }) =>
     run(async () => {
       await api.moduleChoose(m.id, what);
       trusting = null;
@@ -159,22 +162,20 @@
     {#if p.newer}
       <button type="button" class="cell tap" disabled={busy} onclick={() => lookAtNewer(p)}>
         <span class="cell-main">
-          <span class="cell-title">Version {p.newer}</span>
-          <span class="cell-sub">It wants to do more than this one. See what.</span>
+          <span class="cell-title">Install version {p.newer}</span>
+          <span class="cell-sub">You see first what it wants to do.</span>
         </span>
       </button>
     {/if}
+    {#if p.from}
+      <Toggle title="Update by itself" on={!!p.update} disabled={busy} onSet={(update) => choose(p, { update })}>
+        To newer versions that want to do no more than this one.
+      </Toggle>
+    {/if}
     {#if p.always !== undefined && changes(p)}
-      <label class="cell">
-        <span class="cell-main">
-          <span class="cell-title">Use it for everything</span>
-          <span class="cell-sub">When off, you pick it when you send.</span>
-        </span>
-        <span class="switch">
-          <input type="checkbox" checked={p.always} disabled={busy} onchange={(e) => choose(p, { always: e.currentTarget.checked })} />
-          <span></span>
-        </span>
-      </label>
+      <Toggle title="Use it for everything" on={p.always} disabled={busy} onSet={(always) => choose(p, { always })}>
+        When off, you pick it when you send.
+      </Toggle>
     {/if}
     {#if p.needs.includes('folders')}
       {#each p.folders ?? [] as folder (folder)}
@@ -203,20 +204,14 @@
           </span>
         </div>
       {:else}
-        <label class="cell">
-          <span class="cell-main">
-            <span class="cell-title">Trust fully</span>
-            <span class="cell-sub">{p.trusted ? 'It may do anything you can on this device.' : 'It may do only what it asked for.'}</span>
-          </span>
-          <span class="switch">
-            <input type="checkbox" checked={p.trusted} disabled={busy} onchange={(e) => {
-              if (!e.currentTarget.checked) return choose(p, { trusted: false });
-              e.currentTarget.checked = false;
-              trusting = p.id;
-            }} />
-            <span></span>
-          </span>
-        </label>
+        <Toggle
+          title="Trust fully"
+          on={p.trusted}
+          disabled={busy}
+          onSet={async (on) => (on ? (trusting = p.id) : choose(p, { trusted: false }))}
+        >
+          {p.trusted ? 'It may do anything you can on this device.' : 'It may do only what it asked for.'}
+        </Toggle>
       {/if}
     {/if}
   </div>
@@ -253,14 +248,25 @@
         </span>
       </summary>
       {#each parts as m (m.id)}
-        <div class="cell">
-          <span class="cell-main">
-            <span class="cell-title">{m.name}</span>
-            <span class="cell-sub">{m.description}</span>
-            {@render about(m)}
-          </span>
-          <span class="cell-sub">{m.on ? 'On' : 'Off'}</span>
-        </div>
+        {#if m.setting}
+          <Toggle
+            title={m.name}
+            on={m.on}
+            onSet={async (on) => {
+              await onSet(m.setting!, on);
+              await onChanged();
+            }}
+          >
+            {m.description}
+          </Toggle>
+        {:else}
+          <div class="cell">
+            <span class="cell-main">
+              <span class="cell-title">{m.name}</span>
+              <span class="cell-sub">{m.description}</span>
+            </span>
+          </div>
+        {/if}
       {/each}
     </details>
   </div>

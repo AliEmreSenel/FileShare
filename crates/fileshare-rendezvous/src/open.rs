@@ -58,17 +58,19 @@ pub use outside::{open_with, Opener};
 mod native {
     use super::*;
     use crate::{
-        proto::MAX_TEXT_FRAME_BYTES,
+        proto::{MAX_TEXT_FRAME_BYTES, READ_BUFFER},
         quic::{client_tls_config, connect_quic, TungsteniteHubAdapter},
     };
     use fileshare_core::{
-        interface::{self, name_of},
+        interface::{self, first_of, name_of},
         Error,
     };
     use std::{
         io,
+        net::SocketAddr,
         sync::{Arc, Mutex},
     };
+    use tokio::{net::lookup_host, sync::Notify};
     use tokio_tungstenite::{
         client_async_tls_with_config, tungstenite::protocol::WebSocketConfig, Connector,
     };
@@ -80,29 +82,31 @@ mod native {
         let mut limits = WebSocketConfig::default();
         limits.max_message_size = Some(MAX_TEXT_FRAME_BYTES);
         limits.max_frame_size = Some(MAX_TEXT_FRAME_BYTES);
-        let key = Arc::new(Mutex::new(None));
+        limits.read_buffer_size = READ_BUFFER;
         let own_check = to.expected.is_some() || to.any_key;
-        let tls = if to.url.scheme() == "wss" && own_check {
-            let config = client_tls_config(to.expected, Some(key.clone()), None)?;
-            Some(Connector::Rustls(config))
-        } else {
-            None
-        };
+        let own_check = to.url.scheme() == "wss" && own_check;
         let address = format!(
             "{}:{}",
             to.url.host_str().unwrap_or_default(),
             to.url.port_or_known_default().unwrap_or(443)
         );
-        let (ws, via) = tokio::time::timeout(to.timeout, async {
-            let tcp = interface::connect(address, to.from).await?;
+        let one = |at: SocketAddr, answered: Arc<Notify>| async move {
+            let key = Arc::new(Mutex::new(None));
+            let tls = own_check.then(|| client_tls_config(to.expected, Some(key.clone()), None));
+            let tls = tls.transpose()?.map(Connector::Rustls);
+            let tcp = interface::connect(at, to.from).await?;
+            answered.notify_one();
             let ip = tcp.local_addr()?.ip();
             let ws = client_async_tls_with_config(to.url.as_str(), tcp, Some(limits), tls).await;
             let refused = |e| io::Error::new(io::ErrorKind::ConnectionRefused, e);
-            Ok::<_, io::Error>((ws.map_err(refused)?.0, name_of(ip)))
-        })
-        .await
-        .map_err(|_| Error::Timeout)??;
-        let key = *key.lock().unwrap();
+            let (ws, key) = (ws.map_err(refused)?.0, *key.lock().unwrap());
+            Ok::<_, Error>((ws, key, name_of(ip)))
+        };
+        // All of it, not only the first packets: large ones may get lost on a
+        // way that small ones get through.
+        let first = async { first_of(lookup_host(address).await?, one).await };
+        let first = tokio::time::timeout(to.timeout, first).await;
+        let (ws, key, via) = first.map_err(|_| Error::Timeout)??;
         Ok(Opened {
             stream: Box::pin(TungsteniteHubAdapter::new(ws)),
             key,

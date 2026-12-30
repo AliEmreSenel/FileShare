@@ -1,6 +1,5 @@
 import BackgroundTasks
 import Intents
-import Network
 import Tauri
 import TauriPluginDialog
 import TauriPluginNotification
@@ -19,17 +18,15 @@ func start_app()
 @_silgen_name("fileshare_background_progress")
 func fileshare_background_progress(_ done: UnsafeMutablePointer<UInt64>?, _ total: UnsafeMutablePointer<UInt64>?) -> UInt32
 
-// Defined in the Rust library (background.rs): 1 metered, 0 not, -1 unknown.
-@_silgen_name("fileshare_set_network_metered")
-func fileshare_set_network_metered(_ state: Int32)
-
-@_silgen_name("fileshare_set_unmetered")
-func fileshare_set_unmetered(_ names: UnsafePointer<CChar>)
+// Defined in the Rust library (background.rs): for how many seconds nothing
+// moved.
+@_silgen_name("fileshare_background_quiet")
+func fileshare_background_quiet() -> UInt32
 
 // Defined in the Rust library (offer_notice.rs): a button (`accept`,
-// `decline`) or tap on an incoming-offer notification.
+// `decline`) or tap on a notification, and the ID of what it's about.
 @_silgen_name("fileshare_offer_action")
-func fileshare_offer_action(_ id: Int32, _ action: UnsafePointer<CChar>)
+func fileshare_offer_action(_ about: UnsafePointer<CChar>, _ action: UnsafePointer<CChar>)
 
 // Defined in the Rust library (in_place.rs): hands Rust the picker below.
 typealias PickDone = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Void
@@ -131,40 +128,6 @@ enum DocumentPicker {
     }
 }
 
-/// Tells the daemon whether the network is metered (cellular, a personal
-/// hotspot, Low Data Mode), so transfers can wait for Wi-Fi, and which of
-/// the networks next to it aren't.
-enum NetworkCost {
-    static let monitor = NWPathMonitor()
-    static let queue = DispatchQueue(label: "io.fileshare.network-cost")
-    /// One for each type: the one above sees only what the system prefers.
-    static let each = [NWInterface.InterfaceType.wifi, .wiredEthernet, .cellular, .other]
-        .map { (type: $0, monitor: NWPathMonitor(requiredInterfaceType: $0)) }
-    /// The interfaces that aren't metered, by type. Only used on `queue`.
-    nonisolated(unsafe) static var free: [NWInterface.InterfaceType: [String]] = [:]
-
-    static func install() {
-        monitor.pathUpdateHandler = { path in
-            let state: Int32
-            if path.status != .satisfied {
-                state = -1
-            } else {
-                state = (path.isExpensive || path.isConstrained) ? 1 : 0
-            }
-            fileshare_set_network_metered(state)
-        }
-        monitor.start(queue: queue)
-        for (type, monitor) in each {
-            monitor.pathUpdateHandler = { path in
-                let isFree = path.status == .satisfied && !path.isExpensive && !path.isConstrained
-                free[type] = isFree ? path.availableInterfaces.map(\.name) : []
-                fileshare_set_unmetered(free.values.joined().joined(separator: ","))
-            }
-            monitor.start(queue: queue)
-        }
-    }
-}
-
 /// The App Group the share extension writes into. Read from Info.plist:
 /// signing for a personal team registers the group under another id
 /// (`group.XTL-<team>.io.fileshare.mobile`) and rewrites it there.
@@ -240,6 +203,8 @@ enum BackgroundTime {
 
     // All state is touched on the main queue only.
     nonisolated(unsafe) static var grace: UIBackgroundTaskIdentifier = .invalid
+    /// iOS gives no more time until the app is on screen again.
+    nonisolated(unsafe) static var over = false
     nonisolated(unsafe) static var continued: AnyObject?
     nonisolated(unsafe) static var requested = false
     nonisolated(unsafe) static var timer: Timer?
@@ -284,7 +249,13 @@ enum BackgroundTime {
             }
         }
         center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { endGrace() }
+            MainActor.assumeIsolated {
+                endGrace()
+                over = false
+                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [stopped])
+                // Ask again: iOS ended the last one, or refused it.
+                if continued == nil { requested = false }
+            }
         }
         center.addObserver(forName: UIApplication.didFinishLaunchingNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { startPolling() }
@@ -315,6 +286,11 @@ enum BackgroundTime {
             requested = true
             submitContinued()
         }
+        // Accepted from a notification: it was in the background already.
+        if grace == .invalid && continued == nil && !over
+            && UIApplication.shared.applicationState == .background {
+            beginGrace()
+        }
         rate.sample(p.done)
         updateContinued(p)
     }
@@ -343,8 +319,25 @@ enum BackgroundTime {
     static func beginGrace() {
         endGrace()
         grace = UIApplication.shared.beginBackgroundTask(withName: "FileShare transfers") {
-            MainActor.assumeIsolated { endGrace() }
+            MainActor.assumeIsolated { timeIsOver() }
         }
+        if grace == .invalid { timeIsOver() }
+    }
+
+    static let stopped = "transfers-stopped"
+
+    /// iOS is about to stop the app. If files were on their way, say so.
+    @MainActor
+    static func timeIsOver() {
+        over = true
+        if progress().count > 0 && fileshare_background_quiet() < 60 {
+            let says = UNMutableNotificationContent()
+            says.title = "Transfers stopped"
+            says.body = "iOS stops apps in the background. Open FileShare to go on."
+            let request = UNNotificationRequest(identifier: stopped, content: says, trigger: nil)
+            UNUserNotificationCenter.current().add(request)
+        }
+        endGrace()
     }
 
     @MainActor
@@ -379,8 +372,15 @@ enum BackgroundTime {
                 MainActor.assumeIsolated {
                     continued = task
                     task.expirationHandler = {
-                        // iOS needs the time back: transfers pause and resume later.
-                        DispatchQueue.main.async { continued = nil }
+                        // iOS needs the time back: transfers pause and go on
+                        // later. A little is left to save where they are.
+                        task.setTaskCompleted(success: false)
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                continued = nil
+                                if UIApplication.shared.applicationState == .background { beginGrace() }
+                            }
+                        }
                     }
                     updateContinued(progress())
                 }
@@ -392,8 +392,9 @@ enum BackgroundTime {
                 subtitle: "FileShare keeps going in the background"
             )
             request.strategy = .fail
-            // A refusal is not retried until these transfers end: iOS would
-            // refuse every second the same way. The grace period still applies.
+            // A refusal is not retried until the app comes back on screen: iOS
+            // would refuse every second the same way. The grace period still
+            // applies.
             try? BGTaskScheduler.shared.submit(request)
         }
         #endif
@@ -567,19 +568,15 @@ enum DropTarget {
             let name = provider.suggestedName.map { name in
                 url.pathExtension.isEmpty || name.hasSuffix(".\(url.pathExtension)") ? name : "\(name).\(url.pathExtension)"
             } ?? url.lastPathComponent
-            var dest = dir.appendingPathComponent(name)
-            var n = 2
-            while FileManager.default.fileExists(atPath: dest.path) {
-                let stem = (name as NSString).deletingPathExtension
-                let ext = (name as NSString).pathExtension
-                dest = dir.appendingPathComponent(ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)")
-                n += 1
-            }
+            // Several are read at once, and can have the same name.
+            let own = dir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let dest = own.appendingPathComponent(name.replacingOccurrences(of: "/", with: "_"))
             do {
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
                 try FileManager.default.copyItem(at: url, to: dest)
                 done(["path": dest.path])
             } catch {
+                try? FileManager.default.removeItem(at: own)
                 done(nil)
             }
         }
@@ -625,11 +622,8 @@ enum DropTarget {
             group.notify(queue: .main) {
                 MainActor.assumeIsolated {
                     let found = items.compactMap { $0 }
-                    guard !found.isEmpty else {
-                        DropTarget.post(web, ["type": "leave"])
-                        return
-                    }
                     detail["items"] = found
+                    detail["failed"] = items.count - found.count
                     DropTarget.post(web, detail)
                 }
             }
@@ -637,11 +631,10 @@ enum DropTarget {
     }
 }
 
-/// Incoming-offer notifications answer here, not in the notification
-/// plugin: their Accept and Decline buttons work with the app in the
-/// background, and after iOS relaunched it (the plugin only knows
-/// notifications shown since it started). Everything else goes on to the
-/// plugin's delegate.
+/// Notifications answer here, not in the notification plugin, which only knows
+/// those shown since the app started: buttons and taps work also with the app
+/// in the background, and after iOS started it anew. All of them come from
+/// offer_notice.rs.
 final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
     /// Background time for answering, ended once (on expiry or after 25 s).
     final class Grace: @unchecked Sendable {
@@ -660,10 +653,7 @@ final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    static let category = "fileshare-offer"
     @MainActor static var shared: OfferNotifications?
-    /// The plugin's delegate, which the plugin keeps alive.
-    weak var next: UNUserNotificationCenterDelegate?
 
     static func install() {
         let center = NotificationCenter.default
@@ -678,10 +668,8 @@ final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
     static func take() {
         let center = UNUserNotificationCenter.current()
         if center.delegate is OfferNotifications { return }
-        let proxy = OfferNotifications()
-        proxy.next = center.delegate
-        shared = proxy
-        center.delegate = proxy
+        shared = OfferNotifications()
+        center.delegate = shared
     }
 
     func userNotificationCenter(
@@ -689,13 +677,7 @@ final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
         willPresent notification: UNNotification,
         withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        if notification.request.content.categoryIdentifier == Self.category {
-            return done([.banner, .list, .sound])
-        }
-        guard let next, next.responds(to: #selector(UNUserNotificationCenterDelegate.userNotificationCenter(_:willPresent:withCompletionHandler:))) else {
-            return done([.banner, .list, .sound])
-        }
-        next.userNotificationCenter?(center, willPresent: notification, withCompletionHandler: done)
+        done([.banner, .list, .sound])
     }
 
     func userNotificationCenter(
@@ -703,13 +685,6 @@ final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse,
         withCompletionHandler done: @escaping () -> Void
     ) {
-        let request = response.notification.request
-        guard request.content.categoryIdentifier == Self.category else {
-            guard let next, next.responds(to: #selector(UNUserNotificationCenterDelegate.userNotificationCenter(_:didReceive:withCompletionHandler:))) else {
-                return done()
-            }
-            return next.userNotificationCenter?(center, didReceive: response, withCompletionHandler: done) ?? done()
-        }
         let action: String
         switch response.actionIdentifier {
         case UNNotificationDefaultActionIdentifier: action = "tap"
@@ -718,12 +693,14 @@ final class OfferNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
         // Time to accept (or decline) before iOS suspends the app again;
         // an accepted transfer then runs on the time BackgroundTime gets.
-        let id = Int32(request.identifier) ?? -1
+        let info = response.notification.request.content.userInfo
+        // Where the plugin puts what offer_notice.rs says it's about.
+        let about = (info["__EXTRA__"] as? [String: Any])?["transfer"] as? String ?? ""
         // iOS calls a notification delegate on the main thread.
         MainActor.assumeIsolated {
             let grace = Grace()
             grace.begin()
-            action.withCString { fileshare_offer_action(id, $0) }
+            fileshare_offer_action(about, action)
             DispatchQueue.main.asyncAfter(deadline: .now() + 25) {
                 MainActor.assumeIsolated { grace.end() }
             }
@@ -737,7 +714,6 @@ enum FileShareMain {
     static func main() {
         ShareInbox.install()
         DocumentPicker.install()
-        NetworkCost.install()
         BackgroundTime.install()
         PageCheck.install()
         OfferNotifications.install()

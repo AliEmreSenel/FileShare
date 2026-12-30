@@ -1,10 +1,11 @@
 //! Nostr relay discovery backend (NIP-01 parameterized replaceable events).
 //!
 //! Peer records are published as kind `34250` (configurable within
-//! `30000..=39999`) events with a `["d", "<peer id>"]` tag, signed by a Nostr
-//! secp256k1 keypair derived via a domain-separated KDF from the device seed.
-//! Event `content` holds the base64-encoded [`SignedPeerRecord`] postcard, so
-//! authenticity never relies on the Nostr keypair or relay.
+//! `30000..=39999`) events whose `d` tag is what the device goes by that week
+//! ([`fileshare_core::hidden`]), signed by a Nostr secp256k1 keypair that is
+//! another one each week, too. Event `content` holds the base64-encoded,
+//! encrypted [`SignedPeerRecord`] postcard, so authenticity never relies on the
+//! Nostr keypair or relay.
 
 use crate::{
     common::{
@@ -16,7 +17,8 @@ use crate::{
 use async_trait::async_trait;
 use data_encoding::{BASE64, BASE64_NOPAD};
 use fileshare_core::{
-    discovery::{Discovery, PeerRecord, SignedPeerRecord},
+    discovery::{first_answers, Discovery, PeerRecord, SignedPeerRecord, CLOCK_SLACK_SECS},
+    hidden::{weeks, Disguise, Hidden, SEALED_BYTES},
     store::now_secs,
     Error, Identity, PeerId, Result,
 };
@@ -33,14 +35,14 @@ use tokio_tungstenite::{
     tungstenite::{protocol::WebSocketConfig, Message},
 };
 
-/// Domain-separation context for deriving the device's Nostr secp256k1 key.
+/// Domain-separation context for deriving Nostr secp256k1 keys.
 pub const NOSTR_KEY_CONTEXT: &str = "fileshare v2 nostr key";
 /// Parameterized replaceable Nostr kind for FileShare relay announcements.
 pub const RELAY_ANNOUNCE_NOSTR_KIND: u16 = 30079;
 /// Maximum WebSocket frame/message size accepted from Nostr relays.
 const MAX_RELAY_MSG_BYTES: usize = 64 * 1024;
 /// Maximum base64 `content` length accepted inside a Nostr event.
-const MAX_NOSTR_CONTENT_LEN: usize = MAX_WIRE_RECORD_BYTES * 4 / 3 + 16;
+const MAX_NOSTR_CONTENT_LEN: usize = (MAX_WIRE_RECORD_BYTES + SEALED_BYTES) * 4 / 3 + 16;
 
 static SUB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -56,9 +58,9 @@ pub struct NostrEvent {
     pub sig: String,
 }
 
-/// Derive a deterministic Nostr BIP-340 Schnorr [`SigningKey`] from `identity`.
-pub fn derive_nostr_keypair(identity: &Identity) -> Result<SigningKey> {
-    let mut secret = blake3::derive_key(NOSTR_KEY_CONTEXT, &identity.seed());
+/// Derive a deterministic Nostr BIP-340 Schnorr [`SigningKey`] from `secret`.
+pub fn derive_nostr_keypair(secret: &[u8; 32]) -> Result<SigningKey> {
+    let mut secret = blake3::derive_key(NOSTR_KEY_CONTEXT, secret);
     for _ in 0..16 {
         if let Ok(sk) = SigningKey::from_slice(&secret) {
             return Ok(sk);
@@ -87,7 +89,7 @@ pub fn compute_event_id(
 }
 
 fn sign_nostr_event(
-    identity: &Identity,
+    secret: &[u8; 32],
     kind: u16,
     tags: Vec<Vec<String>>,
     content: String,
@@ -98,7 +100,7 @@ fn sign_nostr_event(
             "nostr kind must be in 30000..=39999 parameterized replaceable range",
         ));
     }
-    let sk = derive_nostr_keypair(identity)?;
+    let sk = derive_nostr_keypair(secret)?;
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     let id_bytes = compute_event_id(&pubkey_hex, created_at, kind, &tags, &content)?;
     let id = hex::encode(id_bytes);
@@ -171,23 +173,22 @@ fn verify_nostr_envelope(event: &NostrEvent, expected_kind: u16) -> Result<(Stri
     Ok((d_tag, raw))
 }
 
-/// Construct and sign a parameterized replaceable NIP-01 event carrying `record`.
+/// Construct and sign a parameterized replaceable NIP-01 event carrying
+/// `record`, which this device made, under what it goes by.
 pub fn build_peer_event(
-    identity: &Identity,
+    me: &Disguise,
     record: &SignedPeerRecord,
     kind: u16,
     created_at: u64,
 ) -> Result<NostrEvent> {
-    let raw = encode_signed_record(record)?;
-    let content = BASE64.encode(&raw);
-    let peer_str = identity.peer_id().to_string();
-    sign_nostr_event(
-        identity,
-        kind,
-        vec![vec!["d".to_string(), peer_str]],
-        content,
-        created_at,
-    )
+    let over = (record.verify(0)?.expires_at).saturating_add(CLOCK_SLACK_SECS);
+    let raw = me.hidden.seal(&encode_signed_record(record)?)?;
+    let tags = vec![
+        vec!["d".to_string(), me.hidden.name.to_string()],
+        // Nobody replaces it once the week is over (NIP-40).
+        vec!["expiration".to_string(), over.to_string()],
+    ];
+    sign_nostr_event(&me.secret, kind, tags, BASE64.encode(&raw), created_at)
 }
 
 /// Construct and sign a NIP-01 kind `30079` event carrying a signed relay announcement.
@@ -201,18 +202,12 @@ pub fn build_relay_event(
     if ann.peer != identity.peer_id() {
         return Err(Error::Auth("relay event identity mismatch".into()));
     }
-    let mut tags = vec![
+    let tags = vec![
         vec!["d".to_string(), format!("fileshare-relay:{}", ann.peer)],
         vec!["t".to_string(), "fileshare-relay".to_string()],
     ];
-    for g in &ann.groups {
-        tags.push(vec![
-            "t".to_string(),
-            format!("fileshare-relay-group:{}", g.trim()),
-        ]);
-    }
     sign_nostr_event(
-        identity,
+        &identity.seed(),
         RELAY_ANNOUNCE_NOSTR_KIND,
         tags,
         BASE64.encode(&raw),
@@ -243,22 +238,18 @@ pub fn verify_and_extract_relay_announcement(
 }
 
 /// Verify a Nostr event (ID + BIP-340 Schnorr signature + `d` tag) and the inner
-/// [`SignedPeerRecord`] (Ed25519 signature + expiry + optional peer match).
+/// [`SignedPeerRecord`] (Ed25519 signature + expiry) of `peer`, who is `hidden`.
 pub fn verify_and_extract_record(
     event: &NostrEvent,
-    expected_peer: Option<&PeerId>,
+    (peer, hidden): (&PeerId, &Hidden),
     expected_kind: u16,
     now: u64,
 ) -> Result<(SignedPeerRecord, PeerRecord)> {
     let (d_tag, raw) = verify_nostr_envelope(event, expected_kind)?;
-    if let Some(peer) = expected_peer {
-        if d_tag != peer.to_string() {
-            return Err(Error::Auth(
-                "nostr event 'd' tag does not match peer".into(),
-            ));
-        }
-    }
-    decode_and_verify_record(&raw, now, expected_peer)
+    let raw = hidden.open(&raw);
+    let raw = raw.filter(|_| d_tag == hidden.name.to_string());
+    let raw = raw.ok_or_else(|| Error::Auth("nostr event isn't from that device".into()))?;
+    decode_and_verify_record(&raw, now, Some(peer))
 }
 
 fn decode_hex_fixed<const N: usize>(s: &str) -> Result<[u8; N]> {
@@ -332,14 +323,21 @@ impl Discovery for NostrDiscovery {
             return Err(Error::Other("no nostr relays configured".into()));
         }
 
-        let event = build_peer_event(&self.identity, record, self.config.kind, now_secs())?;
+        let now = now_secs();
+        let events = weeks(now).map(|week| {
+            let me = Disguise::new(&self.identity, week)?;
+            build_peer_event(&me, record, self.config.kind, now)
+        });
+        let events = events.collect::<Result<Vec<_>>>()?;
         let connect_to = self.connect_timeout();
         let req_to = self.request_timeout();
         let ws_cfg = Self::ws_config();
 
-        let futs = self.config.relays.iter().map(|relay| {
-            let ev = event.clone();
-            async move { publish_to_relay(relay, &ev, ws_cfg, connect_to, req_to).await }
+        let futs = self.config.relays.iter().map(|relay| async {
+            for event in &events {
+                publish_to_relay(relay, event, ws_cfg, connect_to, req_to).await?;
+            }
+            Ok(())
         });
         let results = futures::future::join_all(futs).await;
 
@@ -361,39 +359,20 @@ impl Discovery for NostrDiscovery {
             return Ok(Vec::new());
         }
 
-        let connect_to = self.connect_timeout();
-        let req_to = self.request_timeout();
-        let ws_cfg = Self::ws_config();
+        let within = (self.connect_timeout(), self.request_timeout());
         let kind = self.config.kind;
-        let max_events = self.config.max_events_per_lookup.clamp(1, 64);
-
-        let futs = self.config.relays.iter().map(|relay| async move {
-            lookup_on_relay(relay, peer, kind, max_events, ws_cfg, connect_to, req_to).await
+        let most = self.config.max_events_per_lookup.max(1);
+        let now = now_secs();
+        let hidden = &Hidden::at(peer, now)?;
+        let take = |event: &NostrEvent| {
+            let found = verify_and_extract_record(event, (peer, hidden), kind, now);
+            found.ok().map(|(signed, _)| signed)
+        };
+        let asked = self.config.relays.iter().map(|url| async move {
+            let what = (kind, "d", hidden.name.to_string());
+            ask_server(url, what, most, within, take).await
         });
-        let results = futures::future::join_all(futs).await;
-
-        let mut any_ok = false;
-        let mut out = Vec::new();
-        let mut last_err = None;
-        for res in results {
-            match res {
-                Ok(recs) => {
-                    any_ok = true;
-                    for r in recs {
-                        if !out.contains(&r) {
-                            out.push(r);
-                        }
-                    }
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-
-        if any_ok || !out.is_empty() {
-            Ok(out)
-        } else {
-            Err(last_err.unwrap_or_else(|| Error::Other("all nostr relays failed".into())))
-        }
+        Ok(first_answers(asked, Some(*peer)).await)
     }
 }
 
@@ -466,99 +445,67 @@ async fn publish_to_relay(
     res
 }
 
-async fn lookup_on_relay(
-    relay_url: &str,
-    peer: &PeerId,
-    kind: u16,
-    max_events: usize,
-    ws_cfg: WebSocketConfig,
-    connect_timeout: Duration,
-    request_timeout: Duration,
-) -> Result<Vec<SignedPeerRecord>> {
-    let (mut ws, _) = tokio::time::timeout(
-        connect_timeout,
-        connect_async_with_config(relay_url, Some(ws_cfg), false),
-    )
-    .await
-    .map_err(|_| Error::Timeout)?
-    .map_err(|e| Error::Other(format!("nostr connect to {relay_url} failed: {e}")))?;
+/// How many events a server is asked for. Anyone can publish some that claim to
+/// be about a device, and newer ones come first: a few shouldn't hide the true
+/// one.
+const EVENTS_AT_ONCE: usize = 500;
+
+/// Ask a server for the newest events of a kind with that tag, until `most` of
+/// them are what `take` is looking for.
+async fn ask_server<T: PartialEq>(
+    url: &str,
+    (kind, tag, value): (u16, &str, String),
+    most: usize,
+    (connect_within, answer_within): (Duration, Duration),
+    take: impl Fn(&NostrEvent) -> Option<T>,
+) -> Result<Vec<T>> {
+    let config = NostrDiscovery::ws_config();
+    let connecting = connect_async_with_config(url, Some(config), false);
+    let (mut ws, _) = tokio::time::timeout(connect_within, connecting)
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|e| Error::Other(format!("nostr connect to {url} failed: {e}")))?;
 
     let sub_id = format!("fs2-{}", SUB_COUNTER.fetch_add(1, Ordering::Relaxed));
-    let req = serde_json::json!([
-        "REQ",
-        sub_id,
-        {
-            "kinds": [kind],
-            "#d": [peer.to_string()],
-            "limit": max_events
-        }
-    ]);
-    let req_str = serde_json::to_string(&req).map_err(|e| Error::Other(e.to_string()))?;
-    tokio::time::timeout(request_timeout, ws.send(Message::Text(req_str.into())))
+    let mut filter = serde_json::json!({ "kinds": [kind], "limit": EVENTS_AT_ONCE });
+    filter[format!("#{tag}")] = serde_json::json!([value]);
+    let req = serde_json::json!(["REQ", sub_id, filter]).to_string();
+    let deadline = tokio::time::Instant::now() + answer_within;
+    tokio::time::timeout_at(deadline, ws.send(Message::Text(req.into())))
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(|e| Error::Other(format!("nostr REQ send failed: {e}")))?;
 
     let mut out = Vec::new();
-    let mut events_seen = 0usize;
-    let deadline = tokio::time::Instant::now() + request_timeout;
-    let now = now_secs();
-
-    loop {
-        if events_seen >= max_events {
-            break;
-        }
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(rem, ws.next()).await {
+    while out.len() < most {
+        match tokio::time::timeout_at(deadline, ws.next()).await {
             Ok(Some(Ok(Message::Text(txt)))) => {
-                if txt.len() > MAX_RELAY_MSG_BYTES {
-                    continue;
-                }
-                let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) else {
+                let Ok(mut arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) else {
                     continue;
                 };
-                let kind_str = arr.first().and_then(|v| v.as_str()).unwrap_or("");
-                let sid = arr.get(1).and_then(|v| v.as_str()).unwrap_or("");
-                if sid != sub_id {
+                if arr.get(1).and_then(|v| v.as_str()) != Some(sub_id.as_str()) {
                     continue;
                 }
-                match kind_str {
-                    "EVENT" => {
-                        events_seen += 1;
-                        if let Some(ev_val) = arr.get(2) {
-                            if let Ok(event) = serde_json::from_value::<NostrEvent>(ev_val.clone())
-                            {
-                                if let Ok((signed, _)) =
-                                    verify_and_extract_record(&event, Some(peer), kind, now)
-                                {
-                                    if !out.contains(&signed) {
-                                        out.push(signed);
-                                    }
-                                }
-                            }
-                        }
+                match arr[0].as_str() {
+                    Some("EVENT") if arr.len() > 2 => {
+                        let event = serde_json::from_value(arr.swap_remove(2));
+                        let found = event.ok().and_then(|event| take(&event));
+                        out.extend(found.filter(|found| !out.contains(found)));
                     }
-                    "EOSE" | "CLOSED" => break,
+                    Some("EOSE" | "CLOSED") => break,
                     _ => {}
                 }
             }
             Ok(Some(Ok(Message::Ping(p)))) => {
                 let _ = ws.send(Message::Pong(p)).await;
             }
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
+            Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) | Err(_) => break,
             Ok(Some(Ok(_))) => {}
-            Ok(Some(Err(_))) | Err(_) => break,
         }
     }
-
-    if let Ok(close_sub) = serde_json::to_string(&serde_json::json!(["CLOSE", sub_id])) {
-        let _ = ws.send(Message::Text(close_sub.into())).await;
-    }
+    let close = serde_json::json!(["CLOSE", sub_id]).to_string();
+    let _ = ws.send(Message::Text(close.into())).await;
     let _ = ws.send(Message::Close(None)).await;
-
     Ok(out)
 }
 
@@ -576,9 +523,7 @@ pub async fn publish_relay_announcement(
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     let ev = build_relay_event(identity, signed, now_secs())?;
-    let mut ws_cfg = WebSocketConfig::default();
-    ws_cfg.max_message_size = Some(MAX_RELAY_MSG_BYTES);
-    ws_cfg.max_frame_size = Some(MAX_RELAY_MSG_BYTES);
+    let ws_cfg = NostrDiscovery::ws_config();
     let results = futures::future::join_all(relays.iter().map(|r| {
         publish_to_relay(
             r,
@@ -598,13 +543,8 @@ pub async fn publish_relay_announcement(
     }
 }
 
-/// Query Nostr relays (`kind: 30079`) for relay announcements, optionally
-/// filtered by an operator group.
-pub async fn query_relay_announcements(
-    relays: &[String],
-    group: Option<&str>,
-    limit: usize,
-) -> Vec<RelayAnnouncement> {
+/// Query Nostr relays (`kind: 30079`) for relay announcements.
+pub async fn query_relay_announcements(relays: &[String], limit: usize) -> Vec<RelayAnnouncement> {
     if relays.is_empty() {
         return Vec::new();
     }
@@ -612,19 +552,28 @@ pub async fn query_relay_announcements(
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    let mut ws_cfg = WebSocketConfig::default();
-    ws_cfg.max_message_size = Some(MAX_RELAY_MSG_BYTES);
-    ws_cfg.max_frame_size = Some(MAX_RELAY_MSG_BYTES);
-    let tag_filter = match group {
-        Some(g) => format!("fileshare-relay-group:{}", g.trim()),
-        None => "fileshare-relay".to_string(),
+    let now = now_secs();
+    let take = |event: &NostrEvent| {
+        let found = verify_and_extract_relay_announcement(event, None, now);
+        found.ok().map(|(_, announcement)| announcement)
     };
-    let futs = relays
-        .iter()
-        .map(|r| query_relay_announcements_on(r, &tag_filter, limit, ws_cfg));
+    let within = (Duration::from_secs(4), Duration::from_secs(4));
+    let futs = relays.iter().map(|url| {
+        let what = (
+            RELAY_ANNOUNCE_NOSTR_KIND,
+            "t",
+            "fileshare-relay".to_string(),
+        );
+        async move { ask_server(url, what, limit, within, take).await }
+    });
     let mut seen: std::collections::HashMap<PeerId, RelayAnnouncement> =
         std::collections::HashMap::new();
-    for ann in futures::future::join_all(futs).await.into_iter().flatten() {
+    for ann in futures::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         let replace = seen.get(&ann.peer).is_none_or(|prev| ann.ts > prev.ts);
         if replace {
             seen.insert(ann.peer, ann);
@@ -633,90 +582,10 @@ pub async fn query_relay_announcements(
     seen.into_values().take(limit).collect()
 }
 
-async fn query_relay_announcements_on(
-    relay_url: &str,
-    tag_filter: &str,
-    limit: usize,
-    ws_cfg: WebSocketConfig,
-) -> Vec<RelayAnnouncement> {
-    let connect = tokio::time::timeout(
-        Duration::from_secs(4),
-        connect_async_with_config(relay_url, Some(ws_cfg), false),
-    )
-    .await;
-    let Ok(Ok((mut ws, _))) = connect else {
-        return Vec::new();
-    };
-    let sub_id = format!("fsr-{}", SUB_COUNTER.fetch_add(1, Ordering::Relaxed));
-    let req = serde_json::json!([
-        "REQ",
-        sub_id,
-        {
-            "kinds": [RELAY_ANNOUNCE_NOSTR_KIND],
-            "#t": [tag_filter],
-            "limit": limit.clamp(1, 64),
-        }
-    ]);
-    let Ok(req_str) = serde_json::to_string(&req) else {
-        return Vec::new();
-    };
-    if ws.send(Message::Text(req_str.into())).await.is_err() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
-    let now = now_secs();
-    loop {
-        if out.len() >= limit {
-            break;
-        }
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(rem, ws.next()).await {
-            Ok(Some(Ok(Message::Text(txt)))) if txt.len() <= MAX_RELAY_MSG_BYTES => {
-                let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) else {
-                    continue;
-                };
-                if arr.get(1).and_then(|v| v.as_str()) != Some(sub_id.as_str()) {
-                    continue;
-                }
-                match arr.first().and_then(|v| v.as_str()) {
-                    Some("EVENT") => {
-                        if let Some(ev_val) = arr.get(2) {
-                            if let Ok(event) = serde_json::from_value::<NostrEvent>(ev_val.clone())
-                            {
-                                if let Ok((_, ann)) =
-                                    verify_and_extract_relay_announcement(&event, None, now)
-                                {
-                                    out.push(ann);
-                                }
-                            }
-                        }
-                    }
-                    Some("EOSE" | "CLOSED") => break,
-                    _ => {}
-                }
-            }
-            Ok(Some(Ok(Message::Ping(p)))) => {
-                let _ = ws.send(Message::Pong(p)).await;
-            }
-            Ok(Some(Ok(_))) => {}
-            _ => break,
-        }
-    }
-    if let Ok(close) = serde_json::to_string(&serde_json::json!(["CLOSE", sub_id])) {
-        let _ = ws.send(Message::Text(close.into())).await;
-    }
-    let _ = ws.send(Message::Close(None)).await;
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileshare_core::transport::Address;
+    use fileshare_core::{discovery::CLOCK_SLACK_SECS, transport::Address};
 
     fn sample_record(id: &Identity, expires_at: u64) -> SignedPeerRecord {
         PeerRecord {
@@ -735,9 +604,9 @@ mod tests {
     fn nostr_key_derivation_is_domain_separated_and_deterministic() {
         let id_a = Identity::generate();
         let id_b = Identity::generate();
-        let sk1 = derive_nostr_keypair(&id_a).unwrap();
-        let sk2 = derive_nostr_keypair(&id_a).unwrap();
-        let sk_b = derive_nostr_keypair(&id_b).unwrap();
+        let sk1 = derive_nostr_keypair(&id_a.seed()).unwrap();
+        let sk2 = derive_nostr_keypair(&id_a.seed()).unwrap();
+        let sk_b = derive_nostr_keypair(&id_b.seed()).unwrap();
 
         assert_eq!(sk1.to_bytes(), sk2.to_bytes());
         assert_ne!(sk1.to_bytes(), sk_b.to_bytes());
@@ -752,59 +621,57 @@ mod tests {
         let now = now_secs();
         let signed = sample_record(&id, now + 600);
 
-        let ev = build_peer_event(&id, &signed, 34250, now).unwrap();
+        let week = weeks(now).next().unwrap();
+        let me = Disguise::new(&id, week).unwrap();
+        let ev = build_peer_event(&me, &signed, 34250, now).unwrap();
         assert_eq!(ev.kind, 34250);
-        assert_eq!(
-            ev.tags,
-            vec![vec!["d".to_string(), id.peer_id().to_string()]]
-        );
+        assert_eq!(ev.tags[0], ["d", &me.hidden.name.to_string()]);
+        assert!(!serde_json::to_string(&ev)
+            .unwrap()
+            .contains(&id.peer_id().to_string()));
+        let of_it = (&id.peer_id(), &me.hidden);
 
-        let (dec_signed, dec_rec) =
-            verify_and_extract_record(&ev, Some(&id.peer_id()), 34250, now).unwrap();
+        let (dec_signed, dec_rec) = verify_and_extract_record(&ev, of_it, 34250, now).unwrap();
         assert_eq!(dec_signed, signed);
         assert_eq!(dec_rec.peer, id.peer_id());
 
         // Reject kind outside expected / range.
-        assert!(verify_and_extract_record(&ev, Some(&id.peer_id()), 34251, now).is_err());
+        assert!(verify_and_extract_record(&ev, of_it, 34251, now).is_err());
 
         // Reject wrong d-tag expectation.
-        assert!(verify_and_extract_record(&ev, Some(&attacker.peer_id()), 34250, now).is_err());
+        let them = Disguise::new(&attacker, week).unwrap();
+        assert!(
+            verify_and_extract_record(&ev, (&attacker.peer_id(), &them.hidden), 34250, now)
+                .is_err()
+        );
 
         // Reject tampered Nostr sig.
         let mut bad_sig = ev.clone();
         bad_sig.sig = "00".repeat(64);
-        assert!(verify_and_extract_record(&bad_sig, Some(&id.peer_id()), 34250, now).is_err());
+        assert!(verify_and_extract_record(&bad_sig, of_it, 34250, now).is_err());
 
         // Reject tampered event id.
         let mut bad_id = ev.clone();
         bad_id.id = "ff".repeat(32);
-        assert!(verify_and_extract_record(&bad_id, Some(&id.peer_id()), 34250, now).is_err());
+        assert!(verify_and_extract_record(&bad_id, of_it, 34250, now).is_err());
 
         // Reject expired SignedPeerRecord inside a valid Nostr event.
-        assert!(verify_and_extract_record(&ev, Some(&id.peer_id()), 34250, now + 700).is_err());
+        assert!(
+            verify_and_extract_record(&ev, of_it, 34250, now + 601 + CLOCK_SLACK_SECS).is_err()
+        );
 
-        // Attacker wraps a forged/other-peer SignedPeerRecord inside a validly-signed Nostr event
-        // claiming `d = victim_peer_id`: must be rejected because inner FileShare sig binds to peer!
-        let attacker_rec = sample_record(&attacker, now + 600);
-        let mut spoofed_ev = build_peer_event(&attacker, &attacker_rec, 34250, now).unwrap();
-        spoofed_ev.tags = vec![vec!["d".to_string(), id.peer_id().to_string()]];
-        let sk_att = derive_nostr_keypair(&attacker).unwrap();
-        let id_bytes = compute_event_id(
-            &spoofed_ev.pubkey,
-            spoofed_ev.created_at,
-            spoofed_ev.kind,
-            &spoofed_ev.tags,
-            &spoofed_ev.content,
-        )
-        .unwrap();
-        spoofed_ev.id = hex::encode(id_bytes);
-        spoofed_ev.sig = hex::encode(sk_att.sign_raw(&id_bytes, &[7u8; 32]).unwrap().to_bytes());
-        assert!(verify_and_extract_record(&spoofed_ev, Some(&id.peer_id()), 34250, now).is_err());
+        // One who knows the device can use its name, but not say where it is.
+        let theirs = sample_record(&attacker, now + 600);
+        let mut posing = them;
+        posing.hidden = me.hidden.clone();
+        let spoofed = build_peer_event(&posing, &theirs, 34250, now).unwrap();
+        assert_eq!(spoofed.tags[0], ev.tags[0]);
+        assert!(verify_and_extract_record(&spoofed, of_it, 34250, now).is_err());
 
         // Reject oversized content.
         let mut oversized = ev.clone();
         oversized.content = "A".repeat(MAX_NOSTR_CONTENT_LEN + 10);
-        assert!(verify_and_extract_record(&oversized, Some(&id.peer_id()), 34250, now).is_err());
+        assert!(verify_and_extract_record(&oversized, of_it, 34250, now).is_err());
     }
 
     #[test]
@@ -815,7 +682,6 @@ mod tests {
         let ann = RelayAnnouncement {
             peer: relay.peer_id(),
             urls: vec!["wss://relay.example:7480/v2/ws".into()],
-            groups: vec!["crew".into()],
             access: "pass".into(),
             ts: now,
             expires_at: now + 3600,
@@ -823,10 +689,6 @@ mod tests {
         let signed = ann.sign(&relay).unwrap();
         let ev = build_relay_event(&relay, &signed, now).unwrap();
         assert_eq!(ev.kind, RELAY_ANNOUNCE_NOSTR_KIND);
-        assert!(ev
-            .tags
-            .iter()
-            .any(|t| t == &vec!["t".to_string(), "fileshare-relay-group:crew".to_string()]));
 
         let (got_signed, got_ann) =
             verify_and_extract_relay_announcement(&ev, Some(&relay.peer_id()), now).unwrap();

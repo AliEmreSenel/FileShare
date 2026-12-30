@@ -1,27 +1,42 @@
 //! What modules do for each other and to files, and what they may do.
 //! `daemon_lifecycle.rs` has how they come, go and move files.
 
-use fileshare_core::store::Status;
-use fileshare_daemon::{module::Compiled, module::Module, EmbeddedDaemon};
-use fileshare_ipc::{Backend, SendParams};
+use async_trait::async_trait;
+use fileshare_core::{
+    engine::{Event, NodeBuilder, NodeConfig, SendOptions, Status, TransferSummary},
+    manifest::TransferId,
+    transport::tcp::TcpTransport,
+    Identity, PeerId,
+};
+use fileshare_daemon::{
+    module::{Compiled, Module, Setup},
+    EmbeddedDaemon,
+};
+use fileshare_ipc::{
+    ledger::{self, Ledger},
+    module::{Act, Capability, Guest, Kind, Manifest, ModuleSettings, Person, View},
+    protocol::{Known, PeersUpdateParams},
+    Backend, IpcError, SendParams, TransferBridge,
+};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
+use tokio::sync::broadcast;
 
 #[path = "../../fileshare-module/examples/echo.rs"]
 #[allow(dead_code)]
 mod echo;
 
-const PROGRAM: &[u8] = include_bytes!("modules/echo-1.wasm");
+const PROGRAM: &[u8] = include_bytes!("modules/echo-2.wasm");
 
 async fn daemon(home: &Path, extra: Vec<Arc<dyn Module>>) -> EmbeddedDaemon {
     std::fs::create_dir_all(home).unwrap();
     let cfg = home.join("daemon.toml");
-    let offline = "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n\
-                   [transports]\nrelay = false\n";
+    let offline = "[discovery]\nrendezvous = false\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\n\n\
+                   [transports]\nrelay = false\n\n[node]\ndedup = false\n";
     std::fs::write(&cfg, offline).unwrap();
     let opts = fileshare_daemon::DaemonOptions {
         config_path: cfg,
@@ -40,7 +55,7 @@ async fn daemon(home: &Path, extra: Vec<Arc<dyn Module>>) -> EmbeddedDaemon {
 /// A package of the example module that says it's something else.
 fn package(dir: &Path, id: &str, says: Value) -> PathBuf {
     let mut about = json!({
-        "id": id, "type": "service", "name": id, "version": "1.0", "interface": "1.0",
+        "id": id, "type": "service", "name": id, "version": "1.0", "interface": "2.0",
     });
     let about_ = about.as_object_mut().unwrap();
     about_.extend(says.as_object().unwrap().clone());
@@ -203,7 +218,7 @@ async fn a_module_for_another_version_of_the_interface_is_shown_and_replaced() {
         let no = ask(b, "module.fetch", fetched).await.unwrap_err();
         assert!(no.contains(why), "{no}");
     }
-    install(b, &new("1.0", "1.0")).await;
+    install(b, &new("1.0", "2.0")).await;
     let uses = json!({ "uses": [{ "id": "helpful", "version": "1.0" }] });
     install(b, &package(dir.path(), "picky", uses)).await;
     first.shutdown();
@@ -228,14 +243,14 @@ async fn a_module_for_another_version_of_the_interface_is_shown_and_replaced() {
     let update = json!({ "id": "helpful" });
     let why = ask(b, "module.update", update).await.unwrap_err();
     assert!(why.contains("wasn't added from the internet"), "{why}");
-    install(b, &new("1.1", "1.0")).await;
+    install(b, &new("1.1", "2.0")).await;
     call(b, "helpful", "who", "").await.unwrap();
     let m = listed(b, "helpful").await;
     assert_eq!(m["version"], "1.1");
     assert_eq!(m["view"]["problem"], Value::Null);
 
     // Another first number, and what needs it can't go on.
-    let offer = json!({ "from": new("2.0", "1.0") });
+    let offer = json!({ "from": new("2.0", "2.0") });
     let offer = ask(b, "module.fetch", offer).await.unwrap();
     let yes = json!({ "token": offer["token"] });
     let why = ask(b, "module.install", yes).await.unwrap_err();
@@ -245,7 +260,7 @@ async fn a_module_for_another_version_of_the_interface_is_shown_and_replaced() {
 }
 
 const CHANGES: &str = r#"{"id": "echo", "type": "change", "name": "Echo", "version": "1.0",
-    "interface": "1.0", "capabilities": ["send", "receive", "prepare", "finish", "pack", "keep", "methods"],
+    "interface": "2.0", "capabilities": ["send", "receive", "prepare", "finish", "pack", "keep", "methods"],
     "needs": ["files"]}"#;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -342,7 +357,7 @@ async fn modules_change_files_between_devices() {
         // What it said before the answer may come after it.
         let mut t = a.transfers_get(id).await.unwrap();
         for _ in 0..100 {
-            if t.status.is_terminal() {
+            if t.status.is_final() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -373,4 +388,212 @@ async fn modules_change_files_between_devices() {
     assert_eq!(listed(a, "zstd").await["on"], json!(false));
     here.shutdown();
     there.shutdown();
+}
+
+/// A module that takes files from people, two of whom the user knows. The first
+/// runs FileShare as well.
+struct Friends(Arc<Ledger>, PeerId);
+
+#[async_trait]
+impl Module for Friends {
+    fn about(&self) -> Manifest {
+        let can = [Capability::Receive];
+        Manifest::built_in("x", Kind::Transport, "X", "", &can)
+    }
+    async fn register(&self, setup: &mut Setup) -> fileshare_core::Result<()> {
+        setup.guest(Arc::new(Self(self.0.clone(), self.1)));
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl TransferBridge for Friends {
+    fn name(&self) -> &'static str {
+        "X"
+    }
+    fn handles(&self, _: &str) -> bool {
+        false
+    }
+    fn owns(&self, id: TransferId) -> bool {
+        self.0.owns(id)
+    }
+    fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.0.subscribe()
+    }
+    async fn list(&self) -> Result<Vec<TransferSummary>, IpcError> {
+        Ok(self.0.list())
+    }
+    async fn get(&self, id: TransferId) -> Result<TransferSummary, IpcError> {
+        self.0.get(id)
+    }
+    async fn send(&self, _: String, _: Vec<PathBuf>) -> Result<TransferId, IpcError> {
+        Err(IpcError::Closed)
+    }
+    async fn accept(&self, id: TransferId, _: Option<PathBuf>) -> Result<(), IpcError> {
+        self.0.finish(id, Status::Completed);
+        Ok(())
+    }
+    async fn reject(&self, id: TransferId) -> Result<(), IpcError> {
+        self.0.cancel(id)
+    }
+    async fn cancel(&self, id: TransferId) -> Result<(), IpcError> {
+        self.0.cancel(id)
+    }
+    async fn remove(&self, id: TransferId) -> Result<(), IpcError> {
+        self.0.remove(id)
+    }
+}
+
+#[async_trait]
+impl Guest for Friends {
+    fn configure(&self, _: ModuleSettings) {}
+    async fn view(&self) -> View {
+        let person = |(name, contact): (&str, bool)| Person {
+            to: format!("x://{name}"),
+            name: name.into(),
+            contact,
+            peers: Vec::from_iter((name == "ann").then_some(self.1)),
+            ..Person::default()
+        };
+        View {
+            people: [("ann", true), ("bob", true), ("eve", false)]
+                .map(person)
+                .into(),
+            ..View::default()
+        }
+    }
+    async fn act(&self, _: Act) -> Result<(), IpcError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_modules_contacts_send_is_taken_without_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = Arc::new(Ledger::new("x://"));
+    let cfg = NodeConfig::new(dir.path().join("ann"), dir.path().join("ann/got"));
+    let tcp = TcpTransport {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        port_in: None,
+    };
+    let node = NodeBuilder::new(Identity::generate(), cfg).transport(Arc::new(tcp));
+    let node = node.start().await.unwrap();
+    let friends = Friends(theirs.clone(), node.peer_id());
+    let d = daemon(dir.path(), vec![Arc::new(friends)]).await;
+    let b: &dyn Backend = &*d.backend;
+    let mut events = b.subscribe().await.unwrap();
+    // It's there once it answers.
+    while listed(b, "x").await["view"]["people"][0].is_null() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let me = b.status().await.unwrap();
+    for at in me.listen {
+        node.add_peer_address(me.peer_id, at);
+    }
+    let file = dir.path().join("hello.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let mut asked = async |from: &str| {
+        let id = if from == "ann's device" {
+            let sent = node.send(me.peer_id, vec![file.clone()], SendOptions::default());
+            sent.await.unwrap()
+        } else {
+            let files = vec![ledger::file(0, "hello.txt", 5)];
+            theirs.offer(from, None, None, files).0
+        };
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(60), events.recv());
+            match next.await.expect("nothing comes").unwrap() {
+                Event::OfferReceived { transfer: t } if t.id == id => return true,
+                Event::TransferUpdated { transfer: t }
+                    if t.id == id && t.status == Status::Completed =>
+                {
+                    return false
+                }
+                _ => {}
+            }
+        }
+    };
+    let all = ["ann/phone", "bob", "eve", "anna"];
+    let accept = |way: &str, accept: bool| {
+        let p = json!({ "way": way, "accept": accept });
+        ask(b, "people.accept", p)
+    };
+    let device = "ann's device";
+    for from in all.into_iter().chain([device]) {
+        assert!(asked(from).await, "{from}");
+    }
+    accept("x://ann", true).await.unwrap();
+    assert!(!asked("ann/phone").await && asked("bob").await && asked("anna").await);
+    assert!(!asked(device).await);
+    accept("x://bob", true).await.unwrap();
+    assert!(!asked("bob").await && asked("anna").await);
+    accept("x://bob", false).await.unwrap();
+    assert!(!asked("ann/phone").await && asked("bob").await);
+
+    // Who she is goes by what the module says, unless the user knows better.
+    let hers = node.peer_id().to_string();
+    let everyone = async || -> Vec<(Vec<String>, bool, Vec<bool>)> {
+        let all = ask(b, "people.list", json!({})).await.unwrap();
+        let all: Vec<Known> = serde_json::from_value(all).unwrap();
+        let ways = |p: &Known| p.ways.iter().map(|w| w.to.clone()).collect();
+        let sure = |p: &Known| p.ways.iter().map(|w| w.sure).collect();
+        let who = |p: &Known| (ways(p), p.accepts, sure(p));
+        all.iter().map(who).collect()
+    };
+    let is = |ways: &[&str], accepts, sure: &[bool]| {
+        let ways = ways.iter().map(|w| w.to_string()).collect();
+        (ways, accepts, sure.to_vec())
+    };
+    let bob = is(&["x://bob"], false, &[true]);
+    let ann = is(&[&hers, "x://ann"], true, &[true, true]);
+    assert_eq!(everyone().await, [ann, bob.clone()]);
+    let join = ask(b, "people.join", json!({ "ways": ["x://ann", hers] }));
+    join.await.unwrap();
+    let ann = is(&["x://ann", &hers], true, &[true, true]);
+    assert_eq!(everyone().await, [ann, bob.clone()]);
+    assert!(!asked(device).await);
+
+    // There's one answer for all ways to her.
+    accept(&hers, false).await.unwrap();
+    assert!(asked(device).await && asked("ann/phone").await);
+    accept("x://ann", true).await.unwrap();
+    assert!(!asked(device).await && !asked("ann/phone").await);
+
+    // Nobody says any more that it's hers, and it was never checked.
+    let split = ask(b, "people.split", json!({ "way": hers }));
+    split.await.unwrap();
+    let (ann, device_) = (
+        is(&["x://ann"], true, &[true]),
+        is(&[&hers], false, &[false]),
+    );
+    assert_eq!(everyone().await, [device_, ann, bob]);
+    assert!(asked(device).await && !asked("ann/phone").await);
+    let check = PeersUpdateParams {
+        verified: Some(true),
+        ..PeersUpdateParams::of(node.peer_id())
+    };
+    b.peers_update(check).await.unwrap();
+    assert!(asked(device).await);
+    accept(&hers, true).await.unwrap();
+    assert!(!asked(device).await);
+
+    // What comes from who's blocked is declined, and nobody hears of it.
+    let block = |blocked: bool| {
+        let p = json!({ "way": "x://bob", "blocked": blocked });
+        ask(b, "people.block", p)
+    };
+    block(true).await.unwrap();
+    assert!(!everyone().await.iter().any(|p| p.0 == ["x://bob"]));
+    let is_blocked = ask(b, "people.blocked", json!({})).await.unwrap();
+    assert_eq!(is_blocked, json!([{ "to": "x://bob", "name": "bob" }]));
+    let files = vec![ledger::file(0, "hello.txt", 5)];
+    let id = theirs.offer("bob", None, None, files).0;
+    while theirs.owns(id) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let all = b.transfers_list().await.unwrap();
+    assert!(!all.iter().any(|t| t.id == id));
+    block(false).await.unwrap();
+    assert!(asked("bob").await);
+    d.shutdown();
 }

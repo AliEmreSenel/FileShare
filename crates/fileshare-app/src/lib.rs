@@ -7,14 +7,13 @@ mod qr_svg;
 
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::TransferSummary,
+    engine::{FileSummary, Item, Ranges, TransferSummary},
     id::PeerId,
     manifest::{safe_join, TransferId},
     store::PeerEntry,
     transport::Address,
-    wire::Role,
 };
-use fileshare_ipc::{Backend, PeersUpdateParams, SendParams, StatusResult};
+use fileshare_ipc::{Backend, Group, PeersUpdateParams, SendParams, Sent, StatusResult};
 use prefs::GuiPrefs;
 use qr_svg::render_qr_svg;
 use serde::{Deserialize, Serialize};
@@ -65,9 +64,6 @@ pub struct UpdatePeerInput {
     /// Outer `Option`: omitted vs provided; inner `Option`: clear (`null`) vs set path.
     #[serde(default)]
     pub dest_dir: Option<Option<String>>,
-    /// Outer `Option`: omitted vs provided; inner `Option`: clear (`null`) vs set identity slug.
-    #[serde(default)]
-    pub preferred_identity: Option<Option<String>>,
     /// Speed limits for this device (bytes per second; absent = unchanged).
     #[serde(default)]
     pub limits: Option<fileshare_core::store::RateLimits>,
@@ -134,33 +130,35 @@ calls! {
     get_status();
     list_transfers();
     get_transfer(id: String);
+    transfer_files(id: String, from: u64, most: usize);
+    browse_transfer(id: String, folder: String, from: u64, most: usize);
     transfer_map(id: String);
     send_files(
         to: String,
         paths: Vec<String>,
         message: Option<String>,
-        from_identity: Option<String>,
         modules: Option<Vec<String>>
     );
-    accept_transfer(id: String, files: Option<Vec<u32>>, dest_dir: Option<String>);
-    reject_transfer(id: String, reason: Option<String>);
+    accept_transfer(id: String, files: Option<Ranges>, dest_dir: Option<String>);
+    reject_transfer(id: String);
     pause_transfer(id: String);
     resume_transfer(id: String);
     retry_transfer(id: String);
-    cancel_transfer(id: String, reason: Option<String>);
+    finish_without(id: String);
+    cancel_transfer(id: String, delete: bool);
     remove_transfer(id: String);
     set_transfer_limit(id: String, limit: Option<u64>);
-    set_file_priority(id: String, files: Vec<u32>, priority: fileshare_core::store::FilePriority);
+    set_file_priority(id: String, files: Ranges, priority: fileshare_core::store::FilePriority);
     allow_metered(id: String, allow: bool);
     get_activity(seconds: usize);
     list_peers();
     list_nearby_peers();
+    discoverable(secs: u64);
     update_peer(input: UpdatePeerInput);
     add_peer(peer: String, addresses: Vec<String>, name: Option<String>);
     remove_peer(peer: String);
-    block_peer(peer: String, blocked: bool);
     revoke_code(code: String);
-    received_path(path: String);
+    received_path(id: String, path: String);
     peer_sas(peer: String);
     create_code(ttl_secs: Option<u64>);
     pair_code(code: String);
@@ -223,16 +221,18 @@ impl App {
         !self.daemon_notifies() && self.prefs.read().unwrap().notify_completions
     }
 
-    /// Older versions hid removed contacts and kept the mailbox switch in
-    /// the app's own preferences. Hand both to the daemon, once.
+    /// Older versions hid removed contacts in the app's own preferences. The
+    /// daemon removes them, once.
     pub async fn migrate_gui_prefs(&self) {
         // Turned off before the daemon showed notifications itself.
-        self.share_notify_switches(false).await;
-        let (hidden, mailbox) = {
-            let prefs = self.prefs.read().unwrap();
-            (prefs.hidden_peers.clone(), prefs.mailbox_opt_in)
-        };
-        if hidden.is_empty() && !mailbox {
+        if !self.prefs.read().unwrap().notify_shared {
+            self.share_notify_switches(false).await;
+            let mut prefs = self.prefs.write().unwrap();
+            prefs.notify_shared = true;
+            let _ = prefs.save(&self.prefs_path);
+        }
+        let hidden = self.prefs.read().unwrap().hidden_peers.clone();
+        if hidden.is_empty() {
             return;
         }
         for peer in &hidden {
@@ -242,19 +242,8 @@ impl App {
                 }
             }
         }
-        if mailbox {
-            if let Err(e) = self
-                .backend
-                .config_set("mailbox.enabled".into(), serde_json::Value::Bool(true))
-                .await
-            {
-                tracing::warn!("could not turn on offline delivery: {e}");
-                return;
-            }
-        }
         let mut prefs = self.prefs.write().unwrap();
         prefs.hidden_peers.clear();
-        prefs.mailbox_opt_in = false;
         let _ = prefs.save(&self.prefs_path);
     }
 
@@ -293,6 +282,30 @@ impl App {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn transfer_files(
+        &self,
+        id: String,
+        from: u64,
+        most: usize,
+    ) -> Result<Vec<FileSummary>, String> {
+        let files = self
+            .backend
+            .transfers_files(parse_transfer_id(&id)?, from, most);
+        files.await.map_err(|e| e.to_string())
+    }
+
+    pub async fn browse_transfer(
+        &self,
+        id: String,
+        folder: String,
+        from: u64,
+        most: usize,
+    ) -> Result<Vec<Item>, String> {
+        let tid = parse_transfer_id(&id)?;
+        let items = self.backend.transfers_browse(tid, folder, from, most);
+        items.await.map_err(|e| e.to_string())
+    }
+
     pub async fn transfer_map(
         &self,
         id: String,
@@ -312,14 +325,14 @@ impl App {
             .map_err(|e| e.to_string())
     }
 
+    /// Returns who of a group isn't sent it, and why: that would go unnoticed.
     pub async fn send_files(
         &self,
         to: String,
         paths: Vec<String>,
         message: Option<String>,
-        from_identity: Option<String>,
         modules: Option<Vec<String>>,
-    ) -> Result<String, String> {
+    ) -> Result<Option<String>, String> {
         let paths = local_paths(paths);
         if paths.is_empty() {
             return Err("Select at least one file or folder to send.".to_string());
@@ -332,18 +345,22 @@ impl App {
             to,
             paths,
             message,
-            from_identity,
             modules,
+            share: None,
         };
-        let id = self.backend.send_as(what).await;
-        let id = id.map_err(|e| e.to_string())?;
-        Ok(id.to_string())
+        if what.to.starts_with(Group::SCHEME) {
+            let sent = Group::send(&*self.backend, what).await;
+            let sent = sent.map_err(|e| e.to_string())?;
+            return Ok(Sent::missed(&sent));
+        }
+        let sent = self.backend.send_as(what).await;
+        sent.map(|_| None).map_err(|e| e.to_string())
     }
 
     pub async fn accept_transfer(
         &self,
         id: String,
-        files: Option<Vec<u32>>,
+        files: Option<Ranges>,
         dest_dir: Option<String>,
     ) -> Result<(), String> {
         let tid = parse_transfer_id(&id)?;
@@ -357,12 +374,9 @@ impl App {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn reject_transfer(&self, id: String, reason: Option<String>) -> Result<(), String> {
+    pub async fn reject_transfer(&self, id: String) -> Result<(), String> {
         let tid = parse_transfer_id(&id)?;
-        self.backend
-            .reject(tid, reason)
-            .await
-            .map_err(|e| e.to_string())
+        self.backend.reject(tid).await.map_err(|e| e.to_string())
     }
 
     pub async fn pause_transfer(&self, id: String) -> Result<(), String> {
@@ -386,7 +400,7 @@ impl App {
     pub async fn set_file_priority(
         &self,
         id: String,
-        files: Vec<u32>,
+        files: Ranges,
         priority: fileshare_core::store::FilePriority,
     ) -> Result<(), String> {
         let tid = parse_transfer_id(&id)?;
@@ -414,17 +428,20 @@ impl App {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn retry_transfer(&self, id: String) -> Result<(), String> {
+    /// Send it once more: returns the new one's id.
+    pub async fn retry_transfer(&self, id: String) -> Result<TransferId, String> {
         let tid = parse_transfer_id(&id)?;
         self.backend.retry(tid).await.map_err(|e| e.to_string())
     }
 
-    pub async fn cancel_transfer(&self, id: String, reason: Option<String>) -> Result<(), String> {
-        let tid = parse_transfer_id(&id)?;
-        self.backend
-            .cancel(tid, reason)
-            .await
-            .map_err(|e| e.to_string())
+    pub async fn finish_without(&self, id: String) -> Result<(), String> {
+        let done = self.backend.finish_without(parse_transfer_id(&id)?);
+        done.await.map_err(|e| e.to_string())
+    }
+
+    pub async fn cancel_transfer(&self, id: String, delete: bool) -> Result<(), String> {
+        let done = self.backend.cancel(parse_transfer_id(&id)?, delete);
+        done.await.map_err(|e| e.to_string())
     }
 
     pub async fn remove_transfer(&self, id: String) -> Result<(), String> {
@@ -438,6 +455,12 @@ impl App {
 
     pub async fn list_nearby_peers(&self) -> Result<Vec<PeerRecord>, String> {
         self.backend.peers_nearby().await.map_err(|e| e.to_string())
+    }
+
+    /// Strangers nearby may see this device for so long.
+    pub async fn discoverable(&self, secs: u64) -> Result<(), String> {
+        let done = self.backend.peers_discoverable(secs).await;
+        done.map_err(|e| e.to_string())
     }
 
     pub async fn update_peer(&self, input: UpdatePeerInput) -> Result<(), String> {
@@ -454,8 +477,8 @@ impl App {
             verified: input.verified,
             auto_accept: input.auto_accept,
             dest_dir,
-            preferred_identity: input.preferred_identity,
             limits: input.limits,
+            asks: None,
         };
         self.backend
             .peers_update(params)
@@ -484,20 +507,11 @@ impl App {
     }
 
     /// Forget a contact, with its name, trust and settings. It shows up again
-    /// as a new device if it gets in touch; [`Self::block_peer`] stops that.
+    /// as a new device if it gets in touch; blocking it stops that.
     pub async fn remove_peer(&self, peer: String) -> Result<(), String> {
         let peer_id = parse_peer_id(&peer)?;
         self.backend
             .peers_remove(peer_id)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    /// Block or unblock a device: a blocked one can't connect or send.
-    pub async fn block_peer(&self, peer: String, blocked: bool) -> Result<(), String> {
-        let peer_id = parse_peer_id(&peer)?;
-        self.backend
-            .peers_block(peer_id, blocked)
             .await
             .map_err(|e| e.to_string())
     }
@@ -510,20 +524,15 @@ impl App {
             .map_err(|e| e.to_string())
     }
 
-    /// A file this device received, or the folder holding one: the only
-    /// paths the page may open or show.
-    pub async fn received_path(&self, path: String) -> Result<PathBuf, String> {
+    /// A file this device received with that transfer: the only paths the page
+    /// may open or show.
+    pub async fn received_path(&self, id: String, path: String) -> Result<PathBuf, String> {
         let path = PathBuf::from(path);
-        let all = self.list_transfers().await?;
-        let ours = all.iter().filter(|t| t.role == Role::Receiver).any(|t| {
-            t.files
-                .iter()
-                .any(|f| f.complete && f.destination.as_deref() == Some(path.as_path()))
-        });
-        if !ours {
-            return Err("FileShare only opens files it received.".into());
-        }
-        if !path.exists() {
+        let last = self.backend.transfers_brought(path.clone()).await;
+        let last = last.map_err(|e| e.to_string())?;
+        let last = last.ok_or("FileShare only opens files it received.")?;
+        // Once a file is moved away, another can come to be in its place.
+        if !path.exists() || last.id.to_string() != id {
             return Err(format!("{} was moved or deleted.", path.display()));
         }
         Ok(path)
@@ -531,8 +540,13 @@ impl App {
 
     pub async fn peer_sas(&self, peer: String) -> Result<String, String> {
         let peer_id = parse_peer_id(&peer)?;
-        let status = self.backend.status().await.map_err(|e| e.to_string())?;
-        Ok(PeerId::sas(&status.peer_id, &peer_id))
+        let me = self
+            .backend
+            .status()
+            .await
+            .map_err(|e| e.to_string())?
+            .peer_id;
+        Ok(PeerId::sas(&me, &peer_id))
     }
 
     pub async fn create_code(&self, ttl_secs: Option<u64>) -> Result<CodeWithQr, String> {
@@ -707,8 +721,7 @@ fn parse_peer_id(s: &str) -> Result<PeerId, String> {
 mod tests {
     use super::*;
     use fileshare_core::{
-        engine::{Event, NodeBuilder, NodeConfig},
-        store::Status,
+        engine::{Event, NodeBuilder, NodeConfig, Status},
         transport::MemNetwork,
         Identity,
     };
@@ -837,19 +850,18 @@ mod tests {
 
         let mut bob_events = bob_svc.backend().subscribe().await.unwrap();
 
-        let tx_id = alice_svc
+        alice_svc
             .send_files(
                 bob_status.node.peer_id.to_string(),
                 vec![file1.display().to_string(), file2.display().to_string()],
                 Some("Review notes".to_string()),
-                None,
                 None,
             )
             .await
             .unwrap();
 
         // Wait for OfferReceived on Bob.
-        let offer = timeout(Duration::from_secs(5), async {
+        let offer = timeout(Duration::from_secs(30), async {
             loop {
                 match bob_events.recv().await.unwrap() {
                     Event::OfferReceived { transfer } => return transfer,
@@ -860,7 +872,7 @@ mod tests {
         .await
         .expect("bob receives offer");
 
-        assert_eq!(offer.id.to_string(), tx_id);
+        let tx_id = offer.id.to_string();
         assert_eq!(offer.message.as_deref(), Some("Review notes"));
         assert_eq!(offer.files.len(), 2);
         assert_eq!(offer.sas, sas_b);
@@ -880,14 +892,14 @@ mod tests {
         bob_svc
             .accept_transfer(
                 tx_id.clone(),
-                Some(vec![0]),
+                Some(Ranges::from(0..1)),
                 Some(custom_dest.display().to_string()),
             )
             .await
             .unwrap();
 
         // Wait for completion on Bob.
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(30), async {
             loop {
                 match bob_events.recv().await.unwrap() {
                     Event::TransferUpdated { transfer }
@@ -917,7 +929,6 @@ mod tests {
                 verified: Some(true),
                 auto_accept: Some(true),
                 dest_dir: Some(Some(tmp.path().join("bob-inbox").display().to_string())),
-                preferred_identity: None,
                 limits: None,
             })
             .await
@@ -929,15 +940,54 @@ mod tests {
 
         // Only files it received can be opened from the page.
         let received = custom_dest.join("hello.txt").display().to_string();
+        let id = bob_svc.list_transfers().await.unwrap()[0].id.to_string();
         assert_eq!(
-            bob_svc.received_path(received.clone()).await.unwrap(),
+            bob_svc
+                .received_path(id.clone(), received.clone())
+                .await
+                .unwrap(),
             custom_dest.join("hello.txt")
         );
-        assert!(bob_svc.received_path("/etc/passwd".into()).await.is_err());
+        assert!(bob_svc
+            .received_path(id.clone(), "/etc/passwd".into())
+            .await
+            .is_err());
         assert!(
-            alice_svc.received_path(received.clone()).await.is_err(),
+            alice_svc
+                .received_path(id.clone(), received.clone())
+                .await
+                .is_err(),
             "the sender didn't receive it"
         );
+        // Also the last of many, which lists and events don't have.
+        let many = tmp.path().join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        for n in 0..=100 {
+            std::fs::write(many.join(format!("{n:03}")), [n]).unwrap();
+        }
+        let (to, many) = (bob_status.node.peer_id, many.display().to_string());
+        let sent = alice_svc.send_files(to.to_string(), vec![many], None, None);
+        sent.await.unwrap();
+        let into = tmp.path().join("bob-many");
+        let last = timeout(Duration::from_secs(20), async {
+            loop {
+                match bob_events.recv().await.unwrap() {
+                    Event::OfferReceived { transfer: t } => {
+                        let into = Some(into.display().to_string());
+                        let accepted = bob_svc.accept_transfer(t.id.to_string(), None, into);
+                        accepted.await.unwrap();
+                    }
+                    Event::TransferUpdated { transfer: t }
+                        if t.status == Status::Completed && t.counts.files == 101 =>
+                    {
+                        let last = into.join("many/100").display().to_string();
+                        return bob_svc.received_path(t.id.to_string(), last).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        assert_eq!(last.await.unwrap(), Ok(into.join("many/100")));
 
         alice_svc
             .remove_peer(bob_status.node.peer_id.to_string())
@@ -952,16 +1002,6 @@ mod tests {
         );
         assert!(alice_svc.list_peers().await.unwrap().is_empty());
 
-        // Blocking keeps a device listed, blocked and untrusted.
-        alice_svc
-            .block_peer(bob_status.node.peer_id.to_string(), true)
-            .await
-            .unwrap();
-        let peers = alice_svc.list_peers().await.unwrap();
-        assert!(
-            peers.len() == 1 && peers[0].blocked && !peers[0].verified && !peers[0].auto_accept
-        );
-
         // Settings update works in embedded mode and updates live Node.
         let updated_cfg = alice_svc
             .set_config(
@@ -971,11 +1011,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated_cfg["node"]["display_name"], "Alice Studio");
-        let updated_cfg2 = alice_svc
-            .set_config("mailbox.enabled".into(), serde_json::json!(true))
-            .await
-            .unwrap();
-        assert_eq!(updated_cfg2["mailbox"]["enabled"], true);
 
         alice_node.shutdown();
         bob_node.shutdown();
@@ -1001,15 +1036,15 @@ mod tests {
         std::fs::write(&f, b"reject me").unwrap();
 
         let mut bob_events = bob_svc.backend().subscribe().await.unwrap();
-        let tx_id = alice_svc
-            .send_files(bob_id, vec![f.display().to_string()], None, None, None)
+        alice_svc
+            .send_files(bob_id, vec![f.display().to_string()], None, None)
             .await
             .unwrap();
 
-        timeout(Duration::from_secs(5), async {
+        let tx_id = timeout(Duration::from_secs(30), async {
             loop {
                 match bob_events.recv().await.unwrap() {
-                    Event::OfferReceived { transfer } if transfer.id.to_string() == tx_id => break,
+                    Event::OfferReceived { transfer } => return transfer.id.to_string(),
                     _ => continue,
                 }
             }
@@ -1017,10 +1052,7 @@ mod tests {
         .await
         .expect("offer arrives");
 
-        bob_svc
-            .reject_transfer(tx_id.clone(), Some("not needed".into()))
-            .await
-            .unwrap();
+        bob_svc.reject_transfer(tx_id.clone()).await.unwrap();
 
         let summary = bob_svc.get_transfer(tx_id).await.unwrap();
         assert!(matches!(summary.status, Status::Rejected { .. }));

@@ -4,14 +4,9 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use fileshare_core::{
-    engine::NodeBuilder,
-    transport::{tcp::TcpTransport, Transport},
-    Identity,
-};
-use fileshare_ipc::{
-    endpoint::default_endpoint_with_state, Backend, EmbeddedBackend, Endpoint, IpcBackend,
-};
+use fileshare_cli::session::connect_or_embedded;
+use fileshare_core::engine::Event;
+use fileshare_ipc::{Backend, Group, Known, PeersUpdateParams, SendParams, Sent};
 use fileshare_tui::{
     app::{Action, App, Modal},
     ui::render,
@@ -36,44 +31,16 @@ struct Args {
     one_shot: bool,
 }
 
-async fn connect_backend(args: &Args) -> Result<(Arc<dyn Backend>, bool, PathBuf), String> {
-    let (def_state, def_dl) = fileshare_core::engine::default_dirs("fileshare");
-    let state = args.state_dir.clone().unwrap_or(def_state);
-    let download = args.download_dir.clone().unwrap_or(def_dl);
-    let endpoint = match args.socket.as_deref() {
-        Some(s) => Endpoint::from_user_arg(s),
-        None => default_endpoint_with_state(&state),
-    };
-
-    if !args.one_shot {
-        match IpcBackend::connect(endpoint).await {
-            Ok(client) => return Ok((Arc::new(client), false, download)),
-            Err(e) if e.is_not_running() => {}
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-
-    let identity =
-        Identity::load_or_create(&state.join("identity.key")).map_err(|e| e.to_string())?;
-    let mut cfg = fileshare_core::engine::NodeConfig::new(state, download.clone());
-    cfg.display_name = fileshare_ipc::hostname();
-    let tcp: Arc<dyn Transport> = Arc::new(TcpTransport {
-        bind: "0.0.0.0:0".parse().expect("valid bind addr"),
-    });
-    let node = NodeBuilder::new(identity, cfg)
-        .transport(tcp)
-        .start()
-        .await
-        .map_err(|e| e.to_string())?;
-    let backend = Arc::new(EmbeddedBackend::new(node).with_version(env!("CARGO_PKG_VERSION")));
-    Ok((backend, true, download))
-}
-
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    let (backend, embedded, download_dir) = match connect_backend(&args).await {
-        Ok(b) => b,
+    let downloads = args.download_dir.clone();
+    let default = || fileshare_core::engine::default_dirs("fileshare").1;
+    let download_dir = downloads.clone().unwrap_or_else(default);
+    let (socket, state) = (args.socket.as_deref(), args.state_dir.clone());
+    let session = connect_or_embedded(socket, state, downloads, args.one_shot).await;
+    let session = match session {
+        Ok(session) => session,
         Err(e) => {
             eprintln!("error: {e}");
             std::process::exit(1);
@@ -86,39 +53,23 @@ async fn main() {
     let term_backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(term_backend).expect("create terminal");
 
-    let run_res = run_loop(&mut terminal, backend.clone(), embedded, download_dir).await;
+    let run_res = run_loop(
+        &mut terminal,
+        session.backend.clone(),
+        session.embedded,
+        download_dir,
+    )
+    .await;
 
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let _ = terminal.show_cursor();
 
-    if embedded {
-        let _ = backend.shutdown().await;
-    }
+    session.finish().await;
 
     if let Err(e) = run_res {
         eprintln!("error: {e}");
         std::process::exit(1);
-    }
-}
-
-async fn load_identities(app: &mut App, b: &Arc<dyn Backend>) {
-    match b.call_ext("identities.list", serde_json::json!({})).await {
-        Ok(res) => {
-            if let Some(Modal::Identities(ref mut id_state)) = app.modal {
-                id_state.default_slug = res["default"].as_str().unwrap_or("default").to_string();
-                id_state.identities = res["identities"].as_array().cloned().unwrap_or_default();
-                if id_state.cursor >= id_state.identities.len() && !id_state.identities.is_empty() {
-                    id_state.cursor = id_state.identities.len() - 1;
-                }
-                id_state.status_line = Some(format!("{} identity(ies)", id_state.identities.len()));
-            }
-        }
-        Err(e) => {
-            if let Some(Modal::Identities(ref mut id_state)) = app.modal {
-                id_state.status_line = Some(format!("Unavailable: {e}"));
-            }
-        }
     }
 }
 
@@ -127,14 +78,6 @@ async fn load_relays(app: &mut App, b: &Arc<dyn Backend>) {
         Ok(res) => {
             if let Some(Modal::Relays(ref mut r)) = app.modal {
                 r.relays = res["relays"].as_array().cloned().unwrap_or_default();
-                r.groups = res["groups"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 if r.cursor >= r.relays.len() && !r.relays.is_empty() {
                     r.cursor = r.relays.len() - 1;
                 }
@@ -155,13 +98,16 @@ async fn refresh_all(app: &mut App, b: &Arc<dyn Backend>) {
     if let Ok(st) = b.status().await {
         app.status = Some(st);
     }
-    let peers = b.peers_list().await.unwrap_or_default();
+    let peers = Known::devices(&**b).await.unwrap_or_default();
     let nearby = b.peers_nearby().await.unwrap_or_default();
-    app.update_peers(peers, nearby);
+    let groups = Group::all(&**b).await.unwrap_or_default();
+    app.update_peers(peers, nearby, groups);
     if let Ok(transfers) = b.transfers_list().await {
         app.update_transfers(transfers);
     }
 }
+
+type Then = Box<dyn FnOnce(&mut App) + Send>;
 
 async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -172,6 +118,11 @@ async fn run_loop(
     let mut app = App::new(embedded, download_dir);
     refresh_all(&mut app, &b).await;
     let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
+    let mut up = b.connection_state();
+    // Something may have been missed.
+    let mut stale = false;
+    // What comes of the things that may take long: nothing waits for them.
+    let (done, mut results) = tokio::sync::mpsc::unbounded_channel::<Then>();
 
     let (key_tx, mut key_rx) = tokio::sync::mpsc::unbounded_channel();
     std::thread::spawn(move || loop {
@@ -192,14 +143,33 @@ async fn run_loop(
 
         let action = tokio::select! {
             _ = tick.tick() => {
-                if let Ok(transfers) = b.transfers_list().await {
-                    app.update_transfers(transfers);
+                app.tick();
+                if std::mem::take(&mut stale) {
+                    refresh_all(&mut app, &b).await;
                 }
                 Action::None
             }
-            ev = ev_rx.recv() => {
-                if let Ok(ev) = ev {
-                    app.on_event(ev);
+            Ok(()) = async {
+                match &mut up {
+                    Some(up) => up.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if up.as_ref().is_some_and(|up| !*up.borrow()) {
+                    app.set_toast("FileShare isn't running any more. Waiting for it…", true);
+                }
+                Action::None
+            }
+            Some(then) = results.recv() => {
+                then(&mut app);
+                stale = true;
+                Action::None
+            }
+            ev = Event::next(&mut ev_rx) => {
+                match ev {
+                    Some(Event::Missed | Event::GroupsChanged) => stale = true,
+                    Some(ev) => app.on_event(ev),
+                    None => return Err("FileShare has ended.".into()),
                 }
                 Action::None
             }
@@ -210,6 +180,14 @@ async fn run_loop(
             Action::None => {}
             Action::Quit => break,
             Action::Refresh => refresh_all(&mut app, &b).await,
+            Action::Look(id) => match b.transfers_get(id).await {
+                Ok(offer) => app.look_at(offer),
+                Err(e) => app.set_toast(e.to_string(), true),
+            },
+            Action::MoreFiles { id, from } => match b.transfers_files(id, from, 1000).await {
+                Ok(files) => app.more_files(id, from, files),
+                Err(e) => app.set_toast(e.to_string(), true),
+            },
             Action::Accept {
                 id,
                 files,
@@ -221,7 +199,7 @@ async fn run_loop(
                 }
                 Err(e) => app.set_toast(format!("Accept failed: {e}"), true),
             },
-            Action::Reject { id } => match b.reject(id, Some("rejected in TUI".into())).await {
+            Action::Reject { id } => match b.reject(id).await {
                 Ok(()) => {
                     app.set_toast(format!("Rejected {id}"), false);
                     refresh_all(&mut app, &b).await;
@@ -240,15 +218,21 @@ async fn run_loop(
                 }
                 refresh_all(&mut app, &b).await;
             }
-            Action::Cancel { id } => {
-                if let Err(e) = b.cancel(id, Some("cancelled in TUI".into())).await {
+            Action::Cancel { id, delete } => {
+                if let Err(e) = b.cancel(id, delete).await {
                     app.set_toast(format!("Cancel failed: {e}"), true);
+                }
+                refresh_all(&mut app, &b).await;
+            }
+            Action::FinishWithout { id } => {
+                if let Err(e) = b.finish_without(id).await {
+                    app.set_toast(e.to_string(), true);
                 }
                 refresh_all(&mut app, &b).await;
             }
             Action::Retry { id } => {
                 if let Err(e) = b.retry(id).await {
-                    app.set_toast(format!("Retry failed: {e}"), true);
+                    app.set_toast(format!("Couldn't send it again: {e}"), true);
                 }
                 refresh_all(&mut app, &b).await;
             }
@@ -258,24 +242,65 @@ async fn run_loop(
                 }
                 refresh_all(&mut app, &b).await;
             }
-            Action::Send { to, paths, message } => match b.send(to, paths, message).await {
-                Ok(id) => {
-                    app.set_toast(format!("Offer sent: {id}"), false);
-                    refresh_all(&mut app, &b).await;
-                }
-                Err(e) => app.set_toast(format!("Send failed: {e}"), true),
-            },
+            Action::Send { to, paths, message } => {
+                let (b, done) = (b.clone(), done.clone());
+                tokio::spawn(async move {
+                    if to.starts_with(Group::SCHEME) {
+                        let what = SendParams {
+                            to,
+                            paths,
+                            message,
+                            ..Default::default()
+                        };
+                        let sent = Group::send(&*b, what).await;
+                        let _ = done.send(Box::new(move |app| match sent {
+                            Ok(all) => match Sent::missed(&all) {
+                                Some(why) => app.set_toast(why, true),
+                                None => {
+                                    app.set_toast(format!("Offered to {} people", all.len()), false)
+                                }
+                            },
+                            Err(e) => app.set_toast(format!("Send failed: {e}"), true),
+                        }));
+                        return;
+                    }
+                    let sent = b.send(to, paths, message).await;
+                    let _ = done.send(Box::new(move |app| match sent {
+                        Ok(id) => app.set_toast(format!("Offer sent: {id}"), false),
+                        Err(e) => app.set_toast(format!("Send failed: {e}"), true),
+                    }));
+                });
+            }
             Action::ToggleVerify { peer, verified } => {
-                let params = app.apply_update_params(peer, Some(verified), None);
+                let params = PeersUpdateParams {
+                    verified: Some(verified),
+                    ..PeersUpdateParams::of(peer)
+                };
                 if let Err(e) = b.peers_update(params).await {
                     app.set_toast(format!("Update peer failed: {e}"), true);
                 }
                 refresh_all(&mut app, &b).await;
             }
             Action::ToggleAutoAccept { peer, auto_accept } => {
-                let params = app.apply_update_params(peer, None, Some(auto_accept));
-                if let Err(e) = b.peers_update(params).await {
-                    app.set_toast(format!("Update peer failed: {e}"), true);
+                let params = serde_json::json!({ "way": peer, "accept": auto_accept });
+                let done = b.call_ext("people.accept", params).await;
+                refresh_all(&mut app, &b).await;
+                let is = app
+                    .peers
+                    .iter()
+                    .any(|p| p.peer == Some(peer) && p.auto_accept);
+                match done {
+                    Err(e) => app.set_toast(format!("Update peer failed: {e}"), true),
+                    Ok(_) if auto_accept && !is => {
+                        app.set_toast("Verify the device first (v)", true)
+                    }
+                    Ok(_) => {}
+                }
+            }
+            Action::AnswerGroup { group, yes } => {
+                let answer = serde_json::json!({ "group": group, "yes": yes });
+                if let Err(e) = b.call_ext("groups.answer", answer).await {
+                    app.set_toast(format!("Group answer failed: {e}"), true);
                 }
                 refresh_all(&mut app, &b).await;
             }
@@ -288,18 +313,25 @@ async fn run_loop(
                 }
                 Err(e) => app.set_toast(format!("Code creation failed: {e}"), true),
             },
-            Action::PairCode { code } => match b.code_pair(code).await {
-                Ok(peer) => {
-                    app.modal = None;
-                    app.set_toast(format!("Paired & verified {}", peer.fingerprint()), false);
-                    refresh_all(&mut app, &b).await;
-                }
-                Err(e) => {
-                    if let Some(Modal::CodePair(ref mut c)) = app.modal {
-                        c.status_line = Some(format!("Failed: {e}"));
-                    }
-                }
-            },
+            Action::PairCode { code } => {
+                let (b, done) = (b.clone(), done.clone());
+                tokio::spawn(async move {
+                    let paired = b.code_pair(code).await;
+                    let _ = done.send(Box::new(move |app| match (paired, &mut app.modal) {
+                        (Ok(peer), modal) => {
+                            if matches!(modal, Some(Modal::CodePair(_))) {
+                                *modal = None;
+                            }
+                            let who = peer.fingerprint();
+                            app.set_toast(format!("Added {who}"), false);
+                        }
+                        (Err(e), Some(Modal::CodePair(c))) => {
+                            c.status_line = Some(format!("Failed: {e}"));
+                        }
+                        (Err(e), _) => app.set_toast(format!("Pairing failed: {e}"), true),
+                    }));
+                });
+            }
             Action::LoadMyQr => match b.qr_mine().await {
                 Ok(uri) => {
                     if let Some(Modal::CodePair(ref mut c)) = app.modal {
@@ -318,68 +350,6 @@ async fn run_loop(
                         if let Some(Modal::Relays(ref mut r)) = app.modal {
                             r.loading = false;
                             r.status_line = Some(format!("Discover failed: {e}"));
-                        }
-                    }
-                }
-            }
-            Action::StarRelay { url, starred } => {
-                match b
-                    .call_ext(
-                        "relay.star",
-                        serde_json::json!({ "url": url, "starred": starred }),
-                    )
-                    .await
-                {
-                    Ok(_) => load_relays(&mut app, &b).await,
-                    Err(e) => {
-                        if let Some(Modal::Relays(ref mut r)) = app.modal {
-                            r.loading = false;
-                            r.status_line = Some(format!("Star update failed: {e}"));
-                        }
-                    }
-                }
-            }
-            Action::LoadIdentities => {
-                load_identities(&mut app, &b).await;
-            }
-            Action::CreateIdentity { label } => {
-                match b
-                    .call_ext("identities.create", serde_json::json!({ "label": label }))
-                    .await
-                {
-                    Ok(_) => load_identities(&mut app, &b).await,
-                    Err(e) => {
-                        if let Some(Modal::Identities(ref mut id_state)) = app.modal {
-                            id_state.status_line = Some(format!("Create failed: {e}"));
-                        }
-                    }
-                }
-            }
-            Action::SetDefaultIdentity { slug } => {
-                match b
-                    .call_ext(
-                        "identities.set_default",
-                        serde_json::json!({ "slug": slug }),
-                    )
-                    .await
-                {
-                    Ok(_) => load_identities(&mut app, &b).await,
-                    Err(e) => {
-                        if let Some(Modal::Identities(ref mut id_state)) = app.modal {
-                            id_state.status_line = Some(format!("Set default failed: {e}"));
-                        }
-                    }
-                }
-            }
-            Action::DeleteIdentity { slug } => {
-                match b
-                    .call_ext("identities.delete", serde_json::json!({ "slug": slug }))
-                    .await
-                {
-                    Ok(_) => load_identities(&mut app, &b).await,
-                    Err(e) => {
-                        if let Some(Modal::Identities(ref mut id_state)) = app.modal {
-                            id_state.status_line = Some(format!("Delete failed: {e}"));
                         }
                     }
                 }

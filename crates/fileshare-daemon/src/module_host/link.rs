@@ -101,13 +101,11 @@ impl ThroughModules {
         Ok(first_answers(self.ask(method, what, within), only).await)
     }
 
-    /// `true` if any did it.
-    async fn tell(&self, method: &'static str, what: Find) -> Result<()> {
+    /// `None` if there's none to ask. An error if all of them fail.
+    async fn tell(&self, method: &'static str, what: Find) -> Option<Result<()>> {
         let told = join_all(self.ask::<bool>(method, what, WITHIN)).await;
-        match told.iter().any(|told| told.is_ok()) {
-            false => Err(Error::Unsupported("no module does that".into())),
-            true => Ok(()),
-        }
+        let done = told.into_iter().map(|told| told.map(drop));
+        done.reduce(Result::or)
     }
 }
 
@@ -122,8 +120,7 @@ impl Discovery for ThroughModules {
             record,
             ..Find::default()
         };
-        let _ = self.tell(module::PUBLISH, what).await;
-        Ok(())
+        self.tell(module::PUBLISH, what).await.unwrap_or(Ok(()))
     }
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
         let what = Find {
@@ -154,13 +151,14 @@ impl Discovery for ThroughModules {
             nameplate: Some(nameplate.into()),
             ..Find::default()
         };
-        self.tell(module::PUBLISH_NAMEPLATE, what).await
+        let told = self.tell(module::PUBLISH_NAMEPLATE, what).await;
+        told.unwrap_or_else(|| Err(Error::Unsupported("no module does that".into())))
     }
     async fn lookup_nameplate(&self, nameplate: &str) -> Result<Vec<SignedPeerRecord>> {
         self.find(module::LOOKUP_NAMEPLATE, named(nameplate)).await
     }
     async fn release_nameplate(&self, nameplate: &str) {
-        let _ = self.tell(module::RELEASE_NAMEPLATE, named(nameplate)).await;
+        self.tell(module::RELEASE_NAMEPLATE, named(nameplate)).await;
     }
     async fn nearby(&self) -> Result<Vec<SignedPeerRecord>> {
         self.find(module::NEARBY, Find::default()).await

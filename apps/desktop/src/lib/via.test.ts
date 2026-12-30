@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { canPause, changers, peerLabel, seedOf, transferVia, waysToConnect } from './via';
-import type { AppConfig, Module } from './types';
+import { canPause, changers, peerLabel, transferVia } from './via';
+import type { Module } from './types';
 
 const mail: Module = {
   id: 'mail',
@@ -35,16 +35,10 @@ describe('via', () => {
     expect(transferVia({ peer: 'fs2', peer_fingerprint: 'cd34' }, modules)).toBe('FileShare');
   });
 
-  it('gives someone the same picture as in the list of people', () => {
-    expect(seedOf({ peer: 'x', peer_fingerprint: 'mail://a' }, modules)).toBe('mail://a');
-    expect(seedOf({ peer: 'fs1', peer_fingerprint: 'ab12' }, modules)).toBe('mail://a');
-    expect(seedOf({ peer: 'fs2', peer_fingerprint: 'cd34' }, modules)).toBe('fs2');
-  });
-
   it('never shows an address as a name', () => {
-    expect(peerLabel({ peer_name: null, peer_fingerprint: 'fax://12' }, modules)).toBe('Fax device');
-    expect(peerLabel({ peer_name: 'My Phone', peer_fingerprint: 'fax://12' }, modules)).toBe('My Phone');
-    expect(peerLabel({ peer_name: '', peer_fingerprint: 'AB12CD34' }, modules)).toBe('Device AB12CD');
+    expect(peerLabel({ peer: '', peer_name: null, peer_fingerprint: 'fax://12' }, modules)).toBe('Fax device');
+    expect(peerLabel({ peer: '', peer_name: 'My Phone', peer_fingerprint: 'fax://12' }, modules)).toBe('My Phone');
+    expect(peerLabel({ peer: 'sftic4xy', peer_name: '', peer_fingerprint: 'AB12CD34' }, modules)).toBe('Device sftic4');
   });
 
   it('knows which modules change what is sent', () => {
@@ -54,17 +48,6 @@ describe('via', () => {
     const ids = (toModule: boolean) => changers(all, toModule).map((m) => m.id);
     expect(ids(false)).toEqual(['photos', 'secret']);
     expect(ids(true)).toEqual(['photos']);
-  });
-
-  it('has a switch for every part that connects, and only those there are', () => {
-    const own = (id: string, type: Module['type']): Module => ({ ...mail, id, type, name: id.toUpperCase(), built_in: true });
-    const all = [own('lan', 'discovery'), own('ice', 'transport'), own('new', 'transport'), own('relay', 'service'), mail];
-    const cfg = { discovery: { lan: true, kad: true }, transports: { ice: false, relay: true, tcp_bind: '' } };
-    const groups = waysToConnect(all, cfg as unknown as AppConfig);
-    expect(groups.map((g) => g.map((s) => [s.key, s.on]))).toEqual([
-      [['discovery.lan', true]],
-      [['transports.ice', false], ['transports.relay', true]],
-    ]);
   });
 
   it('pauses what can be paused', () => {

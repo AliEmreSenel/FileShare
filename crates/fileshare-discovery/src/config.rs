@@ -1,8 +1,8 @@
 //! Serde-serializable configuration and builder for all decentralised discovery backends.
 
-use fileshare_core::{discovery::Discovery, Identity};
+use fileshare_core::{discovery::Discovery, hidden::Circle, Identity};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 /// Default UDP port for the LAN multicast/broadcast beacon fallback.
 pub const DEFAULT_LAN_BEACON_PORT: u16 = 53317;
@@ -85,11 +85,16 @@ pub struct MainlineConfig {
     pub enabled: bool,
     /// Bootstrap `host:port` list. An empty list disables bootstrapping (useful for isolated tests).
     pub bootstrap: Vec<String>,
+    /// Where nodes are remembered, so that the next start doesn't depend on
+    /// the few in `bootstrap`.
+    #[serde(skip)]
+    pub known_nodes: Option<PathBuf>,
     /// Optional local IPv4 address to bind the DHT UDP socket to.
     pub bind_address: Option<String>,
     /// Optional explicit UDP port for the DHT node.
     pub port: Option<u16>,
-    /// Per-RPC UDP request timeout in seconds.
+    /// Per-RPC UDP request timeout in seconds. There are always nodes that are
+    /// gone, so every search takes at least this long to find nothing.
     pub request_timeout_secs: u64,
     /// Overall timeout for DHT `lookup` operations in seconds.
     pub lookup_timeout_secs: u64,
@@ -97,8 +102,6 @@ pub struct MainlineConfig {
     /// first walks to the closest nodes and then stores on each of them,
     /// which on the public DHT takes 10-20 s.
     pub publish_timeout_secs: u64,
-    /// Periodic record refresh interval in seconds (`0` disables background refresh).
-    pub refresh_interval_secs: u64,
 }
 
 impl Default for MainlineConfig {
@@ -106,12 +109,12 @@ impl Default for MainlineConfig {
         Self {
             enabled: true,
             bootstrap: default_mainline_bootstrap(),
+            known_nodes: None,
             bind_address: None,
             port: None,
-            request_timeout_secs: 5,
+            request_timeout_secs: 2,
             lookup_timeout_secs: 15,
             publish_timeout_secs: 60,
-            refresh_interval_secs: 900,
         }
     }
 }
@@ -129,8 +132,6 @@ pub struct KadConfig {
     pub listen_addrs: Vec<String>,
     /// Run Kademlia in server mode when true (or client mode when false).
     pub server_mode: bool,
-    /// Interval in seconds for refreshing our published peer record (`0` disables).
-    pub refresh_interval_secs: u64,
     /// Timeout in seconds for Kademlia queries.
     pub query_timeout_secs: u64,
     /// Maximum records held in the local Kademlia `MemoryStore`.
@@ -147,8 +148,7 @@ impl Default for KadConfig {
             bootstrap_peers: default_ipfs_bootstrap(),
             listen_addrs: Vec::new(),
             server_mode: false,
-            refresh_interval_secs: 900,
-            query_timeout_secs: 15,
+            query_timeout_secs: 60,
             max_records: 1024,
             max_connections: 64,
         }
@@ -231,15 +231,19 @@ pub fn default_nostr_relays() -> Vec<String> {
 ///
 /// Backends whose cargo feature is disabled or whose initialization fails log a
 /// warning and are omitted so remaining backends continue operating.
-pub fn build(config: &DiscoveryConfig, identity: &Identity) -> Vec<Arc<dyn Discovery>> {
-    let _ = identity;
+pub fn build(
+    config: &DiscoveryConfig,
+    identity: &Identity,
+    circle: Arc<Circle>,
+) -> Vec<Arc<dyn Discovery>> {
+    let _ = (identity, &circle);
     #[allow(unused_mut)]
     let mut backends: Vec<Arc<dyn Discovery>> = Vec::new();
 
     if config.lan.enabled {
         #[cfg(feature = "lan")]
         {
-            match crate::lan::LanDiscovery::new(config.lan.clone(), identity) {
+            match crate::lan::LanDiscovery::new(config.lan.clone(), identity, circle) {
                 Ok(b) => backends.push(Arc::new(b)),
                 Err(e) => tracing::warn!("failed to start lan discovery: {e}"),
             }
@@ -316,7 +320,7 @@ mod tests {
         cfg.mainline.enabled = false;
         cfg.kad.enabled = false;
         cfg.nostr.enabled = false;
-        assert!(build(&cfg, &id).is_empty());
+        assert!(build(&cfg, &id, Arc::default()).is_empty());
 
         cfg.nostr.enabled = true;
         cfg.nostr.relays = Vec::new();
@@ -326,7 +330,7 @@ mod tests {
         cfg.kad.enabled = true;
         cfg.kad.bootstrap_peers = Vec::new();
 
-        let built = build(&cfg, &id);
+        let built = build(&cfg, &id, Arc::default());
         let names: Vec<&'static str> = built.iter().map(|b| b.name()).collect();
         #[cfg(feature = "mainline")]
         assert!(names.contains(&"mainline"));

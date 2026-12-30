@@ -3,6 +3,7 @@
 
 mod client;
 mod server;
+mod table;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,7 +14,7 @@ use md5::{Digest, Md5};
 use sha1::Sha1;
 
 pub use client::{TurnClient, TurnEndpoint};
-pub use server::{serve, Credentials, TurnConfig, TurnLimits};
+pub use server::{serve, Carry, Credentials, TurnConfig, TurnLimits};
 
 pub(crate) fn long_term_key(username: &str, realm: &str, password: &str) -> [u8; 16] {
     let mut hash = Md5::new();

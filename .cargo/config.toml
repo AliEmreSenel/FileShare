@@ -12,7 +12,10 @@ rustflags = [
     # The compiler doesn't tell yet that this target has them. Without, tokio's
     # threads sleep when they should wait to be woken.
     "--cfg", 'target_feature="atomics"', "-Aexplicit_builtin_cfgs_in_flags",
-    "-Clink-arg=--initial-memory=33554432",
+    # All of it from the start, as a browser only takes what's used: Safari 26
+    # loses track when one thread makes it larger (WebKit bug 303387), and stops
+    # the program.
+    "-Clink-arg=--initial-memory=536870912",
     "-Clink-arg=--max-memory=536870912",
 ]
 

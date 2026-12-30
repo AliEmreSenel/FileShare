@@ -28,11 +28,10 @@ use tokio::{
 use fileshare_module::core::{
     discovery::{Discovery, SignedPeerRecord},
     engine::{
-        change::{About, Changer, Does, Piece},
-        Event, TransferSummary,
+        change::{About, Changer, Does, Piece, SourceFile},
+        Event, Status, TransferSummary,
     },
-    manifest::{Hash, SourceFile, TransferId},
-    store::Status,
+    manifest::{Hash, TransferId},
     transport::{Link, LinkInfo},
     PeerId,
 };
@@ -192,16 +191,14 @@ impl TransferBridge for Echo {
         let first = paths.first().and_then(|p| p.file_name());
         let name = first.unwrap_or_default().to_string_lossy();
         let size = std::fs::metadata(&paths[0])?.len();
-        let files = vec![ledger::file(0, &name, size, None)];
+        let files = vec![ledger::file(0, &name, size)];
         let to = to.trim_start_matches("echo://");
         let resend = (to.to_string(), paths.clone());
         let _ = self.ledger.sending(id, to, None, files, resend);
         let copied = blocking(move || copy(paths, into)).await?;
         let status = match copied {
             Ok(_) => Status::Completed,
-            Err(e) => Status::Failed {
-                reason: e.to_string(),
-            },
+            Err(e) => ledger::broken(e.to_string()),
         };
         self.ledger.finish(id, status);
         Ok(id)

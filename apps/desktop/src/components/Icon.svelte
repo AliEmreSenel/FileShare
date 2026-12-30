@@ -21,6 +21,7 @@
     | 'camera'
     | 'wifi'
     | 'plug'
+    | 'people'
     | 'activity';
   export let size = 20;
 </script>
@@ -70,6 +71,9 @@
     <path d="M12 19.5v.01" />
   {:else if name === 'plug'}
     <path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4" />
+  {:else if name === 'people'}
+    <circle cx="9" cy="8" r="3.5" />
+    <path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 5a3.5 3.5 0 0 1 0 6.6M18 14.5a6.5 6.5 0 0 1 3.5 5.5" />
   {:else if name === 'alert'}
     <circle cx="12" cy="12" r="9" />
     <path d="M12 7.5v5.5M12 16.5v.01" />

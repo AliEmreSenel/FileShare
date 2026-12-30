@@ -1,7 +1,4 @@
-use crate::{
-    config::DaemonConfig,
-    module::{Module, Setup},
-};
+use crate::module::{Module, Setup};
 use async_trait::async_trait;
 use fileshare_core::Result;
 use fileshare_ipc::module::{Capability, Kind, Manifest};
@@ -23,8 +20,8 @@ impl Module for Quic {
             &[Capability::Connect],
         )
     }
-    fn on(&self, cfg: &DaemonConfig) -> bool {
-        cfg.transports.quic
+    fn setting(&self) -> Option<&'static str> {
+        Some("transports.quic")
     }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         let bind = setup.config().transports.quic_bind;

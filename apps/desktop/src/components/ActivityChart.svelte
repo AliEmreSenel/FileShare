@@ -133,7 +133,7 @@
     position: relative;
     height: 120px;
     border-bottom: 1px solid var(--line);
-    touch-action: none;
+    touch-action: pan-y;
   }
 
   svg {

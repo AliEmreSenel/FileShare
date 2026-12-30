@@ -20,6 +20,8 @@ describe('qr', () => {
     });
     expect(parseScanned('fileshare://code/033184-crown-molar-magnet#x')?.kind).toBe('code');
     expect(parseScanned('fileshare://code/not-a-code?a=x')).toBeNull();
+    expect(parseScanned('fileshare://code/%')).toBeNull();
+    expect(parseScanned(' 7 Guitar  Castle ')).toEqual({ kind: 'code', code: '7-guitar-castle' });
   });
   it('ignores anything else', () => {
     expect(parseScanned('https://example.com/')).toBeNull();

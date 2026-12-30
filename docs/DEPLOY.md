@@ -1,6 +1,6 @@
 # Deploying the server
 
-One container serves the web app, the rendezvous/relay/mailbox WebSocket
+One container serves the web app, the rendezvous/relay WebSocket
 (`/v2/ws`), STUN (UDP 3478) and TURN (UDP 3479 plus a relay port range).
 A TLS reverse proxy on the host terminates HTTPS for the domain.
 
@@ -41,6 +41,12 @@ database and files stay in `data/` until you delete them.
 
 Firewall: open UDP 3478, 3479 and 49160–49200 to the internet. TCP 8080
 stays local to the proxy.
+
+Each device that needs TURN takes one of these ports, a transfer between two of
+them two. For more than about 20 such pairs at a time, choose a larger range in
+the firewall and in `docker-compose.yml` (`ports` and
+`FILESHARE_TURN_RELAY_PORTS`). Docker starts a process for each port, unless its
+`userland-proxy` is off.
 
 Updating: `git pull && docker compose up -d --build`.
 
@@ -102,8 +108,12 @@ curl -si --http1.1 -m 3 -H "Connection: Upgrade" -H "Upgrade: websocket" \
   https://fs.example.org/v2/ws | head -1
 ```
 
-Clients get a TURN login automatically after connecting; `RUST_LOG=debug`
-on the server logs each relay channel and TURN allocation.
+Clients get a TURN login automatically after connecting, if TURN runs. What
+goes over TURN counts towards the same quotas as other relayed bytes.
+
+Once a minute, if there's something to say, the server logs how many devices
+and relay channels there are, how much was relayed and what was refused how
+often. `./data` keeps the server's key and what was relayed for whom.
 
 ## Settings
 
@@ -119,4 +129,6 @@ through `FILESHARE_*` environment variables (listed in
 | `FILESHARE_LIMITS_RELAY_BYTES_PER_SEC` | 5 MiB/s | per client |
 | `FILESHARE_RELAY_DAILY_BYTES_PER_PEER` | 0 (no cap) | relayed bytes per client per UTC day |
 | `FILESHARE_MAX_CONNECTIONS_PER_IP` | 64 | WebSocket sessions per IP (IPv6 per /64) |
+| `FILESHARE_TURN_MAX_ALLOCATIONS` | one for each port | Relayed sockets at once |
+| `FILESHARE_TURN_MAX_ALLOCATIONS_PER_IP` | 64 | The same per IP, at most half of all |
 | `FILESHARE_TURN_CREDENTIAL_TTL_SECS` | 86400 | lifetime of issued TURN logins |

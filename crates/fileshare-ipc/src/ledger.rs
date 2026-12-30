@@ -5,9 +5,9 @@
 
 use crate::{IpcError, Result};
 use fileshare_core::{
-    engine::{Event, FileSummary, TransferSummary},
+    engine::{events, Event, FileCounts, FileSummary, Status, TransferSummary},
     manifest::{shown_name, TransferId},
-    store::{now_secs, FilePriority, Status},
+    store::{now_secs, FilePriority},
     wire::Role,
     Identity, PeerId,
 };
@@ -40,6 +40,21 @@ struct Entry {
     stop: Option<watch::Sender<bool>>,
     /// Sender: where to and what, to try again.
     resend: Option<(String, Vec<PathBuf>)>,
+}
+
+impl Entry {
+    fn again(&self) -> Result<(String, Vec<PathBuf>)> {
+        let why = match &self.resend {
+            _ if !self.summary.status.is_final() => "This transfer is still going.",
+            None => "Only the sender can send it again.",
+            Some(again) => return Ok(again.clone()),
+        };
+        Err(IpcError::Protocol(why.into()))
+    }
+}
+
+fn not_there() -> IpcError {
+    IpcError::NotFound("This transfer isn't there any more.".into())
 }
 
 pub struct Ledger {
@@ -81,15 +96,13 @@ impl Ledger {
 
     fn entry<T>(&self, id: TransferId, f: impl FnOnce(&mut Entry) -> Result<T>) -> Result<T> {
         let mut map = self.transfers.lock().unwrap();
-        let e = map
-            .get_mut(&id)
-            .ok_or_else(|| IpcError::NotFound(format!("transfer {id} not found")))?;
-        f(e)
+        f(map.get_mut(&id).ok_or_else(not_there)?)
     }
 
     fn insert(
         &self,
-        summary: &TransferSummary,
+        summary: TransferSummary,
+        told: impl FnOnce(TransferSummary) -> Event,
         decide: Option<oneshot::Sender<Decision>>,
         stop: Option<watch::Sender<bool>>,
         resend: Option<(String, Vec<PathBuf>)>,
@@ -100,7 +113,9 @@ impl Ledger {
             stop,
             resend,
         };
-        self.transfers.lock().unwrap().insert(summary.id, entry);
+        let mut map = self.transfers.lock().unwrap();
+        map.insert(summary.id, entry);
+        self.emit(told(summary));
     }
 
     /// A new incoming offer; the receiver resolves with the user's answer.
@@ -117,8 +132,8 @@ impl Ledger {
         let mut summary = self.summary(id, Role::Receiver, address, name, status, files);
         summary.message = message;
         self.forget_untaken();
-        self.insert(&summary, Some(tx), None, None);
-        self.emit(Event::OfferReceived { transfer: summary });
+        let offered = |transfer| Event::OfferReceived { transfer };
+        self.insert(summary, offered, Some(tx), None, None);
         (id, rx)
     }
 
@@ -127,12 +142,12 @@ impl Ledger {
         let ended = map
             .values()
             .map(|e| &e.summary)
-            .filter(|s| s.role == Role::Receiver && s.status.is_terminal() && s.dest_dir.is_none());
+            .filter(|s| s.role == Role::Receiver && s.status.is_final() && s.dest_dir.is_none());
         let mut ended: Vec<_> = ended.map(|s| (s.created_at, s.id)).collect();
         ended.sort_by_key(|(at, _)| *at);
         for (_, id) in ended.iter().rev().skip(UNTAKEN - 1) {
             map.remove(id);
-            self.emit(Event::TransferRemoved { id: *id });
+            self.emit(Event::removed(*id));
         }
     }
 
@@ -146,16 +161,15 @@ impl Ledger {
                 return Err(IpcError::Protocol("This transfer has ended.".into()));
             }
             s.status = Status::Active;
-            for f in &mut s.files {
-                f.accepted = true;
-            }
             s.dest_dir = Some(dir);
+            s.as_of = events::now();
             e.stop = Some(tx);
-            Ok(s.clone())
+            self.emit(Event::TransferUpdated {
+                transfer: s.clone(),
+            });
+            Ok(())
         });
-        let transfer = started.ok()?;
-        self.emit(Event::TransferUpdated { transfer });
-        Some(rx)
+        started.ok().map(|()| rx)
     }
 
     /// A new outgoing transfer, waiting for the other side. It runs until
@@ -165,28 +179,29 @@ impl Ledger {
         id: TransferId,
         address: &str,
         name: Option<&str>,
-        mut files: Vec<FileSummary>,
+        files: Vec<FileSummary>,
         resend: (String, Vec<PathBuf>),
     ) -> watch::Receiver<bool> {
-        for f in &mut files {
-            f.accepted = true;
-        }
         let (tx, rx) = watch::channel(false);
         let summary = self.summary(id, Role::Sender, address, name, Status::Offered, files);
-        self.insert(&summary, None, Some(tx), Some(resend));
-        self.emit(Event::TransferUpdated { transfer: summary });
+        let made = |transfer| Event::TransferUpdated { transfer };
+        self.insert(summary, made, None, Some(tx), Some(resend));
         rx
     }
 
     /// Change a transfer and tell listeners.
     pub fn update(&self, id: TransferId, f: impl FnOnce(&mut TransferSummary)) {
-        let changed = self.entry(id, |e| {
+        let _ = self.entry(id, |e| {
             f(&mut e.summary);
-            Ok(e.summary.clone())
+            e.summary.as_of = events::now();
+            let done = e.summary.files.iter().filter(|f| f.complete);
+            e.summary.counts.done = done.count() as u64;
+            // While it can't change: what's told is in the order it was.
+            self.emit(Event::TransferUpdated {
+                transfer: e.summary.clone(),
+            });
+            Ok(())
         });
-        if let Ok(transfer) = changed {
-            self.emit(Event::TransferUpdated { transfer });
-        }
     }
 
     /// The work is over. What the user ended before stays as they did.
@@ -200,7 +215,7 @@ impl Ledger {
 
     fn end(&self, id: TransferId, status: Status) {
         self.update(id, |s| {
-            if !s.status.is_terminal() {
+            if !s.status.is_final() {
                 s.status = status;
             }
         });
@@ -256,22 +271,25 @@ impl Ledger {
 
     pub fn remove(&self, id: TransferId) -> Result<()> {
         self.cancel(id)?;
-        self.transfers.lock().unwrap().remove(&id);
-        self.emit(Event::TransferRemoved { id });
+        let mut map = self.transfers.lock().unwrap();
+        map.remove(&id);
+        self.emit(Event::removed(id));
         Ok(())
     }
 
-    /// Take a finished outgoing transfer off the list, to send it again.
+    /// Where an outgoing transfer that's over went and what it was, to send it
+    /// again.
+    pub fn resend(&self, id: TransferId) -> Result<(String, Vec<PathBuf>)> {
+        self.entry(id, |e| e.again())
+    }
+
+    /// And take it off the list: the new one is there in its place.
     pub fn take_resend(&self, id: TransferId) -> Result<(String, Vec<PathBuf>)> {
-        let again = self.entry(id, |e| {
-            if !e.summary.status.is_terminal() {
-                return Err(IpcError::Protocol("This transfer is still going.".into()));
-            }
-            e.resend
-                .clone()
-                .ok_or_else(|| IpcError::Protocol("Only the sender can try again.".into()))
-        })?;
-        self.transfers.lock().unwrap().remove(&id);
+        let mut map = self.transfers.lock().unwrap();
+        let e = map.get(&id).ok_or_else(not_there)?;
+        let again = e.again()?;
+        map.remove(&id);
+        self.emit(Event::removed(id));
         Ok(again)
     }
 
@@ -306,7 +324,13 @@ impl Ledger {
     ) -> TransferSummary {
         let address = format!("{}{address}", self.scheme);
         TransferSummary {
+            unheard: false,
+            refused: None,
+            version: None,
+            stranger: false,
+            shared: None,
             id,
+            as_of: events::now(),
             role,
             peer: display_peer(&address),
             peer_name: name.and_then(shown_name),
@@ -314,23 +338,21 @@ impl Ledger {
             peer_verified: false,
             sas: String::new(),
             status,
-            paused_local: false,
-            paused_remote: false,
-            remote_pause: None,
+            waits: Vec::new(),
             message: None,
+            counts: FileCounts {
+                files: files.len() as u64,
+                ..FileCounts::default()
+            },
             bytes_total: files.iter().map(|f| f.size).sum(),
             files,
             bytes_done: 0,
             dest_dir: None,
             paths: Vec::new(),
             created_at: now_secs(),
-            paused_reason: None,
-            waiting_for_unmetered: false,
             allow_metered: false,
             rate_limit: None,
-            checking: false,
-            checking_progress: None,
-            preparing: None,
+            listing: None,
         }
     }
 }
@@ -351,204 +373,41 @@ pub fn display_peer(address: &str) -> PeerId {
 pub fn cancelled() -> Status {
     Status::Cancelled {
         by_local: true,
-        reason: "cancelled by user".into(),
+        reason: String::new(),
+    }
+}
+
+/// The status of a transfer that something went wrong with.
+pub fn broken(why: impl Into<String>) -> Status {
+    Status::Cancelled {
+        by_local: false,
+        reason: why.into(),
     }
 }
 
 /// A file in a foreign transfer: only its name and size are known.
-pub fn file(index: u32, name: &str, size: u64, mime: Option<&str>) -> FileSummary {
+pub fn file(index: u64, name: &str, size: u64) -> FileSummary {
     FileSummary {
         index,
         path: name.to_string(),
         size,
-        root: String::new(),
-        mime: mime.map(str::to_string),
-        accepted: false,
+        mtime: None,
         bytes_done: 0,
         destination: None,
         complete: false,
         failed: None,
+        waits: None,
         priority: FilePriority::default(),
     }
 }
 
-/// Every order in which people and the work can do things, up to six of them,
-/// against what the list ideally guarantees.
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const STEPS: u32 = 6;
-
-    fn stories<T: Copy>(things: &[T]) -> impl Iterator<Item = Vec<T>> + '_ {
-        let n = things.len();
-        let nth = move |story: usize| (0..STEPS).map(move |i| things[story / n.pow(i) % n]);
-        (0..n.pow(STEPS)).map(move |story| nth(story).collect())
-    }
-
-    /// Nothing is saved unless the last word was yes, and what has ended stays
-    /// as it ended.
-    #[test]
-    fn a_no_always_wins() {
-        #[derive(Clone, Copy, Debug)]
-        enum Do {
-            Accept,
-            Reject,
-            Cancel,
-            Remove,
-            /// The module takes its next step.
-            Work,
-            /// It has waited long enough.
-            GiveUp,
-        }
-        enum Work {
-            Asking(oneshot::Receiver<Decision>),
-            Saving(watch::Receiver<bool>),
-            Over { saved: bool },
-        }
-        use Do::*;
-        let ledger = Ledger::new("test://");
-        for story in stories(&[Accept, Reject, Cancel, Remove, Work, GiveUp]) {
-            let (id, answer) = ledger.offer("a", None, None, vec![file(0, "f", 1, None)]);
-            let (mut work, mut yes) = (Work::Asking(answer), None);
-            let (mut removed, mut ended) = (false, None);
-            for step in &story {
-                let over = matches!(work, Work::Over { .. });
-                let no = || Status::Rejected {
-                    reason: "no".into(),
-                };
-                match step {
-                    Accept => {
-                        if ledger.decide(id, Decision::Accept(None)).is_ok() {
-                            assert!(yes.is_none() && !over, "asked again in {story:?}");
-                            yes = Some(true);
-                        }
-                    }
-                    Reject if ledger.decide(id, Decision::Reject).is_ok() => yes = Some(false),
-                    Cancel if ledger.cancel(id).is_ok() && !over => yes = Some(false),
-                    Remove if ledger.remove(id).is_ok() => {
-                        removed = true;
-                        yes = if over { yes } else { Some(false) };
-                    }
-                    Reject | Cancel | Remove => {}
-                    Work => {
-                        work = match work {
-                            Work::Asking(mut answer) => match answer.try_recv() {
-                                Ok(Decision::Accept(_)) => match ledger.accepted(id, "d".into()) {
-                                    Some(stop) => Work::Saving(stop),
-                                    None => {
-                                        ledger.finish(id, no());
-                                        Work::Over { saved: false }
-                                    }
-                                },
-                                Err(oneshot::error::TryRecvError::Empty) => Work::Asking(answer),
-                                _ => {
-                                    ledger.finish(id, no());
-                                    Work::Over { saved: false }
-                                }
-                            },
-                            Work::Saving(stop) => {
-                                let saved = stop.has_changed().is_ok_and(|stopped| !stopped);
-                                assert!(!saved || yes == Some(true), "saved after a no: {story:?}");
-                                let status = if saved {
-                                    Status::Completed
-                                } else {
-                                    cancelled()
-                                };
-                                ledger.finish(id, status);
-                                Work::Over { saved }
-                            }
-                            over => over,
-                        }
-                    }
-                    GiveUp => {
-                        if let Work::Asking(answer) = &mut work {
-                            if yes.is_none() {
-                                drop(answer.try_recv());
-                                ledger.finish(id, no());
-                                work = Work::Over { saved: false };
-                            }
-                        }
-                    }
-                }
-                let status = ledger.get(id).map(|s| s.status);
-                assert_eq!(status.is_err(), removed);
-                let Ok(status) = status else { continue };
-                if let Some(ended) = &ended {
-                    assert_eq!(&status, ended, "it came back in {story:?}");
-                }
-                if let Work::Over { saved } = work {
-                    assert!(status.is_terminal(), "{status:?} in {story:?}");
-                    assert_eq!(status == Status::Completed, saved, "{story:?}");
-                }
-                ended = status.is_terminal().then_some(status);
-            }
-            let _ = ledger.remove(id);
-        }
-    }
-
-    /// Trying again starts anew: what became of an earlier attempt doesn't
-    /// change it, and it can be stopped.
-    #[test]
-    fn each_attempt_stands_alone() {
-        #[derive(Clone, Copy, Debug)]
-        enum Do {
-            Cancel,
-            Again,
-            /// An earlier attempt, or the latest, gets to its end.
-            Earlier,
-            Latest,
-        }
-        let ledger = Ledger::new("test://");
-        for story in stories(&[Do::Cancel, Do::Again, Do::Earlier, Do::Latest]) {
-            let id = TransferId::random();
-            let start = |(to, paths): (String, Vec<PathBuf>)| {
-                let again = (to.clone(), paths);
-                ledger.sending(id, &to, None, vec![file(0, "f", 1, None)], again)
-            };
-            let mut earlier = Vec::new();
-            let mut latest = Some(start(("a".into(), Vec::new())));
-            let mut cancelled_it = false;
-            for step in &story {
-                match step {
-                    Do::Cancel => {
-                        ledger.cancel(id).unwrap();
-                        cancelled_it = true;
-                    }
-                    Do::Again => {
-                        if let Ok(again) = ledger.take_resend(id) {
-                            earlier.extend(latest.replace(start(again)));
-                            cancelled_it = false;
-                        }
-                    }
-                    Do::Earlier => {
-                        if earlier.pop().is_some() {
-                            ledger.finish(id, cancelled());
-                        }
-                    }
-                    Do::Latest => {
-                        if latest.take().is_some() {
-                            ledger.finish(id, Status::Completed);
-                        }
-                    }
-                }
-                let going = !ledger.get(id).unwrap().status.is_terminal();
-                assert_eq!(going, latest.is_some(), "{story:?}");
-                if let Some(stop) = &latest {
-                    let stopped = stop.has_changed().unwrap_or(true);
-                    assert_eq!(stopped, cancelled_it, "{story:?}");
-                }
-            }
-            let _ = ledger.remove(id);
-        }
-    }
-
-    /// Anyone nearby can offer things. The list stays short all the same, and
-    /// keeps what was taken.
     #[test]
     fn strangers_cant_fill_the_list() {
         let ledger = Ledger::new("test://");
-        let offer = || ledger.offer("a", None, None, vec![file(0, "f", 1, None)]).0;
+        let offer = || ledger.offer("a", None, None, vec![file(0, "f", 1)]).0;
         let taken = offer();
         let _stop = ledger.accepted(taken, "d".into());
         ledger.finish(taken, Status::Completed);

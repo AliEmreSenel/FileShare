@@ -10,8 +10,9 @@ mod peer;
 mod socket;
 
 use fileshare_app::{App, BackendMode};
-use fileshare_core::{engine::Event, store::Status};
+use fileshare_core::engine::Event;
 use fileshare_daemon::{config::DaemonConfig, notify, DaemonOptions};
+use fileshare_ipc::Group;
 use host::Out;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
-use tokio::{runtime::Runtime, sync::broadcast::error::RecvError};
+use tokio::runtime::Runtime;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static APP: OnceLock<Arc<App>> = OnceLock::new();
@@ -67,11 +68,15 @@ async fn up(around: Around) -> Result<(), Box<dyn std::error::Error + Send + Syn
     fileshare_webrtc::peer::make_with(peer::make);
     let (state, downloads) = (Path::new("/state"), PathBuf::from("/downloads"));
     let config_path = state.join("config.toml");
-    if !config_path.exists() {
-        let mut config = DaemonConfig::default();
-        config.discovery.rendezvous_servers = vec![around.server];
-        config.save(&config_path)?;
-    }
+    let new = !config_path.exists();
+    DaemonConfig::change(&Default::default(), Some(&config_path), None, |config| {
+        if new {
+            config.discovery.rendezvous_servers = vec![around.server];
+        }
+        // The page hands each over as a whole, and deletes it as a whole.
+        config.node.folder_each = true;
+        Ok(())
+    })?;
     std::fs::create_dir_all(&downloads)?;
     let daemon = fileshare_daemon::start_embedded(DaemonOptions {
         config_path,
@@ -94,16 +99,40 @@ async fn up(around: Around) -> Result<(), Box<dyn std::error::Error + Send + Syn
     let mut events = app.backend().subscribe().await?;
     let app = APP.get_or_init(|| Arc::new(app));
     tokio::spawn(async move {
-        loop {
-            match events.recv().await {
-                Ok(event) => {
-                    tell_user(app, &event);
-                    let event = serde_json::to_vec(&event).unwrap_or_default();
-                    host::tell(Out::Event, 0, &event);
+        let mut news = notify::News::default();
+        let mut missed = Vec::new().into_iter();
+        // What was there before this heard of anything.
+        let mut next = Some(Event::Missed);
+        while let Some(event) = next {
+            if let Event::Missed = event {
+                match app.list_transfers().await {
+                    Ok(all) => missed = news.missed(all).into_iter(),
+                    Err(e) => tracing::warn!("asking for the transfers: {e}"),
                 }
-                Err(RecvError::Lagged(n)) => tracing::warn!("missed {n} events"),
-                Err(RecvError::Closed) => return,
             }
+            let groups = match event {
+                // Not knowing isn't that nobody asks any more.
+                Event::Missed | Event::GroupsChanged => Group::all(&**app.backend()).await.ok(),
+                _ => None,
+            };
+            if let Some(all) = groups {
+                let (new, over) = news.asked(&all);
+                for g in new.into_iter().filter(|_| app.should_notify_offer()) {
+                    if let Some(id) = g.id() {
+                        tell_host(id, notify::group_text(g));
+                    }
+                }
+                for id in over {
+                    tell_host(id, Default::default());
+                }
+            }
+            tell_user(app, &mut news, &event);
+            let event = serde_json::to_vec(&event).unwrap_or_default();
+            host::tell(Out::Event, 0, &event);
+            next = match missed.next() {
+                Some(event) => Some(event),
+                None => Event::next(&mut events).await,
+            };
         }
     });
     // It's there as long as the page is.
@@ -111,23 +140,31 @@ async fn up(around: Around) -> Result<(), Box<dyn std::error::Error + Send + Syn
     Ok(())
 }
 
-/// Offers and results, for the page to show as notifications.
-fn tell_user(app: &App, event: &Event) {
-    let (transfer, text) = match event {
-        Event::OfferReceived { transfer } if app.should_notify_offer() => {
-            (transfer, Some(notify::offer_text(transfer)))
+/// Offers, results and what waits, for the page to show as notifications.
+fn tell_user(app: &App, news: &mut notify::News, event: &Event) {
+    let mut note = None;
+    match event {
+        Event::OfferReceived { transfer } => {
+            if news.offered(transfer) && app.should_notify_offer() {
+                tell_host(transfer.id, notify::offer_text(transfer));
+            }
         }
-        Event::TransferUpdated { transfer }
-            if transfer.status == Status::Completed && app.should_notify_completion() =>
-        {
-            (transfer, notify::outcome_text(transfer))
-        }
-        _ => return,
-    };
-    if let Some((title, body)) = text {
-        let note = json!({ "id": transfer.id, "title": title, "body": body });
-        host::tell(Out::Notify, 0, note.to_string().as_bytes());
+        Event::TransferUpdated { transfer } => note = news.of(transfer),
+        Event::TransferRemoved { id, .. } => news.removed(id),
+        _ => {}
     }
+    // One without words takes away what was shown.
+    for id in news.settled() {
+        tell_host(id, Default::default());
+    }
+    if let Some(n) = note.filter(|_| app.should_notify_completion()) {
+        tell_host(n.id, (n.title, n.body));
+    }
+}
+
+fn tell_host(id: impl std::fmt::Display, (title, body): (String, String)) {
+    let note = json!({ "id": id.to_string(), "title": title, "body": body });
+    host::tell(Out::Notify, 0, note.to_string().as_bytes());
 }
 
 /// The page asks for something, by name.

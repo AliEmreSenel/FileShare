@@ -47,7 +47,7 @@ pub enum IpcError {
     #[error("invalid params: {0}")]
     InvalidParams(String),
 
-    #[error("not found: {0}")]
+    #[error("Not found: {0}")]
     NotFound(String),
 
     // What the user reads is the message; the code is for programs.
@@ -82,6 +82,10 @@ impl IpcError {
             IpcError::Json(e) => (codes::PARSE_ERROR, e.to_string()),
             IpcError::Io(e) => (codes::OTHER, e.to_string()),
             IpcError::AlreadyRunning(m) => (codes::OTHER, format!("already running: {m}")),
+            // The code says what kind it is.
+            IpcError::Core(c @ (CoreError::Malformed(m) | CoreError::NotFound(m))) => {
+                (core_error_code(c), m.clone())
+            }
             IpcError::Core(c) => (core_error_code(c), c.to_string()),
         }
     }
@@ -90,6 +94,7 @@ impl IpcError {
 fn core_error_code(e: &CoreError) -> i64 {
     match e {
         CoreError::NotFound(_) => codes::NOT_FOUND,
+        CoreError::Unreadable(_, e) if e.kind() == std::io::ErrorKind::NotFound => codes::NOT_FOUND,
         CoreError::Auth(_) => codes::AUTH,
         CoreError::Protocol(_) | CoreError::Handshake(_) => codes::PROTOCOL,
         CoreError::Unsupported(_) => codes::UNSUPPORTED,
@@ -97,6 +102,11 @@ fn core_error_code(e: &CoreError) -> i64 {
         CoreError::Malformed(_) => codes::MALFORMED,
         CoreError::Integrity(_) => codes::INTEGRITY,
         CoreError::Cancelled(_) => codes::CANCELLED,
-        CoreError::Io(_) | CoreError::Closed | CoreError::Other(_) => codes::OTHER,
+        CoreError::Io(_)
+        | CoreError::Unreadable(..)
+        | CoreError::Away(_)
+        | CoreError::Closed
+        | CoreError::Refused(_)
+        | CoreError::Other(_) => codes::OTHER,
     }
 }

@@ -108,7 +108,8 @@ export async function chromium() {
           run((label) => {
             const all = [...document.querySelectorAll('button, summary, label')];
             const says = (b) => [b.getAttribute('aria-label'), ...b.innerText.split('\n').map((line) => line.trim())];
-            const found = all.find((b) => !b.disabled && b.checkVisibility() && says(b).includes(label));
+            const found = all.find((b) => !b.disabled && !b.closest('[inert]') && b.checkVisibility() && says(b).includes(label));
+            found?.focus();
             found?.click();
             return !!found;
           }, label),

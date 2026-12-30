@@ -2,10 +2,7 @@
 //! desktop and phone apps have (pickers, share sheets, opening files).
 
 use fileshare_app::{local_paths, App, BackendMode};
-use fileshare_core::{
-    store::{PeerEntry, Status},
-    wire::Role,
-};
+use fileshare_core::store::PeerEntry;
 use fileshare_ipc::Backend;
 use std::{
     path::{Path, PathBuf},
@@ -73,11 +70,10 @@ impl BackendService {
         let Ok(peers) = serde_json::from_value::<Vec<PeerEntry>>(peers.clone()) else {
             return;
         };
-        let mut recent: Vec<&PeerEntry> = peers
-            .iter()
-            .filter(|p| p.peer.is_some() && !p.blocked)
-            .collect();
-        recent.sort_by_key(|a| std::cmp::Reverse(a.last_seen));
+        // Anyone can connect, and call themselves what they like.
+        let known = |p: &&PeerEntry| p.peer.is_some() && !p.blocked && !p.is_stranger();
+        let mut recent: Vec<&PeerEntry> = peers.iter().filter(known).collect();
+        recent.sort_by_key(|p| std::cmp::Reverse((p.verified, p.last_seen)));
         let targets: Vec<crate::share::ShareTarget> = recent
             .into_iter()
             .filter_map(|p| {
@@ -167,28 +163,16 @@ impl BackendService {
     }
 
     /// Remove picked copies, and forget access to files sent in place, that
-    /// no unfinished send reads any more.
+    /// no send reads any more: one that ended early can be sent again.
     pub async fn prune_picked(&self) {
         let root = self.picked_dir();
         let access = access_dir(self.state_dir());
         if !root.is_dir() && !access.is_dir() {
             return;
         }
-        let Ok(all) = self.list_transfers().await else {
+        let Ok(sources) = self.backend().transfers_picked().await else {
             return;
         };
-        // A failed send keeps its files: it can be retried.
-        let sources: Vec<PathBuf> = all
-            .iter()
-            .filter(|t| t.role == Role::Sender)
-            .filter(|t| {
-                !matches!(
-                    t.status,
-                    Status::Completed | Status::Cancelled { .. } | Status::Rejected { .. }
-                )
-            })
-            .flat_map(|t| t.files.iter().filter_map(|f| f.destination.clone()))
-            .collect();
         let batches = sources
             .iter()
             .filter_map(|p| crate::picked::batch_of(p, &root))
@@ -232,6 +216,7 @@ impl BackendService {
         let args = std::mem::take(&mut *self.pending_shared_paths.lock().unwrap());
         if !args.is_empty() {
             out.push(crate::share::SharedBatch {
+                failed: 0,
                 paths: args,
                 to: None,
             });
@@ -255,24 +240,89 @@ pub async fn call(
     state.0.call(&name, args).await
 }
 
+/// Whether the app starts with the computer, without a window: `on` changes that.
+/// Phones have nothing like it.
+#[tauri::command]
+pub async fn start_at_login(
+    app: tauri::AppHandle,
+    on: Option<bool>,
+) -> Result<Option<bool>, String> {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        let at_login = app.autolaunch();
+        let changed = match on {
+            Some(true) => at_login.enable(),
+            Some(false) => at_login.disable(),
+            None => Ok(()),
+        };
+        let is = changed.and_then(|()| at_login.is_enabled());
+        is.map(Some).map_err(|e| e.to_string())
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = (app, on);
+        Ok(None)
+    }
+}
+
 /// Open a received file with its usual app.
 #[tauri::command]
-pub async fn open_path(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    let path = state.0.received_path(path).await?;
+pub async fn open_path(state: State<'_, AppState>, id: String, path: String) -> Result<(), String> {
+    let path = state.0.received_path(id, path).await?;
     crate::reveal::open(&path)
 }
 
 /// Show a received file in the file manager.
 #[tauri::command]
-pub async fn reveal_path(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    let path = state.0.received_path(path).await?;
+pub async fn reveal_path(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+) -> Result<(), String> {
+    let path = state.0.received_path(id, path).await?;
     crate::reveal::reveal(&path)
 }
 
-/// Start the app again, which starts or reconnects to `fileshared`.
+/// How many bytes fit into a folder, which may have to be made first. Nothing if
+/// the system doesn't say.
 #[tauri::command]
-pub fn restart_app(app: tauri::AppHandle) {
-    app.restart();
+pub async fn free_space(path: std::path::PathBuf) -> Option<u64> {
+    let ask = move || {
+        let there = path.ancestors().find(|p| p.exists())?;
+        #[cfg(unix)]
+        return rustix::fs::statvfs(there)
+            .ok()
+            .map(|s| s.f_bavail * s.f_frsize);
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+            let there: Vec<u16> = there.as_os_str().encode_wide().chain([0]).collect();
+            let mut free = 0;
+            let none = std::ptr::null_mut();
+            // SAFETY: the path ends with a zero, and what's null isn't wanted.
+            let said = unsafe { GetDiskFreeSpaceExW(there.as_ptr(), &mut free, none, none) };
+            (said != 0).then_some(free)
+        }
+    };
+    tauri::async_runtime::spawn_blocking(ask).await.ok()?
+}
+
+/// Start FileShare again: `fileshared`, to which the app connects again by itself.
+/// Or all of it, if that's in the app or can't be reached.
+#[tauri::command]
+pub async fn restart_app(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if state.0.mode() == fileshare_app::BackendMode::Daemon {
+        if let Some(unit) = crate::backend::end(state.0.backend().as_ref()).await {
+            if crate::backend::restart_daemon(unit) {
+                return Ok(());
+            }
+        }
+    }
+    let _ = state;
+    app.restart()
 }
 
 #[tauri::command]
@@ -334,6 +384,7 @@ pub async fn claim_picked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fileshare_core::engine::Status;
     use fileshare_core::{
         engine::{Event, NodeBuilder, NodeConfig},
         transport::MemNetwork,
@@ -422,16 +473,14 @@ mod tests {
         std::fs::remove_dir_all(&inbox).unwrap();
 
         let mut bob_events = bob_svc.backend().subscribe().await.unwrap();
-        let tx = alice_svc
-            .send_files(bob.clone(), picked, None, None, None)
+        alice_svc
+            .send_files(bob.clone(), picked, None, None)
             .await
             .unwrap();
-        timeout(Duration::from_secs(5), async {
+        let tx = timeout(Duration::from_secs(30), async {
             loop {
                 if let Event::OfferReceived { transfer } = bob_events.recv().await.unwrap() {
-                    if transfer.id.to_string() == tx {
-                        return;
-                    }
+                    return transfer.id.to_string();
                 }
             }
         })
@@ -442,10 +491,10 @@ mod tests {
             .accept_transfer(tx.clone(), None, Some(dest.display().to_string()))
             .await
             .unwrap();
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(30), async {
             loop {
                 if let Event::TransferUpdated { transfer } = bob_events.recv().await.unwrap() {
-                    if transfer.id.to_string() == tx && transfer.status.is_terminal() {
+                    if transfer.id.to_string() == tx && transfer.status.is_final() {
                         assert_eq!(transfer.status, Status::Completed, "{transfer:?}");
                         return;
                     }

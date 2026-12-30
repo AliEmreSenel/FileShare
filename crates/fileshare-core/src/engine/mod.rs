@@ -1,7 +1,7 @@
 //! The transfer engine.
 //!
 //! A [`Node`] owns: an identity, a set of transports, secure suites and
-//! discovery backends, a durable [`StateStore`], and every transfer. UIs
+//! discovery backends, a durable [`FsStore`], and every transfer. UIs
 //! drive it through its async API and observe it through [`Event`]s.
 //!
 //! ## Robustness model
@@ -9,85 +9,126 @@
 //!   (malformed frame, AEAD failure, timeout, reset, network change) closes
 //!   only that session. Transfers persist and resume on the next session,
 //!   over whichever transport/path works, after any delay.
-//! * **Receiver-driven pull.** The receiver requests chunks it lacks; lost
-//!   requests/responses simply time out and are re-requested. No
-//!   sender-side state is needed to resume.
-//! * **Verify before write.** Every chunk is checked against a hash list
-//!   that is itself checked against the signed manifest root.
+//! * **One set of rules.** What each side says of a transfer, and what follows
+//!   from it, is in [`rules`], and proven there.
+//! * **Receiver-driven pull.** The receiver asks for what it lacks. Everything
+//!   that's asked for is answered, or the session ends: nobody has to guess.
+//! * **Verify before write.** Every piece is checked against the hash that the
+//!   sender said for it before.
 //! * **Either side is in control.** Pause, resume, cancel and reject are
 //!   honoured by both ends and remembered across reconnects.
 
 pub mod activity;
+mod all;
+pub mod apart;
+mod asked;
 pub mod change;
-pub mod events;
-mod fsio;
-// It syncs to disk many thousands of times: only where that can be in memory.
 #[cfg(all(test, target_os = "linux"))]
-mod ideal;
+mod chaos;
+#[cfg(all(test, target_os = "linux"))]
+mod disk;
+#[cfg(all(test, target_os = "linux"))]
+use disk::{Guard, Locked};
+/// Everything waits for who has this: they never wait for a disk with received
+/// files, or files to send, meanwhile.
+#[cfg(not(all(test, target_os = "linux")))]
+type Locked<T> = Mutex<T>;
+#[cfg(not(all(test, target_os = "linux")))]
+use std::sync::MutexGuard as Guard;
+#[cfg(kani)]
+pub(crate) mod crash;
+mod deal;
+mod earlier;
+pub mod events;
+pub(crate) mod fsio;
+pub mod get;
+mod give;
 mod limits;
+mod line;
+pub mod list;
+mod names;
 mod paths;
-pub use fsio::{place, unique_path};
-pub use limits::SharedPolicy;
+mod pieces;
+pub mod ranges;
+pub mod rules;
+mod shares;
+mod shown;
+#[cfg(kani)]
+pub mod small;
+#[cfg(not(kani))]
+mod staged;
+mod take;
+#[cfg(not(kani))]
+mod volume;
+pub mod walk;
+#[cfg(kani)]
+mod whole;
+pub use apart::Version;
+pub use fsio::place;
+pub use limits::{Bucket, SharedPolicy, Trust};
+pub use ranges::Ranges;
+#[cfg(kani)]
+use whole::disk::{self as staged, self as volume};
+/// The real ones, which that does without.
+#[cfg(kani)]
+#[path = "."]
+mod real {
+    use super::{activity, fsio, get};
+    mod staged;
+    mod volume;
+}
 
 pub use events::{
-    Event, FileSpan, FileSummary, Hashing, TransferMap, TransferSummary, MAP_DEDUP, MAP_FAILED,
-    MAP_IN_FLIGHT, MAP_SENT,
+    Event, FileCounts, FileSpan, FileSummary, Item, Reason, Shared, Status, TransferMap,
+    TransferSummary, Wait, MAP_DEDUP, MAP_FAILED, MAP_IN_FLIGHT, MAP_SENT,
 };
 
 use self::activity::{meter, Io};
-use self::change::{About, Changer, Changers, Piece, Zstd, MAX_PACKED, ZSTD};
-
-use self::limits::{tightest, Bucket};
-use self::paths::{Kind, Lane, Speed};
+use self::all::Transfers;
+use self::asked::Asked;
+use self::change::{Changers, Packed, Piece, Zstd, ZSTD};
+use self::deal::{Folder, Offer, Transfer};
+use self::limits::tightest;
+use self::names::Names;
+use self::paths::{Kind, Lane, Room, Speed, Tried};
+use self::rules::{End, Waits};
 use crate::{
-    cdc,
+    cdc::{self, How},
     crypto::{self, HandshakeParams, PakeCode, SecureChannel, SecureSuite},
     discovery::{Discovery, DiscoverySet, PeerRecord, SignedPeerRecord},
+    drives::Drives,
+    hidden::Circle,
     id::PeerId,
     interface::Interface,
-    manifest::{self, FileEntry, Hash, Manifest, SignedManifest, TransferId},
+    manifest::{self, Hash, Share, TransferId},
     retry::Backoff,
-    sealed,
-    store::{
-        Bitmap, FilePriority, FsStore, PeerEntry, PendingSend, RateLimits, StateStore, Status,
-        TransferRecord,
-    },
-    transport::{Address, Link, LinkInfo, Transport, TransportSet},
-    wire::{
-        ChunkRange, Control, ErrorCode, Msg, OfferReply, PauseWhy, Role, MAX_HASHES_PER_MSG,
-        MAX_RANGES,
-    },
-    Error, Identity, Result, FEATURE_CDC, PROTOCOL_VERSION, PROTOCOL_VERSION_CDC,
+    store::{FilePriority, FsStore, PeerEntry, RateLimits, Record},
+    transport::{Address, Begun, Link, LinkInfo, Signals, Transport, TransportSet},
+    wire::{Msg, Role},
+    Error, Identity, Result, PROTOCOL_OLDEST, PROTOCOL_VERSION,
+};
+use futures::{
+    stream::{self, FuturesUnordered},
+    Stream, StreamExt,
 };
 use std::{
-    collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::File,
-    future::Future,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
-        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, RwLock, Weak,
     },
     time::Duration,
 };
 use tokio::{
-    sync::{broadcast, mpsc, watch},
+    sync::{broadcast, mpsc, watch, Notify},
+    task::{AbortHandle, JoinSet},
     time::Instant,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ChunkingMode {
-    #[default]
-    Fixed,
-    Cdc,
-}
-
 /// Chunk requests one session may have queued, whatever `max_inflight` is.
 const MIN_SERVE_QUEUE: usize = 1024;
-
-/// Chunks a session has queued to send and not yet read from disk.
-type Queued = Arc<std::sync::Mutex<HashSet<(TransferId, u32, u64)>>>;
 
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
@@ -96,8 +137,15 @@ pub struct NodeConfig {
     pub display_name: Option<String>,
     pub state_dir: PathBuf,
     pub download_dir: PathBuf,
-    pub chunk_size: u32,
-    /// Chunks requested but not yet received, per transfer.
+    /// Where an app puts what its user picks. If that's gone nobody waits for it,
+    /// as it doesn't come back.
+    pub picked: Option<PathBuf>,
+    /// How files are cut into pieces.
+    pub cut: How,
+    /// How many bytes of small pieces go together.
+    pub together: usize,
+    /// Pieces of full size requested but not yet received, per transfer. Of
+    /// smaller ones it's as many bytes.
     pub max_inflight: usize,
     pub request_timeout: Duration,
     pub idle_timeout: Duration,
@@ -107,15 +155,16 @@ pub struct NodeConfig {
     pub reconnect_base: Duration,
     pub reconnect_max: Duration,
     pub tick: Duration,
-    /// Flush bitmap after this many chunks (also on a timer).
-    pub flush_every: u32,
-    pub keep_partial_on_cancel: bool,
+    /// Make sure of what came after so many bytes, and every two seconds.
+    pub flush_every: u64,
+    /// What comes in goes into a folder of its own, named by its id, unless
+    /// it's told where.
+    pub folder_each: bool,
     pub max_sessions_per_peer: usize,
+    /// Of a device that the user doesn't know.
     pub max_pending_offers_per_peer: usize,
-    /// Deduplicate identical chunks locally on receive.
+    /// What's the same in several places only comes once.
     pub dedup: bool,
-    /// Chunking strategy (`fixed` v2 or `cdc` v3 when peer supports it).
-    pub chunking: ChunkingMode,
     /// After a network change, sessions silent for this long are dropped.
     pub probe_timeout: Duration,
     /// Speed limits for the whole node (all peers, all transfers).
@@ -136,7 +185,9 @@ impl NodeConfig {
             display_name: None,
             state_dir: state_dir.into(),
             download_dir: download_dir.into(),
-            chunk_size: manifest::DEFAULT_CHUNK_SIZE,
+            cut: How::BySize,
+            together: manifest::MAX_CHUNK_SIZE as usize,
+            picked: None,
             max_inflight: 64,
             request_timeout: Duration::from_secs(20),
             idle_timeout: Duration::from_secs(45),
@@ -146,12 +197,11 @@ impl NodeConfig {
             reconnect_base: Duration::from_millis(500),
             reconnect_max: Duration::from_secs(60),
             tick: Duration::from_millis(500),
-            flush_every: 64,
-            keep_partial_on_cancel: false,
+            flush_every: 1 << 30,
+            folder_each: false,
             max_sessions_per_peer: 4,
             max_pending_offers_per_peer: 16,
             dedup: true,
-            chunking: ChunkingMode::Fixed,
             probe_timeout: Duration::from_secs(4),
             limits: RateLimits::default(),
             pause_on_metered: false,
@@ -163,16 +213,18 @@ impl NodeConfig {
 #[derive(Clone, Debug, Default)]
 pub struct SendOptions {
     pub message: Option<String>,
-    pub chunk_size: Option<u32>,
     /// The modules that may change what's sent; `None` for those that always
     /// do.
     pub modules: Option<Vec<String>>,
+    /// Others are sent the same files. Those in it can pass on what they have,
+    /// this one too if it's among them.
+    pub share: Option<Share>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct AcceptOptions {
-    /// Subset of file indices; `None` = all.
-    pub files: Option<Vec<u32>>,
+    /// Which files, by their numbers; `None` = all.
+    pub files: Option<Ranges>,
     /// Destination directory; `None` = peer default or download dir.
     pub dest_dir: Option<PathBuf>,
 }
@@ -187,10 +239,10 @@ pub struct NodeBuilder {
     transports: TransportSet,
     suites: Vec<Arc<dyn SecureSuite>>,
     discovery: DiscoverySet,
-    store: Option<Arc<dyn StateStore>>,
     extra_addresses: Vec<Address>,
     policy: Option<Arc<SharedPolicy>>,
     changers: Arc<Changers>,
+    circle: Arc<Circle>,
 }
 
 impl NodeBuilder {
@@ -199,12 +251,12 @@ impl NodeBuilder {
         changers.add(Arc::new(Zstd));
         Self {
             changers: Arc::new(changers),
+            circle: Arc::default(),
             identity,
             cfg,
             transports: TransportSet::default(),
             suites: Vec::new(),
             discovery: DiscoverySet::default(),
-            store: None,
             extra_addresses: Vec::new(),
             policy: None,
         }
@@ -221,18 +273,15 @@ impl NodeBuilder {
         self.discovery.add(d);
         self
     }
-    pub fn store(mut self, s: Arc<dyn StateStore>) -> Self {
-        self.store = Some(s);
-        self
-    }
     /// These change what's sent and received, instead of FileShare's
     /// compression.
     pub fn changers(mut self, c: Arc<Changers>) -> Self {
         self.changers = c;
         self
     }
-    pub fn dedup(mut self, on: bool) -> Self {
-        self.cfg.dedup = on;
+    /// What finds devices nearby goes by this, and the node keeps it up to date.
+    pub fn circle(mut self, c: Arc<Circle>) -> Self {
+        self.circle = c;
         self
     }
     /// Follow these app-wide rules (speed limits, metered network) instead
@@ -252,6 +301,7 @@ impl NodeBuilder {
     pub async fn start(self) -> Result<Node> {
         let node = self.build()?;
         for t in node.inner.transports.all().to_vec() {
+            t.agree_over(node.inner.signals.clone());
             match t.listen().await {
                 Ok(l) => node.spawn_listener(l),
                 Err(Error::Unsupported(_)) => {}
@@ -260,55 +310,77 @@ impl NodeBuilder {
         }
         node.spawn_ticker();
         node.watch_changers();
-        tokio::spawn(node.recheck());
-        node.resume_pending_sends();
+        for d in node.inner.discovery.read().unwrap().backends() {
+            node.watch_for_devices(d);
+        }
+        node.note_folders();
+        node.forget_all();
         Ok(node)
     }
 
     /// The node with what was saved, before it does anything by itself.
     fn build(mut self) -> Result<Node> {
+        // What it shows counts from here.
+        activity::meter();
         #[cfg(feature = "noise")]
         if self.suites.is_empty() {
-            self.suites.push(Arc::new(crypto::noise::NoiseXx));
-            self.suites.push(Arc::new(crypto::noise::NoiseXxAesGcm));
+            self.suites = crypto::noise::suites();
         }
         if self.suites.is_empty() {
             return Err(Error::Unsupported("no secure suite configured".into()));
         }
-        let store: Arc<dyn StateStore> = match self.store {
-            Some(s) => s,
-            None => Arc::new(FsStore::open(&self.cfg.state_dir)?),
-        };
+        let store = FsStore::open(&self.cfg.state_dir)?;
+        let earlier = earlier::Earlier::open(&self.cfg.state_dir, self.cfg.dedup);
+        // Version 0.2 took small files from servers.
+        let _ = std::fs::remove_dir_all(self.cfg.state_dir.join("sealed"));
         let (events, _) = broadcast::channel(4096);
         let (shutdown, _) = watch::channel(false);
-        let mut state = State::default();
+        let mut state = State {
+            circle: self.circle.clone(),
+            ..Default::default()
+        };
         for mut p in store.load_peers()? {
             p.dest_dir = p.dest_dir.map(fsio::relocated);
             if let Some(id) = p.peer {
+                // Older versions listed everyone, and didn't note whom the user
+                // had added.
+                p.added.get_or_insert(true);
                 state.peers.insert(id, p);
             }
         }
-        for (mut rec, signed) in store.load_all()? {
-            // Saved paths may name the app's container before an update (iOS).
-            rec.sources = rec.sources.into_iter().map(fsio::relocated).collect();
-            rec.dest_dir = rec.dest_dir.map(fsio::relocated);
-            rec.finished = rec
-                .finished
-                .into_iter()
-                .map(|f| f.map(fsio::relocated))
-                .collect();
-            match Transfer::restore(rec, signed, store.as_ref()) {
-                Ok(mut t) => {
-                    if t.rec.status.is_final() {
-                        // A crash may have come before this when it ended.
-                        t.cleanup(self.cfg.keep_partial_on_cancel);
-                    }
-                    state.transfers.insert(t.rec.id, t);
-                }
-                Err(e) => tracing::warn!("cannot restore transfer: {e}"),
+        let drives = Arc::new(Drives::new(store.load_drives()?, self.cfg.picked.clone()));
+        let said = Mutex::new(store.load_said());
+        for rec in store.load_all()? {
+            let id = rec.id;
+            let mut t = Transfer::restore(rec, &store, &drives);
+            t.meets(self.identity.peer_id());
+            // They were blocked, and it ended before this was over too.
+            let blocked = state.peers.get(&t.rec.peer).is_some_and(|p| p.blocked);
+            if blocked && t.rec.deal.say(rules::Says::Stops) {
+                (t.rec.why, t.stale) = (None, true);
             }
+            state.transfers.insert(id, t);
         }
-        let inner = Arc::new(Inner {
+        state.sort_people();
+        state.names.changed();
+        state.transfers.sort();
+        let inner = Arc::new_cyclic(|inner: &Weak<Inner>| Inner {
+            signals: Arc::new(Signals::new(
+                {
+                    let inner = inner.clone();
+                    move |to, what| {
+                        let inner = inner.upgrade().ok_or(Error::Closed)?;
+                        Node { inner }.signal(to, &what)
+                    }
+                },
+                {
+                    let inner = inner.clone();
+                    move |peer| {
+                        let inner = inner.upgrade();
+                        inner.is_some_and(|i| i.st.lock().unwrap().familiar().contains(peer))
+                    }
+                },
+            )),
             display_name: RwLock::new(self.cfg.display_name.clone()),
             download_dir: RwLock::new(self.cfg.download_dir.clone()),
             policy: self.policy.unwrap_or_else(|| {
@@ -320,18 +392,29 @@ impl NodeBuilder {
             identity: self.identity,
             cfg: self.cfg,
             changers: self.changers,
+            circle: self.circle,
+            known: Mutex::default(),
+            earlier,
             transports: self.transports,
             suites: self.suites,
             discovery: RwLock::new(self.discovery),
             store,
+            drives,
             events,
-            st: Mutex::new(state),
+            st: Locked::new(state),
             listen_addrs: Mutex::new(self.extra_addresses),
             listeners: Mutex::new(Vec::new()),
             net: Mutex::new(NetWatch::default()),
+            networks: watch::Sender::new(0),
+            wake: Notify::new(),
+            said,
             epoch: Instant::now(),
-            codes: Mutex::new(HashMap::new()),
+            codes: Mutex::default(),
             shutdown,
+            writing: RwLock::new(()),
+            saving_peers: Mutex::default(),
+            #[cfg(test)]
+            apart: Mutex::default(),
         });
         Ok(Node { inner })
     }
@@ -348,23 +431,42 @@ pub struct Node {
 }
 
 struct Inner {
+    signals: Arc<Signals>,
     identity: Identity,
+    circle: Arc<Circle>,
     cfg: NodeConfig,
     changers: Arc<Changers>,
     transports: TransportSet,
     suites: Vec<Arc<dyn SecureSuite>>,
     discovery: RwLock<DiscoverySet>,
-    store: Arc<dyn StateStore>,
+    store: FsStore,
+    drives: Arc<Drives>,
     events: broadcast::Sender<Event>,
-    st: Mutex<State>,
+    st: Locked<State>,
     listen_addrs: Mutex<Vec<Address>>,
     /// What each listener advertised, and how to recompute it.
     listeners: Mutex<Vec<(Vec<Address>, Option<crate::transport::AddressSource>)>>,
     /// Network-change watch: last interface signature, pending probe.
     net: Mutex<NetWatch>,
+    networks: watch::Sender<u64>,
+    known: Mutex<give::Known>,
+    earlier: earlier::Earlier,
+    /// Something may be due before the next tick.
+    wake: Notify,
+    /// The number of the last [`record`](Node::record).
+    said: Mutex<u64>,
     epoch: Instant,
-    codes: Mutex<HashMap<String, CodeSlot>>,
+    codes: Mutex<Codes>,
     shutdown: watch::Sender<bool>,
+    /// Held by whoever writes files without holding `st`. Nobody does any
+    /// more once this node is shut down.
+    writing: RwLock<()>,
+    /// Held while devices are saved, by who may hold `st` as well. Whether that
+    /// failed the last time.
+    saving_peers: Mutex<bool>,
+    /// What tests do [`apart`](Node::apart), when they want to.
+    #[cfg(test)]
+    apart: Mutex<Option<VecDeque<(String, Apart)>>>,
     /// Runtime-adjustable copies of the corresponding config fields.
     display_name: RwLock<Option<String>>,
     download_dir: RwLock<PathBuf>,
@@ -375,19 +477,122 @@ struct Inner {
 struct NetWatch {
     sig: Option<Vec<std::net::IpAddr>>,
     checked: Option<Instant>,
-    /// Sessions that haven't heard from their peer since this moment are
-    /// closed once the probe window is over.
-    probe: Option<(Instant, u64)>,
+}
+
+/// What's left on the disk of a transfer that's over.
+#[derive(Debug)]
+struct Left {
+    id: TransferId,
+    dirs: Vec<PathBuf>,
+    /// Its drive may be back soon.
+    recent: bool,
+    /// It's off the list, and only noted until they're gone.
+    forget: bool,
+}
+
+/// A session may be dead without a word: if its peer doesn't answer for `probe_timeout`, it's closed.
+#[derive(Clone)]
+struct Probe {
+    began: Instant,
+    since_ms: u64,
+    /// How much it had carried halfway. The answer may still be on its way
+    /// behind a lot of data on a slow line, which works if more goes through
+    /// after that: what was in flight when it died doesn't take so long.
+    halfway: Option<u64>,
+    /// There was reason to ask again since, and when. That's looked at next:
+    /// networks that come and go all the time don't put it off for ever.
+    then: Option<(Instant, u64)>,
+}
+
+impl Probe {
+    fn new((began, since_ms): (Instant, u64)) -> Self {
+        Self {
+            began,
+            since_ms,
+            halfway: None,
+            then: None,
+        }
+    }
+}
+
+fn no_transfer() -> Error {
+    Error::NotFound("This transfer isn't there any more.".into())
+}
+
+#[derive(Default)]
+struct Codes {
+    next: u64,
+    slots: HashMap<String, CodeSlot>,
+}
+
+impl Codes {
+    fn insert(&mut self, np: String, code: PakeCode, expires: Instant) -> u64 {
+        self.next += 1;
+        let id = self.next;
+        self.slots.insert(
+            np,
+            CodeSlot {
+                id,
+                code,
+                failures: 0,
+                expires,
+            },
+        );
+        id
+    }
 }
 
 struct CodeSlot {
+    id: u64,
     code: PakeCode,
     failures: u32,
     expires: Instant,
-    /// Who paired with it. A code pairs one device: later handshakes are
-    /// refused, and one that was already under way may only finish for
-    /// that same device.
-    used_by: Option<PeerId>,
+}
+
+/// Serializes PAKE message 3 per responder and refuses blocked peers or self.
+struct PakeGate {
+    inner: Arc<Inner>,
+    peers: Mutex<HashMap<PeerId, Arc<tokio::sync::Mutex<bool>>>>,
+}
+
+#[async_trait::async_trait]
+impl crypto::HandshakeGate for PakeGate {
+    async fn before_finish(&self, remote: PeerId) -> Result<tokio::sync::OwnedMutexGuard<bool>> {
+        self.inner.check_pairable(&remote)?;
+        let lock = self
+            .peers
+            .lock()
+            .unwrap()
+            .entry(remote)
+            .or_default()
+            .clone();
+        let guard = lock.lock_owned().await;
+        if *guard {
+            return Err(Error::Closed);
+        }
+        Ok(guard)
+    }
+}
+
+impl Inner {
+    fn check_pairable(&self, peer: &PeerId) -> Result<()> {
+        if *peer == self.identity.peer_id() {
+            return Err(Error::Refused(
+                "That's this device itself: use the code on the other one.".into(),
+            ));
+        }
+        if self
+            .st
+            .lock()
+            .unwrap()
+            .peers
+            .get(peer)
+            .is_some_and(|p| p.blocked)
+        {
+            return Err(Error::Refused("this device is blocked".into()));
+        }
+        Ok(())
+    }
 }
 
 /// Wrong guesses that burn a code (online-guessing defence).
@@ -395,34 +600,65 @@ const CODE_MAX_FAILURES: u32 = 3;
 
 #[derive(Default)]
 struct State {
-    transfers: HashMap<TransferId, Transfer>,
+    transfers: Transfers,
+    /// What the one that last asked for something had until then (`Transfer::had`).
+    had: u64,
     /// Ended, by connected peer, and not among the `transfers`: an offer of
     /// one may still be on its way over a slower connection.
-    over: HashMap<PeerId, VecDeque<TransferId>>,
+    over: HashMap<PeerId, VecDeque<(TransferId, End)>>,
+    /// The same of those that were received here since the start. Some of one may still be written or
+    /// moved: so it's never begun anew.
+    came: HashMap<TransferId, End>,
+    /// What's kept for others who are sent the same, by what it's called there.
+    keeps: HashMap<TransferId, shares::Keeps>,
+    /// Of those that are over: folders that couldn't be deleted yet, and when to try again.
+    left: Vec<Left>,
+    left_at: Option<Instant>,
     sessions: HashMap<PeerId, Vec<Sess>>,
     peers: HashMap<PeerId, PeerEntry>,
-    dialing: HashSet<PeerId>,
+    names: Names,
+    circle: Arc<Circle>,
+    /// Who just changed their name, when, and what they said since.
+    renamed: HashMap<PeerId, (Instant, Option<String>)>,
+    /// They changed, or couldn't be saved the last time.
+    unsaved_peers: bool,
+    /// Devices to connect to, whether something's sent to them or not.
+    wanted: HashSet<PeerId>,
+    /// Devices we try to reach, as there's no session.
+    dialing: HashMap<PeerId, Dial>,
+    /// Devices we look for more paths to.
+    widening: HashMap<PeerId, AbortHandle>,
     backoff: HashMap<PeerId, (Backoff, Instant)>,
+    /// Why someone on the way doesn't let us through to a device.
+    refused: HashMap<PeerId, String>,
+    /// Those whose version speaks another protocol.
+    others: HashMap<PeerId, apart::Other>,
+    /// When those were last called that may have version 0.2.
+    called_old: Option<Instant>,
     /// When to try again for more paths to a connected device.
-    widen: HashMap<PeerId, (Backoff, Instant)>,
+    widen: HashMap<PeerId, (Backoff, Instant, Tried)>,
+    /// How often in a row a connection to someone through each relay was of no
+    /// use. Others go first.
+    spoilt: HashMap<PeerId, HashMap<String, u32>>,
     next_sess: u64,
     /// Per-peer speed limit buckets.
     peer_up: HashMap<PeerId, Bucket>,
     peer_down: HashMap<PeerId, Bucket>,
-    /// Sends whose files are still being hashed (or that failed or were
-    /// cancelled while that ran).
-    preparing: HashMap<TransferId, Prep>,
 }
 
-/// A send before its offer exists: the files are being read and hashed.
-struct Prep {
-    pending: PendingSend,
-    /// (name in the offer, path on disk, size when listed)
-    files: Vec<(String, PathBuf, u64)>,
-    sources: Vec<manifest::SourceFile>,
-    progress: Arc<manifest::HashProgress>,
-    /// Offered while hashing runs; Failed or Cancelled after.
-    status: Status,
+#[derive(Default)]
+struct Dial {
+    tasks: Vec<AbortHandle>,
+    /// They may have begun too early: if they fail, try again at once.
+    again: bool,
+}
+
+/// What came of work on another thread. In tests a device may have died there.
+fn joined<T>(done: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
+    done.unwrap_or_else(|e| match cfg!(test) && e.is_panic() {
+        true => std::panic::resume_unwind(e.into_panic()),
+        false => Err(Error::Other(e.to_string())),
+    })
 }
 
 #[derive(Clone)]
@@ -431,59 +667,205 @@ struct Sess {
     ctl: Ctl,
     info: LinkInfo,
     close: watch::Sender<bool>,
+    /// What they asked for over it.
+    asked: Arc<Asked>,
     feats: Arc<Feats>,
-    /// The latest answer to a network-change probe (see `PROBE_PING`).
+    /// The latest answer to a probe (see `PROBE_PING`).
     /// Starts at the session's birth: one opened after a probe began is
     /// on a working path.
     probe_ack: Arc<AtomicU64>,
+    /// See [`SecureChannel::taken`].
+    taken: Arc<AtomicU64>,
     speed: Arc<Mutex<Speed>>,
     /// When a transfer last needed this path.
+    since: Instant,
     used: Instant,
+    probe: Option<Probe>,
+}
+
+impl Sess {
+    /// See whether it still works.
+    fn probe(&mut self, at: (Instant, u64)) {
+        match &mut self.probe {
+            Some(probe) => probe.then = Some(at),
+            none => *none = Some(Probe::new(at)),
+        }
+        let n = PROBE_PING | at.1;
+        self.ctl.send(Msg::Ping { n });
+    }
+
+    /// False if it was asked, and doesn't.
+    fn works(&mut self, now: Instant, timeout: Duration) -> bool {
+        let Some(probe) = &mut self.probe else {
+            return true;
+        };
+        let taken = self.taken.load(Ordering::Relaxed);
+        let carried = self.speed.lock().unwrap().received() + taken;
+        let passed = now.duration_since(probe.began);
+        if passed <= timeout / 2 {
+            return true;
+        }
+        let halfway = *probe.halfway.get_or_insert(carried);
+        if passed <= timeout {
+            return true;
+        }
+        let asked = PROBE_PING | probe.since_ms;
+        self.probe = probe.then.map(Probe::new);
+        // No network change affects Bluetooth.
+        Kind::of(&self.info) == Kind::Nearby
+            || self.probe_ack.load(Ordering::Relaxed) >= asked
+            || carried > halfway
+    }
+
+    fn is_new(&self, now: Instant) -> bool {
+        now.duration_since(self.since) < WIDEN
+    }
+
+    /// How fast it is now, as far as that's known.
+    fn pace(&self, now: Instant, behind: &HashSet<u64>) -> Option<f64> {
+        let speed = self.speed.lock().unwrap();
+        speed.pace(now, behind.contains(&self.id))
+    }
+
+    fn is_poor(&self, now: Instant, best: f64, behind: &HashSet<u64>) -> bool {
+        let speed = self.speed.lock().unwrap();
+        speed.is_poor(now, best, behind.contains(&self.id))
+    }
+}
+
+/// Whether it's the only one of its kind, and may be there when no relay is.
+fn is_alone(s: &Sess, list: &[Sess], new: Option<&LinkInfo>) -> bool {
+    let kind = Kind::of(&s.info);
+    let all = list.iter().map(|s| &s.info).chain(new);
+    kind != Kind::Relayed && all.filter(|l| Kind::of(l) == kind).count() < 2
+}
+
+/// The path to do without, if there's a `new` one or too many.
+fn worst(
+    list: &[Sess],
+    new: Option<&LinkInfo>,
+    now: Instant,
+    best: f64,
+    behind: &HashSet<u64>,
+) -> Option<usize> {
+    let worst = list.iter().enumerate().max_by_key(|(_, s)| {
+        let slow = match s.pace(now, behind) {
+            Some(rate) => (1e12 / rate) as u64,
+            None if s.speed.lock().unwrap().is_benched(now) => u64::MAX,
+            // Nothing is known of it yet, or nothing good.
+            None if s.is_new(now) => 0,
+            None => u64::MAX - 1,
+        };
+        let id = std::cmp::Reverse(s.id);
+        let poor = s.is_poor(now, best, behind);
+        (!is_alone(s, list, new), poor, Kind::of(&s.info), slow, id)
+    });
+    worst.map(|(i, _)| i)
 }
 
 /// Pings sent when the network changes carry this bit plus when the probe
-/// began. Only the matching Pong proves the path still works: frames that
-/// were already in flight can still arrive after a path went dead.
+/// began. The matching Pong proves the path still works: frames that were
+/// already in flight can still arrive after a path went dead.
 const PROBE_PING: u64 = 1 << 63;
-
-/// Pings with this bit follow the word on how a transfer ended (see
-/// [`told_ping`]).
-const TOLD_PING: u64 = 1 << 62;
 
 /// The most devices that the user hasn't dealt with: connected or with offers
 /// waiting, and remembered.
 const MAX_STRANGERS: usize = 64;
 const MAX_STRANGERS_KNOWN: usize = 256;
+/// Of what someone the user knows offered, and what came to nothing before there
+/// was a yes, so many are kept.
+const MAX_WITHDRAWN: usize = if cfg!(test) { 3 } else { 100 };
+/// Who changed their name can do so again after this.
+const RENAME: Duration = Duration::from_secs(5);
+/// Of one device. The oldest are forgotten.
+const MAX_ADDRESSES: usize = 32;
+/// How much the offers of a device that the user knows take while they wait for
+/// an answer: tens of thousands of them. Each has more to it than its list.
+const MAX_WAITING_OFFERS: usize = if cfg!(test) { 4 << 20 } else { 256 << 20 };
+const KEPT_OF_OFFER: usize = 4096;
 /// How much the lists of files take that all strangers together offer.
 const MAX_STRANGERS_OFFER: usize = 16 << 20;
 
 /// How many ended transfers with a peer to remember while it's connected.
 const MAX_OVER: usize = 1000;
 
+/// How long a drive that's away may still have something to delete.
+const BACK_WITHIN: u64 = 30 * 86_400;
+
 /// How long to look for a device only to tell it how a transfer ended. If it
 /// comes by later, it's still told.
 const TELL_FOR: u64 = 7 * 24 * 3600;
-
-/// The ping after the word on how `id` ended. Messages keep their order, so
-/// the answer to it shows that the word was heard.
-fn told_ping(id: &TransferId) -> u64 {
-    let n = u64::from_le_bytes(id.0[..8].try_into().unwrap());
-    TOLD_PING | n & (TOLD_PING - 1)
-}
 
 impl State {
     fn sessions(&self, p: &PeerId) -> &[Sess] {
         self.sessions.get(p).map(|v| v.as_slice()).unwrap_or(&[])
     }
+
+    /// A connection through a relay was of no use: none came, it ended too soon, or
+    /// in silence. What it does is known by that, and not by what it lets through.
+    fn spoils(&mut self, peer: PeerId, remote: &str) {
+        let Self { spoilt, peers, .. } = self;
+        spoilt.retain(|p, _| peers.contains_key(p));
+        let host = paths::relay_host(remote).to_owned();
+        *spoilt.entry(peer).or_default().entry(host).or_default() += 1;
+    }
+
+    /// How often that was so with this one, if it's a relay.
+    fn spoilt(&self, peer: &PeerId, remote: &str) -> u32 {
+        let of = self.spoilt.get(peer);
+        of.map_or(0, |of| {
+            let n = of.get(paths::relay_host(remote));
+            n.copied().unwrap_or(0)
+        })
+    }
+
+    /// Whether files come from `p` now, or go there.
+    fn moves(&self, p: &PeerId, role: Role) -> bool {
+        let mut all = self.transfers.going();
+        all.any(|t| t.rec.peer == *p && t.role() == role && t.is_moving())
+    }
+
+    /// Of who has more paths than usual, close the slowest, once it's known which
+    /// those are. Who receives knows. If both do, or neither, it's one of them.
+    fn close_slowest(&mut self, me: PeerId, now: Instant, max: usize, behind: &HashSet<u64>) {
+        let many = |list: &[Sess]| list.len() > max && !list.iter().any(|s| s.is_new(now));
+        let many = self.sessions.iter().filter(|(_, list)| many(list));
+        for p in many.map(|(p, _)| *p).collect::<Vec<_>>() {
+            let gets = self.moves(&p, Role::Receiver);
+            let ours = match gets == self.moves(&p, Role::Sender) {
+                true => me < p,
+                false => gets,
+            };
+            let best = self.widen.get(&p).map_or(0.0, |(.., tried)| tried.best);
+            let list = self.sessions.entry(p).or_default();
+            while ours && list.len() > max {
+                let Some(i) = worst(list, None, now, best, behind) else {
+                    break;
+                };
+                let _ = list.remove(i).close.send(true);
+            }
+        }
+    }
+
+    /// Whether `p` is connected and said what it can do.
+    fn knows(&self, p: &PeerId) -> bool {
+        self.sessions(p).iter().any(|s| s.feats.said_hello())
+    }
+
     /// Devices to look for more paths to: those with files on the move.
     /// Also lets go of Bluetooth links no transfer needs any more, which
     /// would only drain batteries.
     fn more_paths(&mut self, me: PeerId, now: Instant, cfg: &NodeConfig) -> Vec<PeerId> {
         let mut busy: HashMap<PeerId, bool> = HashMap::new();
-        for t in self.transfers.values() {
-            if !t.rec.status.is_terminal() {
-                let moving = t.rec.status == Status::Active && !t.local_paused();
-                *busy.entry(t.rec.peer).or_default() |= moving && !t.rec.paused_remote;
+        // Who receives knows which paths are slow.
+        let mut gets = HashSet::new();
+        for t in self.transfers.going() {
+            if t.is_open() {
+                let (moving, unheard) = (t.is_moving(), t.is_unheard());
+                *busy.entry(t.rec.peer).or_default() |= moving || unheard;
+                if moving && !t.sends() || unheard {
+                    gets.insert(t.rec.peer);
+                }
             }
         }
         self.widen.retain(|p, _| busy.contains_key(p));
@@ -496,44 +878,88 @@ impl State {
                 }
             }
         }
-        let mut out = Vec::new();
+        let (mut out, behind) = (Vec::new(), self.behind(now));
+        self.close_slowest(me, now, cfg.max_sessions_per_peer, &behind);
         for (p, _) in busy.into_iter().filter(|(_, moving)| *moving) {
-            let has = self.sessions(&p).len();
-            if !(1..cfg.max_sessions_per_peer).contains(&has) || self.dialing.contains(&p) {
+            let best = self.widen.get(&p).map_or(0.0, |(.., tried)| tried.best);
+            let has = self.sessions(&p);
+            let poor = |s: &Sess| s.is_poor(now, best, &behind);
+            let poor = has.iter().all(poor);
+            let rates = has.iter().filter_map(|s| s.speed.lock().unwrap().rate(now));
+            let best = rates.reduce(f64::max).unwrap_or_default();
+            let looking = self.widening.contains_key(&p);
+            let full = has.len() >= cfg.max_sessions_per_peer;
+            // There's always room for a direct one.
+            let direct = has.iter().any(|s| Kind::of(&s.info) == Kind::Direct);
+            if looking || has.is_empty() || full && direct && !gets.contains(&p) {
                 continue;
             }
             // Both sides want this. One goes first, or there would be two of
             // each path.
             let first = if me < p { now } else { now + WIDEN_SECOND };
-            let (backoff, at) = self.widen.entry(p).or_insert_with(|| {
+            let (backoff, at, tried) = self.widen.entry(p).or_insert_with(|| {
                 (
                     Backoff::new(cfg.reconnect_base.max(WIDEN), cfg.reconnect_max),
                     first,
+                    Tried::default(),
                 )
             });
+            tried.best = tried.best.max(best);
+            // Not much comes over any of them any more.
+            if poor && !tried.poor {
+                backoff.reset();
+                let soon = tried.last.map_or(now, |last| last + WIDEN);
+                *at = (*at).min(soon);
+            }
+            tried.poor = poor;
             if *at <= now {
+                // It may have been fast only for a moment, or be limited by now.
+                tried.best = best.max(tried.best / 2.0);
                 *at = now + backoff.next_delay();
-                self.dialing.insert(p);
+                tried.last = Some(now);
                 out.push(p);
             }
         }
         out
     }
-    /// How busy each session to `p` is. Chunks asked of one that went
-    /// silent, while another delivers, are up for asking again.
-    fn lanes(&mut self, p: &PeerId, sessions: &[Sess], now: Instant) -> Vec<Lane> {
-        let mut load: HashMap<u64, (usize, u64)> = HashMap::new();
-        let ours = || self.transfers.values().filter(|t| t.rec.peer == *p);
-        for c in ours().flat_map(|t| t.inflight.values()) {
+
+    /// How many pieces are on their way over each session, and how much that is.
+    fn load(&self) -> Load {
+        let mut load = Load::new();
+        for c in self.transfers.going().flat_map(|t| t.inflight.values()) {
             let l = load.entry(c.sess).or_default();
             l.0 += 1;
             l.1 += c.len;
         }
+        load
+    }
+
+    /// Pieces came, and so many bytes of them.
+    fn arrived(&self, ctx: &SessCtx, size: u64) {
+        let session = self.sessions(&ctx.peer).iter().find(|s| s.id == ctx.sid);
+        if let Some(s) = session {
+            s.speed.lock().unwrap().arrived(Instant::now(), size);
+        }
+    }
+
+    /// Sessions with something on its way that takes twice as long as it should.
+    fn behind(&self, now: Instant) -> HashSet<u64> {
+        let all = self.transfers.going().flat_map(|t| t.inflight.values());
+        let late = all.filter(|c| now.duration_since(c.at) > (c.due - c.at) * 2);
+        late.map(|c| c.sess).collect()
+    }
+
+    /// How busy each of the sessions to someone is. Pieces asked of one that
+    /// went silent, while another delivers, are up for asking again.
+    fn lanes(&mut self, load: &mut Load, sessions: &[Sess], now: Instant) -> Vec<Lane> {
         let mut lanes: Vec<Lane> = sessions
             .iter()
             .map(|s| {
                 let (chunks, queued) = load.get(&s.id).copied().unwrap_or_default();
-                Lane::new(s.id, &s.speed.lock().unwrap(), now, chunks, queued)
+                let mut speed = s.speed.lock().unwrap();
+                let lane = Lane::new(s.id, &speed, now, chunks, queued);
+                speed.silent = lane.silent;
+                lane
             })
             .collect();
         if lanes.iter().all(|l| l.silent || l.benched) {
@@ -543,28 +969,73 @@ impl State {
             let mut speed = s.speed.lock().unwrap();
             speed.bench(now);
             *l = Lane::new(s.id, &speed, now, 0, 0);
-            for t in self.transfers.values_mut().filter(|t| t.rec.peer == *p) {
-                t.inflight.retain(|_, c| c.sess != s.id);
+            load.remove(&s.id);
+            for t in self.transfers.going_mut() {
+                t.nothing_comes(|on| on == s.id);
             }
         }
         lanes
     }
+
     /// Devices the user has dealt with. All others together get only so much
     /// room here: there can be any number, and they may all be the same one.
     fn familiar(&self) -> HashSet<PeerId> {
-        let dealt = |t: &&Transfer| t.rec.role == Role::Sender || !t.rec.accepted.is_empty();
+        let dealt = |t: &&Transfer| t.sends() || t.rec.dest.is_some();
         let by_transfer = self.transfers.values().filter(dealt).map(|t| t.rec.peer);
         let known = self.peers.iter().filter(|(_, e)| !e.is_stranger());
-        let sending = self.preparing.values().map(|p| p.pending.peer);
         let known = known.map(|(p, _)| *p);
-        known.chain(by_transfer).chain(sending).collect()
+        known.chain(by_transfer).collect()
+    }
+
+    /// Those, and who passes on what's coming: they may connect, but that's no
+    /// reason to take more from them than from anyone.
+    fn expected(&self) -> HashSet<PeerId> {
+        let swarms = self.transfers.going().filter_map(|t| t.swarm.as_ref());
+        let mut all = self.familiar();
+        all.extend(swarms.flat_map(|s| s.others()));
+        all.extend(self.keeps.values().flat_map(|k| k.others()));
+        all
+    }
+
+    /// `peer` calls themselves that.
+    fn calls(&mut self, peer: PeerId, name: String) {
+        let e = self.peers.get_mut(&peer).filter(|e| !e.nickname);
+        if let Some(e) = e.filter(|e| e.name.as_ref() != Some(&name)) {
+            e.name = Some(name);
+            self.renamed.insert(peer, (Instant::now(), None));
+            self.peers_changed();
+        }
+    }
+
+    /// The user deals with `peer`, who's no stranger from now on.
+    fn deals_with(&mut self, peer: PeerId) {
+        let e = self.remember(peer);
+        if e.added != Some(true) {
+            e.added = Some(true);
+            self.names.tell(peer);
+            self.peers_changed();
+        }
+    }
+
+    /// Something that needn't be saved at once.
+    fn peers_changed(&mut self) {
+        self.unsaved_peers = true;
+        self.sort_people();
+    }
+
+    /// Whom it knows, or something about them, isn't what it was.
+    fn sort_people(&mut self) {
+        self.names.sort(&self.peers);
+        let known = |(_, e): &(&PeerId, &PeerEntry)| !e.blocked && !e.is_stranger();
+        let known = self.peers.iter().filter(known);
+        self.circle.know(known.map(|(p, _)| *p));
     }
 
     /// What's known of a device, or a new entry for it, in place of the
     /// stranger that was gone for the longest time if there are too many.
     fn remember(&mut self, peer: PeerId) -> &mut PeerEntry {
         if !self.peers.contains_key(&peer) && self.peers.len() >= MAX_STRANGERS_KNOWN {
-            let familiar = self.familiar();
+            let familiar = self.expected();
             let strangers = self.peers.iter().filter(|(p, _)| !familiar.contains(p));
             let mut over = (strangers.clone().count() + 1).saturating_sub(MAX_STRANGERS_KNOWN);
             let mut here: HashSet<_> = self.sessions.keys().copied().collect();
@@ -579,6 +1050,7 @@ impl State {
         }
         self.peers.entry(peer).or_insert_with(|| PeerEntry {
             peer: Some(peer),
+            added: Some(false),
             ..Default::default()
         })
     }
@@ -589,15 +1061,15 @@ impl State {
         if self.sessions.contains_key(peer) || self.sessions.len() < MAX_STRANGERS {
             return true;
         }
-        let familiar = self.familiar();
+        let familiar = self.expected();
         let strangers = self.sessions.iter().filter(|(p, _)| !familiar.contains(p));
         let strangers: Vec<_> = strangers.collect();
         if familiar.contains(peer) || strangers.len() < MAX_STRANGERS {
             return true;
         }
         let wants = |p: &PeerId| {
-            let mut theirs = self.transfers.values().filter(|t| t.rec.peer == *p);
-            theirs.any(|t| !t.rec.status.is_terminal())
+            let mut theirs = self.transfers.going().filter(|t| t.rec.peer == *p);
+            theirs.any(Transfer::is_open)
         };
         let idle = strangers.iter().filter(|(p, _)| !wants(p));
         let Some((p, list)) = idle.min_by_key(|(_, list)| list.iter().map(|s| s.id).min()) else {
@@ -609,67 +1081,6 @@ impl State {
         let p = **p;
         self.sessions.remove(&p);
         self.over.remove(&p);
-        true
-    }
-
-    fn send_peer(&self, p: &PeerId, m: Msg) {
-        if let Some(s) = self.sessions(p).first() {
-            s.ctl.send(m);
-        }
-    }
-    /// Say on a connection where we are with each transfer.
-    fn greet(&self, p: &PeerId, ctl: &Ctl) {
-        let ours = self.transfers.values().filter(|t| t.rec.peer == *p);
-        for m in ours.flat_map(|t| t.on_session_up()) {
-            ctl.send(m);
-        }
-    }
-    /// Then how those ended that the peer may not know of, and why others
-    /// wait. That depends on what it understands, so its Hello has to be there.
-    fn explain(&self, p: &PeerId, feats: &Feats, say: impl Fn(Msg)) {
-        if !feats.has(FEAT_KNOWN) {
-            return;
-        }
-        for t in self.transfers.values().filter(|t| t.rec.peer == *p) {
-            let said = match t.rec.status.is_final() {
-                true if t.rec.notify_pending => t.last_word(feats),
-                true => Vec::new(),
-                false => vec![t.hold(feats)],
-            };
-            said.into_iter().for_each(&say);
-        }
-    }
-    /// Tell the peer how a transfer ended, on every connection: one may be
-    /// about to die.
-    fn tell_end(&self, id: &TransferId) {
-        let Some(t) = self.transfers.get(id) else {
-            return;
-        };
-        let sessions = self.sessions(&t.rec.peer).iter();
-        for s in sessions.filter(|s| s.feats.has(FEAT_KNOWN)) {
-            for m in t.last_word(&s.feats) {
-                s.ctl.send(m);
-            }
-        }
-    }
-    fn is_over(&mut self, p: &PeerId, id: TransferId) {
-        if self.sessions(p).is_empty() {
-            return;
-        }
-        let over = self.over.entry(*p).or_default();
-        over.push_front(id);
-        over.truncate(MAX_OVER);
-    }
-    /// Tell the peer whether we hold a transfer, and why when it can read that.
-    fn send_pause(&self, p: &PeerId, id: TransferId, why: Option<PauseWhy>) -> bool {
-        let Some(s) = self.sessions(p).first() else {
-            return false;
-        };
-        let control = match why {
-            None => Control::Resume,
-            Some(why) => pause_control(why, s.feats.all()),
-        };
-        s.ctl.send(Msg::Control { id, control });
         true
     }
 }
@@ -703,23 +1114,39 @@ impl Node {
         g.retain(|x| x != a);
         g.len() != before
     }
+    /// To agree on something with other devices: see [`Signals`].
+    pub fn signals(&self) -> &Signals {
+        &self.inner.signals
+    }
+
+    /// Keep trying to reach these, though nothing's sent to them.
+    pub fn want(&self, peers: HashSet<PeerId>) {
+        self.inner.st.lock().unwrap().wanted = peers;
+        self.inner.wake.notify_one();
+    }
+
+    /// Everyone who hears of the transfers here is to know this as well.
+    pub fn tell(&self, event: Event) {
+        self.emit(event);
+    }
+
     pub fn display_name(&self) -> Option<String> {
         self.inner.display_name.read().unwrap().clone()
     }
 
     /// Change the advertised name; re-announces on all discovery backends.
-    pub async fn set_display_name(&self, name: Option<String>) {
+    pub fn set_display_name(&self, name: Option<String>) {
         *self.inner.display_name.write().unwrap() = name.map(|n| n.chars().take(64).collect());
         let profile = Msg::Profile {
             name: self.display_name(),
         };
         {
             let st = self.inner.st.lock().unwrap();
-            for s in st.sessions.values().flatten() {
+            for s in st.every_session() {
                 s.ctl.send(profile.clone());
             }
         }
-        self.announce().await;
+        self.keep_announcing();
     }
 
     /// Default directory for accepted transfers (per-peer and per-offer
@@ -730,12 +1157,59 @@ impl Node {
 
     pub fn set_download_dir(&self, dir: PathBuf) {
         *self.inner.download_dir.write().unwrap() = dir;
+        self.note_folders();
+    }
+
+    /// Remember which drives files are to be received on, while they're there.
+    fn note_folders(&self) {
+        let st = self.inner.st.lock().unwrap();
+        let theirs = st.peers.values().filter_map(|p| p.dest_dir.clone());
+        let all: BTreeSet<_> = theirs.chain([self.download_dir()]).collect();
+        drop(st);
+        self.apart(("folders", all), |node, (_, all)| {
+            all.iter().for_each(|dir| node.note_drive(dir));
+        });
+    }
+
+    fn note_drive(&self, path: &Path) {
+        if self.inner.drives.note(path) {
+            self.save_drives();
+        }
+    }
+
+    /// Someone doesn't want to wait for the one that this was on.
+    fn forget_drive(&self, path: &Path) {
+        if self.inner.drives.forget(path) {
+            self.save_drives();
+        }
+    }
+
+    fn save_drives(&self) {
+        let all = self.inner.drives.all();
+        if let Err(e) = self.inner.store.save_drives(&all) {
+            tracing::warn!("noting drives: {e}");
+        }
     }
 
     /// Peers currently seen nearby (LAN discovery and similar).
     pub async fn nearby(&self) -> Vec<PeerRecord> {
         let set = self.inner.discovery.read().unwrap().clone();
-        set.nearby().await
+        let mut all = set.nearby().await;
+        for r in &mut all {
+            r.name = r.name.take().and_then(|n| self.name_for(&r.peer, &n));
+        }
+        all
+    }
+
+    /// What to show someone as whom others call that, or who does so themselves.
+    pub fn name_for(&self, peer: &PeerId, name: &str) -> Option<String> {
+        let st = self.inner.st.lock().unwrap();
+        st.names.of(peer, st.peers.get(peer), name)
+    }
+
+    /// What someone this device has met is shown as.
+    pub fn shown_name(&self, peer: &PeerId) -> Option<String> {
+        self.inner.st.lock().unwrap().names.shown(peer)
     }
 
     /// Resolve an account handle (our server, ...) to device records.
@@ -752,10 +1226,159 @@ impl Node {
         self.inner.discovery.read().unwrap().names()
     }
     pub fn add_discovery(&self, d: Arc<dyn Discovery>) {
+        self.watch_for_devices(&d);
         self.inner.discovery.write().unwrap().add(d);
+        self.keep_announcing();
     }
-    pub fn remove_discovery(&self, name: &str) {
-        self.inner.discovery.write().unwrap().remove(name);
+
+    /// Strangers nearby may see this device and what it's called, or not.
+    /// Contacts always do.
+    pub fn set_discoverable(&self, on: bool) {
+        if self.inner.circle.set_open(on) != on {
+            self.inner.circle.open_for(None);
+            self.announce_nearby();
+        }
+    }
+
+    /// They may for so long from now: someone is about to be added.
+    pub fn discoverable_for(&self, long: Duration) {
+        let was = self.is_discoverable();
+        self.inner.circle.open_for(Some(long));
+        let is = self.is_discoverable();
+        if was != is {
+            self.announce_nearby();
+        }
+        if was || !is {
+            return;
+        }
+        let (node, mut shut) = (self.clone(), self.inner.shutdown.subscribe());
+        tokio::spawn(async move {
+            while let Some(left) = node.inner.circle.left() {
+                tokio::select! {
+                    _ = tokio::time::sleep(left) => {}
+                    _ = shut.wait_for(|over| *over) => return,
+                }
+            }
+            node.announce_nearby();
+        });
+    }
+
+    pub fn is_discoverable(&self) -> bool {
+        self.inner.circle.is_open()
+    }
+
+    /// What those nearby hear isn't what they should any more.
+    fn announce_nearby(&self) {
+        let (me, set) = (self.clone(), self.inner.discovery.read().unwrap().clone());
+        tokio::spawn(async move {
+            set.nearby_only()
+                .publish(|_| me.signed_local_record())
+                .await
+        });
+    }
+
+    fn watch_for_devices(&self, d: &Arc<dyn Discovery>) {
+        let mut appearing = d.appearing();
+        let node = self.clone();
+        let mut shutdown = self.inner.shutdown.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.wait_for(|down| *down) => return,
+                    Some(peer) = appearing.next() => node.appeared(peer),
+                    else => return,
+                }
+            }
+        });
+    }
+
+    /// `peer` has just been seen: don't wait for the next try to reach it.
+    fn appeared(&self, peer: PeerId) {
+        let mut st = self.inner.st.lock().unwrap();
+        st.backoff.remove(&peer);
+        if st.dialing.contains_key(&peer) {
+            self.dial_again(&mut st, peer);
+        }
+        drop(st);
+        self.inner.wake.notify_one();
+    }
+
+    /// Where `peer` is, or where we are, isn't what it was when we began to look
+    /// for it. That may still lead there, so don't stop: a network can change
+    /// more often than it takes to connect. But don't wait for it either.
+    fn dial_again(&self, st: &mut State, peer: PeerId) {
+        let dial = st.dialing.entry(peer).or_default();
+        // There's no limit to how often this is called.
+        match dial.tasks.len() {
+            0 | 1 => self.dial(st, peer),
+            _ => dial.again = true,
+        }
+    }
+
+    fn dial(&self, st: &mut State, peer: PeerId) {
+        let node = self.clone();
+        let task = tokio::spawn(async move {
+            let done = node.connect(peer).await;
+            node.dialed(peer, done);
+        });
+        let dial = st.dialing.entry(peer).or_default();
+        dial.tasks.push(task.abort_handle());
+    }
+
+    /// Try to reach `peer`, unless they're connected or it's too soon.
+    fn dial_if_due(&self, st: &mut State, peer: PeerId) {
+        let here = !st.sessions(&peer).is_empty() || !st.apart(&peer).is_empty();
+        let now = Instant::now();
+        let due = st.backoff.get(&peer).is_none_or(|(_, at)| *at <= now);
+        if due && !here && !st.dialing.contains_key(&peer) {
+            self.dial(st, peer);
+        }
+    }
+
+    /// Don't try to reach `peer` for a while, and for longer each time.
+    fn put_off(&self, st: &mut State, peer: PeerId) -> Duration {
+        let (base, max) = (self.inner.cfg.reconnect_base, self.inner.cfg.reconnect_max);
+        let new = || (Backoff::new(base, max), Instant::now());
+        let (backoff, at) = st.backoff.entry(peer).or_insert_with(new);
+        let d = backoff.next_delay();
+        *at = Instant::now() + d;
+        d
+    }
+
+    /// What this task came to.
+    fn dialed(&self, peer: PeerId, done: Result<()>) {
+        let mut st = self.inner.st.lock().unwrap();
+        let Some(dial) = st.dialing.get_mut(&peer) else {
+            return;
+        };
+        dial.tasks.retain(|t| t.id() != tokio::task::id());
+        if done.is_err() && !dial.tasks.is_empty() {
+            return;
+        }
+        let dial = st.dialing.remove(&peer).unwrap_or_default();
+        dial.tasks.iter().for_each(AbortHandle::abort);
+        let Err(e) = done else { return };
+        if dial.again {
+            self.inner.wake.notify_one();
+            return;
+        }
+        let d = self.put_off(&mut st, peer);
+        tracing::debug!("reconnect to {peer:?} failed ({e}); retry in {d:?}");
+        let why = match e {
+            Error::Refused(why) => Some(why),
+            _ => None,
+        };
+        let was = match &why {
+            Some(why) => st.refused.insert(peer, why.clone()),
+            None => st.refused.remove(&peer),
+        };
+        drop(st);
+        if was != why {
+            self.emit_person(peer);
+            if let Some(why) = why {
+                self.warn(peer, format!("Not connected yet: {why}"));
+            }
+        }
     }
 
     /// Stop for good. Progress is saved, sessions close, and from here on
@@ -764,23 +1387,31 @@ impl Node {
     /// the identity being deleted), and two writers would race, e.g. both
     /// finishing the same file under two names.
     pub fn shutdown(&self) {
-        let _ = self.inner.shutdown.send(true);
+        self.inner.shutdown.send_replace(true);
+        // Whoever was writing is done with it then.
+        drop(self.inner.writing.write().unwrap());
         let mut st = self.inner.st.lock().unwrap();
-        for t in st.transfers.values_mut() {
-            t.maybe_flush(true, self.inner.store.as_ref());
+        if st.unsaved_peers {
+            let _ = self.save_peers(&mut st);
         }
-        for ss in st.sessions.values() {
-            for s in ss {
-                let _ = s.close.send(true);
-            }
+        for t in st.transfers.going_mut() {
+            t.give.stop();
+            #[cfg(all(test, target_os = "linux"))]
+            disk::may_wait(|| t.close(&self.inner.store));
+            #[cfg(not(all(test, target_os = "linux")))]
+            t.close(&self.inner.store);
         }
-        // Handlers still running look transfers up and find none. Sends
-        // still being prepared stop and start over after a restart.
+        // The clock may be put back before the next start.
+        let said = *self.inner.said.lock().unwrap();
+        if said > 0 {
+            let _ = self.inner.store.save_said(said);
+        }
+        self.inner.store.close();
+        for s in st.every_session() {
+            let _ = s.close.send(true);
+        }
+        // Handlers still running look transfers up and find none.
         st.transfers.clear();
-        for p in st.preparing.values() {
-            p.progress.cancel.store(true, Ordering::Relaxed);
-        }
-        st.preparing.clear();
     }
 
     fn emit(&self, e: Event) {
@@ -804,9 +1435,20 @@ impl Node {
 
     fn record(&self, name: Option<String>) -> Result<SignedPeerRecord> {
         let now = crate::store::now_secs();
+        // Each counts for more than the last, also once the clock is put right:
+        // that's often a moment after the computer started.
+        let seq = {
+            let (mut last, now) = (self.inner.said.lock().unwrap(), now * 1000);
+            *last = crate::store::now_millis().max(*last + 1);
+            // It has been put back.
+            if *last > now + 5_000 {
+                let _ = self.inner.store.save_said(*last);
+            }
+            *last
+        };
         PeerRecord {
             peer: self.peer_id(),
-            seq: crate::store::now_millis(),
+            seq,
             expires_at: now + 3600,
             name,
             handle: None,
@@ -815,31 +1457,55 @@ impl Node {
         .sign_fitting(&self.inner.identity, |signed| Ok(signed.clone()))
     }
 
-    /// Publish our record on every enabled discovery backend.
+    /// Publish our record on every enabled discovery backend, once.
     pub async fn announce(&self) -> Vec<(&'static str, Result<()>)> {
-        let (public, local) = match (self.signed_record(), self.signed_local_record()) {
-            (Ok(p), Ok(l)) => (p, l),
-            (Err(e), _) | (_, Err(e)) => return vec![("self", Err(e))],
-        };
         let set = self.inner.discovery.read().unwrap().clone();
-        set.publish(&public, &local).await
+        set.publish(|local| self.record_for(local)).await
+    }
+
+    /// The same by itself, now and from time to time. To be called whenever
+    /// there's something new to say.
+    pub fn keep_announcing(&self) {
+        let set = self.inner.discovery.read().unwrap().clone();
+        let (me, mut shut) = (self.clone(), self.inner.shutdown.subscribe());
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = set.keep_publishing(|local| me.record_for(local)) => {}
+                _ = shut.wait_for(|over| *over) => {}
+            }
+        });
+    }
+
+    fn record_for(&self, local: bool) -> Result<SignedPeerRecord> {
+        match local {
+            true => self.signed_local_record(),
+            false => self.signed_record(),
+        }
     }
 
     /// Learn addresses for a peer (from a QR code, LAN, a contact card ...).
     pub fn add_peer_record(&self, rec: &PeerRecord) {
         let mut st = self.inner.st.lock().unwrap();
+        // Not every record comes signed and checked: a QR code, say.
+        let name = rec.name.as_deref().and_then(manifest::shown_name);
         let e = st.remember(rec.peer);
-        let before = (e.name.clone(), e.addresses.clone());
+        let known = |e: &PeerEntry| {
+            // In another order they aren't news.
+            let addresses: HashSet<_> = e.addresses.iter().cloned().collect();
+            (e.name.clone(), addresses)
+        };
+        let before = known(e);
         if e.name.is_none() {
-            // Not every record comes signed and checked: a QR code, say.
-            e.name = rec.name.as_deref().and_then(manifest::shown_name);
+            e.name = name;
         }
         // The latest first: those it no longer has are the ones to forget.
         e.addresses.retain(|a| !rec.addresses.contains(a));
         e.addresses.splice(0..0, rec.addresses.iter().cloned());
-        e.addresses.truncate(32);
-        if before != (e.name.clone(), e.addresses.clone()) {
-            self.save_peers(&st);
+        e.addresses.truncate(MAX_ADDRESSES);
+        if before != known(e) {
+            st.peers_changed();
+            drop(st);
+            self.emit(Event::PeerUpdated { peer: rec.peer });
         }
     }
 
@@ -865,55 +1531,110 @@ impl Node {
             .collect()
     }
 
-    /// Update the user's trust settings for a peer.
-    pub fn set_peer(&self, peer: PeerId, f: impl FnOnce(&mut PeerEntry)) {
+    /// Update the user's trust settings for a peer. An error means that they
+    /// count, but aren't saved yet.
+    pub fn set_peer(&self, peer: PeerId, f: impl FnOnce(&mut PeerEntry)) -> Result<()> {
+        self.change_peer(peer, true, |e| {
+            e.added = Some(true);
+            f(e);
+        })
+    }
+
+    /// If it's not known, only `make` makes an entry for it.
+    fn change_peer(&self, peer: PeerId, make: bool, f: impl FnOnce(&mut PeerEntry)) -> Result<()> {
         let mut st = self.inner.st.lock().unwrap();
+        let new = !st.peers.contains_key(&peer);
+        if new && !make {
+            return Ok(());
+        }
         let e = st.peers.entry(peer).or_insert_with(|| PeerEntry {
             peer: Some(peer),
             ..Default::default()
         });
+        let before = e.clone();
         f(e);
         e.peer = Some(peer);
-        self.save_peers(&st);
+        let (same, folder) = (*e == before, e.dest_dir != before.dest_dir);
+        let shown = |e: &PeerEntry| (e.verified, e.is_stranger());
+        let shown = shown(e) != shown(&before);
+        if same && !new && !st.unsaved_peers {
+            return Ok(());
+        }
+        let saved = self.save_peers(&mut st);
+        drop(st);
+        if folder {
+            self.note_folders();
+        }
+        match shown {
+            true => self.emit_person(peer),
+            false => self.emit(Event::PeerUpdated { peer }),
+        }
+        saved
     }
 
     /// Forget a contact: its name, addresses, trust and settings. Its
     /// transfers stay in the history. If it connects again it shows up as a
     /// new, unverified device; use [`Self::block_peer`] to keep it out.
-    pub fn remove_peer(&self, peer: &PeerId) -> bool {
+    pub fn remove_peer(&self, peer: &PeerId) -> Result<bool> {
         let mut st = self.inner.st.lock().unwrap();
-        let had = st.peers.remove(peer).is_some();
-        if had {
-            self.save_peers(&st);
+        if st.peers.remove(peer).is_none() {
+            return Ok(false);
         }
+        let saved = self.save_peers(&mut st);
+        // They say what they're called when they connect again.
+        for s in st.sessions(peer).iter().chain(st.apart(peer)) {
+            let _ = s.close.send(true);
+        }
+        st.others.remove(peer);
         drop(st);
-        if had {
-            self.emit(Event::PeerUpdated { peer: *peer });
-        }
-        had
+        self.emit_person(*peer);
+        saved.map(|()| true)
     }
 
-    /// Block (or unblock) a device: no sessions with it, so no offers, and
-    /// no mailbox deliveries. Blocking drops its trust and auto-accept and
-    /// closes its sessions.
-    pub fn block_peer(&self, peer: PeerId, blocked: bool) {
-        self.set_peer(peer, |e| {
+    /// Block (or unblock) a device: no sessions with it, so no offers.
+    /// Blocking drops its trust and auto-accept,
+    /// closes its sessions, and ends what was still going with it.
+    pub fn block_peer(&self, peer: PeerId, blocked: bool) -> Result<()> {
+        let saved = self.change_peer(peer, true, |e| {
+            // Nobody becomes a contact by being unblocked.
+            e.added.get_or_insert(false);
             e.blocked = blocked;
             if blocked {
                 e.verified = false;
                 e.auto_accept = false;
             }
         });
-        if blocked {
+        if !blocked {
+            return saved;
+        }
+        let open: Vec<_> = {
             let st = self.inner.st.lock().unwrap();
-            for s in st.sessions(&peer) {
+            for s in st.sessions(&peer).iter().chain(st.apart(&peer)) {
                 let _ = s.close.send(true);
             }
-        }
-        self.emit(Event::PeerUpdated { peer });
+            let theirs = st.transfers.going().filter(|t| t.rec.peer == peer);
+            theirs.filter(|t| t.is_open()).map(|t| t.rec.id).collect()
+        };
+        // They hear of it if they're unblocked, but not why.
+        open.into_iter().for_each(|id| _ = self.cancel(id, false));
+        saved
     }
 
-    fn is_blocked(&self, peer: &PeerId) -> bool {
+    /// Tell the user something about this device.
+    pub fn warn(&self, peer: PeerId, message: String) {
+        self.emit(Event::Warning {
+            id: None,
+            peer: Some(peer),
+            message,
+        });
+    }
+
+    /// Where it keeps its transfers.
+    pub fn state_dir(&self) -> &Path {
+        &self.inner.cfg.state_dir
+    }
+
+    pub fn is_blocked(&self, peer: &PeerId) -> bool {
         self.inner
             .st
             .lock()
@@ -923,11 +1644,75 @@ impl Node {
             .is_some_and(|p| p.blocked)
     }
 
-    fn save_peers(&self, st: &State) {
-        let v: Vec<_> = st.peers.values().cloned().collect();
-        if let Err(e) = self.inner.store.save_peers(&v) {
+    /// If that fails, it's tried again from time to time.
+    fn save_peers(&self, st: &mut State) -> Result<()> {
+        st.sort_people();
+        let all: Vec<_> = st.peers.values().cloned().collect();
+        let mut fails = self.inner.saving_peers.lock().unwrap();
+        let saved = self.inner.store.save_peers(&all);
+        Self::says_unsaved(&mut fails, &saved);
+        st.unsaved_peers = saved.is_err();
+        saved.map_err(|e| {
+            Error::Other(format!(
+                "That's so for now, but couldn't be saved yet, and would be undone by a restart: {e}"
+            ))
+        })
+    }
+
+    /// What others say of themselves can come at any rate, and nobody has to wait
+    /// until it's saved.
+    fn note_peers(&self) {
+        let (changed, unsaved) = {
+            let mut st = self.inner.st.lock().unwrap();
+            let over = |_: &PeerId, (at, _): &mut (Instant, Option<String>)| at.elapsed() >= RENAME;
+            let due: Vec<_> = st.renamed.extract_if(over).collect();
+            for (peer, (_, name)) in due {
+                name.into_iter().for_each(|name| st.calls(peer, name));
+            }
+            let changed = st.names.changed();
+            let unsaved = st.unsaved_peers.then(|| {
+                st.unsaved_peers = false;
+                let all: Vec<_> = st.peers.values().cloned().collect();
+                (all, self.inner.saving_peers.lock().unwrap())
+            });
+            (changed, unsaved)
+        };
+        if let Some((all, mut fails)) = unsaved {
+            let saved = waiting(|| self.inner.store.save_peers(&all));
+            Self::says_unsaved(&mut fails, &saved);
+            drop(fails);
+            if saved.is_err() {
+                self.inner.st.lock().unwrap().unsaved_peers = true;
+            }
+        }
+        changed.into_iter().for_each(|peer| self.emit_person(peer));
+    }
+
+    /// Something of `peer` changed that their transfers say, too.
+    fn emit_person(&self, peer: PeerId) {
+        self.emit(Event::PeerUpdated { peer });
+        let ids: Vec<_> = {
+            let st = self.inner.st.lock().unwrap();
+            let theirs = st.transfers.values().filter(|t| t.rec.peer == peer);
+            theirs.map(|t| t.rec.id).collect()
+        };
+        ids.iter().for_each(|id| self.emit_update(id));
+    }
+
+    /// Once, not each time it's tried.
+    fn says_unsaved(fails: &mut bool, saved: &Result<()>) {
+        if let (Err(e), false) = (saved, *fails) {
             tracing::warn!("saving peers: {e}");
         }
+        *fails = saved.is_err();
+    }
+
+    pub fn connected(&self) -> Vec<PeerId> {
+        let st = self.inner.st.lock().unwrap();
+        let some = st.sessions.iter().filter(|(_, all)| !all.is_empty());
+        let apart = |p: &&PeerId| !st.apart(p).is_empty() && st.sessions(p).is_empty();
+        let apart = st.others.keys().filter(apart);
+        some.map(|(peer, _)| peer).chain(apart).copied().collect()
     }
 
     pub fn is_connected(&self, peer: &PeerId) -> bool {
@@ -946,42 +1731,74 @@ impl Node {
         // pick a random local one. Ask every backend at once and don't let
         // an unreachable server keep the user waiting.
         let claims = set.backends().iter().map(|b| {
-            let rec = rec.clone();
+            let (rec, b) = (rec.clone(), b.clone());
             async move {
                 match tokio::time::timeout(Duration::from_secs(6), b.claim_nameplate(&rec)).await {
-                    Ok(Ok(np))
-                        if crate::crypto::PakeCode::parse(&format!("{np}-xxx")).is_ok()
-                            && !np.contains('-') =>
-                    {
-                        Some((np, b.name()))
-                    }
+                    Ok(Ok(np)) => Some((np, b)),
                     _ => None,
                 }
             }
         });
-        let claimed = futures::future::join_all(claims)
+        let claimed: Vec<_> = futures::future::join_all(claims)
             .await
             .into_iter()
             .flatten()
-            .next();
-        let (nameplate, claimed_by) = match claimed {
-            Some((n, by)) => (n, Some(by)),
+            .collect();
+        let valid_np = |np: &str| {
+            !np.is_empty()
+                && np.len() <= 32
+                && np.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
+        let mut to_release = Vec::new();
+        let mut chosen: Option<(String, &'static str, PakeCode, u64)> = None;
+        {
+            let mut codes = self.inner.codes.lock().unwrap();
+            let now = Instant::now();
+            for (np, backend) in claimed {
+                if !valid_np(&np) {
+                    to_release.push((np, backend));
+                    continue;
+                }
+                let active = codes.slots.get(&np).is_some_and(|s| s.expires > now);
+                if chosen.is_some() {
+                    if !active {
+                        to_release.push((np, backend));
+                    }
+                    continue;
+                }
+                if active {
+                    continue;
+                }
+                let code = PakeCode::generate(&np, 3);
+                let id = codes.insert(np.clone(), code.clone(), now + ttl);
+                chosen = Some((np, backend.name(), code, id));
+            }
+        }
+        for (np, backend) in to_release {
+            backend.release_nameplate(&np).await;
+        }
+        let (nameplate, claimed_by, code, code_id) = match chosen {
+            Some((n, by, code, id)) => (n, Some(by), code, id),
             None => {
-                let mut b = [0u8; 4];
-                getrandom::fill(&mut b).map_err(|e| Error::Other(e.to_string()))?;
-                (format!("{}", u32::from_le_bytes(b) % 1_000_000), None)
+                let mut codes = self.inner.codes.lock().unwrap();
+                let now = Instant::now();
+                let mut picked = None;
+                for _ in 0..64 {
+                    let mut b = [0u8; 4];
+                    getrandom::fill(&mut b).map_err(|e| Error::Other(e.to_string()))?;
+                    let np = format!("{}", u32::from_le_bytes(b) % 1_000_000);
+                    if !codes.slots.get(&np).is_some_and(|s| s.expires > now) {
+                        let code = PakeCode::generate(&np, 3);
+                        let id = codes.insert(np.clone(), code.clone(), now + ttl);
+                        picked = Some((np, code, id));
+                        break;
+                    }
+                }
+                let (np, code, id) = picked
+                    .ok_or_else(|| Error::Other("unable to allocate local nameplate".into()))?;
+                (np, None, code, id)
             }
         };
-        let code = PakeCode::generate(&nameplate, 3);
-        self.inner.codes.lock().unwrap().insert(
-            nameplate.clone(),
-            CodeSlot {
-                code: code.clone(),
-                failures: 0,
-                expires: Instant::now() + ttl,
-                used_by: None,
-            },
-        );
         // Slow backends (DHTs take tens of seconds) publish in the
         // background; the code is usable as soon as any of them has it.
         let others: Vec<_> = set
@@ -993,11 +1810,32 @@ impl Node {
         if !others.is_empty() {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<bool>(others.len());
             for b in others {
-                let (rec, np, tx) = (rec.clone(), nameplate.clone(), tx.clone());
+                let (rec, np, tx, inner) = (
+                    rec.clone(),
+                    nameplate.clone(),
+                    tx.clone(),
+                    self.inner.clone(),
+                );
                 tokio::spawn(async move {
+                    let slot_state = || {
+                        inner
+                            .codes
+                            .lock()
+                            .unwrap()
+                            .slots
+                            .get(&np)
+                            .map(|s| (s.id, s.expires > Instant::now()))
+                    };
+                    if slot_state() != Some((code_id, true)) {
+                        let _ = tx.send(false).await;
+                        return;
+                    }
                     let ok = b.publish_nameplate(&np, &rec).await;
                     if let Err(e) = &ok {
                         tracing::debug!("{}: publishing code {np} failed: {e}", b.name());
+                    }
+                    if matches!(slot_state(), None | Some((_, false))) {
+                        b.release_nameplate(&np).await;
                     }
                     let _ = tx.send(ok.is_ok()).await;
                 });
@@ -1026,82 +1864,131 @@ impl Node {
     /// Connect to whoever holds `code`, authenticating them by the code
     /// (SPAKE2), and pin their key. Returns their peer id.
     ///
-    /// Every path to the code's holder is dialled at once, but the code is
-    /// tried on one connection at a time: the holder counts each wrong try
-    /// towards burning the code, so a typo must cost one try, not one per
-    /// path. A connection that ends before the code was tried (an old
-    /// address now used by someone else) moves on to the next one.
+    /// Paths are dialled concurrently up to the responder's identity so a
+    /// wrong or silent address cannot hold up the right one; the code itself
+    /// is tried on one connection per peer at a time so a typo costs one try.
     pub async fn pair_with_code(&self, code: &PakeCode, hint_addrs: &[Address]) -> Result<PeerId> {
-        let mut addrs: Vec<Address> = hint_addrs.to_vec();
+        let ch = self.pair_with_code_inner(code, hint_addrs).await?;
+        let peer = ch.remote;
+        self.inner.check_pairable(&peer)?;
+        let _ = self.set_peer(peer, |e| e.verified = true);
+        self.register_session(ch);
+        Ok(peer)
+    }
+
+    async fn pair_with_code_inner(
+        &self,
+        code: &PakeCode,
+        hint_addrs: &[Address],
+    ) -> Result<SecureChannel> {
         let set = self.inner.discovery.read().unwrap().clone();
-        for r in set.lookup_nameplate(&code.nameplate).await {
-            addrs.extend(r.addresses);
-        }
-        if addrs.is_empty() {
+        let lookup_budget = self.inner.cfg.dial_timeout + self.inner.cfg.handshake_timeout;
+        let recs = tokio::time::timeout(lookup_budget, set.lookup_nameplate(&code.nameplate))
+            .await
+            .map_err(|_| Error::Timeout)?;
+        if hint_addrs.is_empty() && recs.iter().all(|r| r.addresses.is_empty()) {
             return Err(Error::NotFound(format!(
                 "nobody is listening on code {}",
                 code.nameplate
             )));
         }
+        // Take addresses round-robin across hints and each returned record so
+        // one bogus record full of addresses cannot crowd out the real holder,
+        // and bound total dials to what a single peer record can hold.
+        let mut sources: Vec<std::slice::Iter<'_, Address>> = Vec::with_capacity(1 + recs.len());
+        if !hint_addrs.is_empty() {
+            sources.push(hint_addrs.iter());
+        }
+        for r in &recs {
+            sources.push(r.addresses.iter());
+        }
+        let mut addrs = Vec::new();
+        let mut seen = HashSet::new();
+        while addrs.len() < crate::discovery::MAX_ADDRESSES {
+            let mut progressed = false;
+            for src in &mut sources {
+                for a in src.by_ref() {
+                    if seen.insert(a.clone()) && self.inner.transports.knows(a) {
+                        addrs.push(a.clone());
+                        progressed = true;
+                        break;
+                    }
+                }
+                if addrs.len() >= crate::discovery::MAX_ADDRESSES {
+                    break;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
         let params = HandshakeParams {
             expect: None,
             pake: Some(code.clone()),
         };
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let node = self.clone();
-        let plan = self.dial_plan(&addrs);
-        let dialer = tokio::spawn(async move {
-            use futures::stream::{FuturesUnordered, StreamExt};
-            let mut futs: FuturesUnordered<_> = plan
-                .into_iter()
-                .map(|(a, delay)| {
-                    let node = node.clone();
-                    async move {
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
-                        node.dial_link(&a, None).await
-                    }
-                })
-                .collect();
-            while let Some(r) = futs.next().await {
-                if tx.send(r).is_err() {
-                    return;
-                }
-            }
+        let gate: Arc<dyn crypto::HandshakeGate> = Arc::new(PakeGate {
+            inner: self.inner.clone(),
+            peers: Mutex::default(),
         });
-        let mut last = Error::NotFound("no dialable address".into());
-        let res = loop {
-            let Some(link) = rx.recv().await else {
-                break Err(Error::NotFound(format!(
-                    "no device took code {}: it may have expired or been used already, or its device can't be reached ({last})",
-                    code.nameplate
-                )));
-            };
-            let link = match link {
-                Ok(l) => l,
-                Err(e) => {
-                    last = e;
-                    continue;
+        let plan = self.dial_plan(&addrs);
+        let stagger = Duration::from_millis(plan.iter().map(|(_, d)| *d).max().unwrap_or(0))
+            .min(self.inner.cfg.dial_timeout);
+        let deadline = tokio::time::Instant::now()
+            + stagger
+            + self.inner.cfg.dial_timeout
+            + self.inner.cfg.handshake_timeout;
+        let mut futs: FuturesUnordered<_> = plan
+            .into_iter()
+            .map(|(a, delay)| {
+                let params = params.clone();
+                let gate = gate.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let link = self.dial_link(&a, None).await?;
+                    tokio::time::timeout(
+                        self.inner.cfg.handshake_timeout,
+                        crypto::connect_gated(
+                            &self.inner.suites,
+                            link,
+                            &self.inner.identity,
+                            &params,
+                            Some(gate),
+                        ),
+                    )
+                    .await
+                    .unwrap_or(Err(Error::Timeout))
                 }
-            };
-            let hs = tokio::time::timeout(
-                self.inner.cfg.handshake_timeout,
-                crypto::connect(&self.inner.suites, link, &self.inner.identity, &params),
-            )
-            .await
-            .unwrap_or(Err(Error::Timeout));
-            match hs {
-                Ok(ch) => break Ok(ch),
-                // The code was tried and refused: don't spend another try.
-                Err(e @ Error::Auth(_)) => break Err(e),
-                Err(e) => last = e,
-            }
+            })
+            .collect();
+        // Keep the most telling error rather than aborting other in-flight
+        // paths: a wrong or blocked address must not kill the real holder.
+        let telling = |e: &Error| match e {
+            Error::Auth(_) => 2,
+            Error::Refused(_) => 1,
+            _ => 0,
         };
-        dialer.abort();
-        let ch = res?;
-        let peer = ch.remote;
-        self.set_peer(peer, |e| e.verified = true);
-        self.register_session(ch);
-        Ok(peer)
+        let mut best: Option<Error> = None;
+        let mut last = Error::NotFound("no dialable address".into());
+        loop {
+            match tokio::time::timeout_at(deadline, futs.next()).await {
+                Ok(Some(Ok(ch))) => return Ok(ch),
+                Ok(Some(Err(e))) if telling(&e) > 0 => {
+                    if best.as_ref().is_none_or(|b| telling(&e) > telling(b)) {
+                        best = Some(e);
+                    }
+                }
+                Ok(Some(Err(e))) => last = e,
+                Ok(None) => break,
+                Err(_) => return Err(best.unwrap_or(Error::Timeout)),
+            }
+        }
+        if let Some(e) = best {
+            return Err(e);
+        }
+        Err(Error::NotFound(format!(
+            "no device took code {}: it may have expired or been used already, or its device can't be reached ({last})",
+            code.nameplate
+        )))
     }
 
     // ----- connections ------------------------------------------------------
@@ -1124,6 +2011,7 @@ impl Node {
         let node = self.clone();
         let mut shut = self.inner.shutdown.subscribe();
         tokio::spawn(async move {
+            let mut begun = Begun::default();
             loop {
                 let link = tokio::select! {
                     r = l.accept() => r,
@@ -1132,11 +2020,16 @@ impl Node {
                 match link {
                     Ok(link) => {
                         let n = node.clone();
-                        tokio::spawn(async move {
+                        let from = Address::new(&*link.info.remote).ok();
+                        let task = tokio::spawn(async move {
                             if let Err(e) = n.accept_link(link).await {
                                 tracing::debug!("inbound handshake failed: {e}");
+                                if matches!(e, Error::Unsupported(_)) {
+                                    n.old_called();
+                                }
                             }
                         });
+                        begun.add(from.and_then(|a| a.ip()), task.abort_handle());
                     }
                     Err(e) => {
                         tracing::warn!("listener error: {e}");
@@ -1151,66 +2044,81 @@ impl Node {
     /// listener) to the node.
     pub async fn accept_link(&self, link: Link) -> Result<()> {
         let inner = self.inner.clone();
-        let mut used_code: Option<String> = None;
-        let fut = crypto::accept(&self.inner.suites, link, &self.inner.identity, |pre| {
-            if !pre.pake {
-                return Ok(HandshakeParams::default());
-            }
-            let mut codes = inner.codes.lock().unwrap();
-            codes.retain(|_, s| s.expires > Instant::now());
-            // A code that already paired a device is not reported as such:
-            // whoever asks can't tell it from a code that never existed.
-            let slot = codes
-                .get(&pre.nameplate)
-                .filter(|s| s.used_by.is_none())
-                .ok_or_else(|| Error::Handshake("unknown or expired code".into()))?;
-            used_code = Some(pre.nameplate.clone());
-            Ok(HandshakeParams {
-                expect: None,
-                pake: Some(slot.code.clone()),
-            })
-        });
+        let used_code: Mutex<Option<(String, u64)>> = Mutex::new(None);
+        let committed = AtomicBool::new(false);
+        self.prune_expired_codes(Instant::now());
+        let fut = crypto::accept_with(
+            &self.inner.suites,
+            link,
+            &self.inner.identity,
+            |pre| {
+                if !pre.pake {
+                    return Ok(HandshakeParams::default());
+                }
+                let codes = inner.codes.lock().unwrap();
+                let now = Instant::now();
+                // A code that already paired a device is not reported as such:
+                // whoever asks can't tell it from a code that never existed.
+                let slot = codes
+                    .slots
+                    .get(&pre.nameplate)
+                    .filter(|s| s.expires > now)
+                    .ok_or_else(|| Error::Handshake("unknown or expired code".into()))?;
+                *used_code.lock().unwrap() = Some((pre.nameplate.clone(), slot.id));
+                Ok(HandshakeParams {
+                    expect: None,
+                    pake: Some(slot.code.clone()),
+                })
+            },
+            |peer| {
+                inner.check_pairable(&peer)?;
+                let Some((np, id)) = used_code.lock().unwrap().clone() else {
+                    return Ok(());
+                };
+                let mut codes = inner.codes.lock().unwrap();
+                let now = Instant::now();
+                if codes
+                    .slots
+                    .get(&np)
+                    .is_some_and(|s| s.id == id && s.expires > now)
+                {
+                    codes.slots.remove(&np);
+                    committed.store(true, Ordering::Release);
+                    Ok(())
+                } else {
+                    Err(Error::Handshake(format!("code {np} is no longer valid")))
+                }
+            },
+        );
         let res = tokio::time::timeout(self.inner.cfg.handshake_timeout, fut)
             .await
-            .map_err(|_| Error::Timeout)?;
+            .unwrap_or(Err(Error::Timeout));
+        let used_code = used_code.into_inner().unwrap();
         match (res, used_code) {
             (Ok(ch), None) => {
                 self.register_session(ch);
                 Ok(())
             }
-            (Ok(ch), Some(np)) => {
+            (Ok(ch), Some((np, id))) => {
+                self.spawn_release_code(np.clone(), id);
                 let peer = ch.remote;
-                {
-                    let mut codes = self.inner.codes.lock().unwrap();
-                    match codes.get_mut(&np) {
-                        Some(s) if s.used_by.is_none() => s.used_by = Some(peer),
-                        Some(s) if s.used_by == Some(peer) => {}
-                        // Someone else paired first while this handshake ran.
-                        _ => return Err(Error::Auth(format!("code {np} was already used"))),
-                    }
-                }
-                self.set_peer(peer, |e| e.verified = true);
+                self.inner.check_pairable(&peer)?;
+                let _ = self.set_peer(peer, |e| e.verified = true);
                 self.register_session(ch);
                 self.emit(Event::CodeUsed {
-                    nameplate: np.clone(),
+                    nameplate: np,
                     peer,
-                });
-                let node = self.clone();
-                tokio::spawn(async move {
-                    let set = node.inner.discovery.read().unwrap().clone();
-                    set.release_nameplate(&np).await;
                 });
                 Ok(())
             }
-            (Err(e), Some(np)) => {
-                // Only a code that was actually tried and refused counts
-                // as a guess; dropped or timed-out connections don't.
-                if matches!(e, Error::Auth(_)) && self.note_wrong_guess(&np) {
-                    let node = self.clone();
-                    tokio::spawn(async move {
-                        let set = node.inner.discovery.read().unwrap().clone();
-                        set.release_nameplate(&np).await;
-                    });
+            (Err(e), Some((np, id))) => {
+                // If the link died while sending CONFIRM after taking the code,
+                // keep the code consumed so no second device can pair with it,
+                // and withdraw its nameplate.
+                if committed.load(Ordering::Acquire)
+                    || (matches!(e, Error::Auth(_)) && self.note_wrong_guess(&np, id))
+                {
+                    self.spawn_release_code(np, id);
                 }
                 Err(e)
             }
@@ -1218,18 +2126,18 @@ impl Node {
         }
     }
 
-    /// Count a wrong guess at a code; burn the code on the last allowed
+    /// Count a wrong guess at code `id`; burn the code on the last allowed
     /// one. Returns whether it was burned.
-    fn note_wrong_guess(&self, np: &str) -> bool {
+    fn note_wrong_guess(&self, np: &str, id: u64) -> bool {
         let mut codes = self.inner.codes.lock().unwrap();
-        let Some(s) = codes.get_mut(np).filter(|s| s.used_by.is_none()) else {
+        let Some(s) = codes.slots.get_mut(np).filter(|s| s.id == id) else {
             return false;
         };
         s.failures += 1;
         if s.failures < CODE_MAX_FAILURES {
             return false;
         }
-        codes.remove(np);
+        codes.slots.remove(np);
         drop(codes);
         self.emit(Event::CodeBurned {
             nameplate: np.to_string(),
@@ -1244,33 +2152,73 @@ impl Node {
 
     /// Withdraw a code we created before it is used or expires.
     pub async fn revoke_code(&self, nameplate: &str) {
-        let had = self.inner.codes.lock().unwrap().remove(nameplate).is_some();
-        if had {
-            let set = self.inner.discovery.read().unwrap().clone();
-            set.release_nameplate(nameplate).await;
+        let removed = self
+            .inner
+            .codes
+            .lock()
+            .unwrap()
+            .slots
+            .remove(nameplate)
+            .map(|s| s.id);
+        if let Some(id) = removed {
+            self.release_code_nameplate(nameplate, id).await;
+        }
+    }
+
+    /// Withdraw `np` from discovery unless a newer code took `np`.
+    async fn release_code_nameplate(&self, np: &str, id: u64) {
+        let superseded = self
+            .inner
+            .codes
+            .lock()
+            .unwrap()
+            .slots
+            .get(np)
+            .is_some_and(|s| s.id > id && s.expires > Instant::now());
+        if superseded {
+            return;
+        }
+        let set = self.inner.discovery.read().unwrap().clone();
+        set.release_nameplate(np).await;
+    }
+
+    fn spawn_release_code(&self, np: String, id: u64) {
+        let node = self.clone();
+        tokio::spawn(async move {
+            node.release_code_nameplate(&np, id).await;
+        });
+    }
+
+    /// Drop expired codes and withdraw any unused ones from discovery.
+    fn prune_expired_codes(&self, now: Instant) {
+        let expired: Vec<(String, u64)> = {
+            let mut codes = self.inner.codes.lock().unwrap();
+            let mut gone = Vec::new();
+            codes.slots.retain(|np, s| {
+                if s.expires <= now {
+                    gone.push((np.clone(), s.id));
+                    false
+                } else {
+                    true
+                }
+            });
+            gone
+        };
+        if !expired.is_empty() {
+            let node = self.clone();
+            tokio::spawn(async move {
+                for (np, id) in expired {
+                    node.release_code_nameplate(&np, id).await;
+                }
+            });
         }
     }
 
     /// Open a transport link to `addr`, without a handshake.
     async fn dial_link(&self, addr: &Address, from: Option<&Interface>) -> Result<Link> {
-        let started = Instant::now();
-        let link_res = tokio::time::timeout(
-            self.inner.cfg.dial_timeout,
-            self.inner.transports.dial(addr, from),
-        )
-        .await
-        .map_err(|_| Error::Timeout)
-        .and_then(|r| r);
-        if from.is_some() {
-            // Says little about the address: not every network leads there.
-            return link_res;
-        }
-        self.inner.transports.note_dial_outcome(
-            addr,
-            link_res.is_ok(),
-            link_res.is_ok().then(|| started.elapsed()),
-        );
-        link_res
+        let dial = self.inner.transports.dial(addr, from);
+        let link = tokio::time::timeout(self.inner.cfg.dial_timeout, dial).await;
+        link.map_err(|_| Error::Timeout)?
     }
 
     async fn dial_one(
@@ -1288,40 +2236,103 @@ impl Node {
         .map_err(|_| Error::Timeout)?
     }
 
-    /// Dial all candidate addresses concurrently; first authenticated
-    /// session wins (happy-eyeballs across IPs, transports and relays).
+    /// Dial all addresses at once, those found later as they come; the first
+    /// authenticated session on which they say something wins (happy-eyeballs
+    /// across IPs, transports and relays). Until then it's not sure that they
+    /// know of it: a relay can keep the end of the handshake to itself.
     async fn dial_any(
         &self,
-        addrs: &[Address],
+        addrs: impl Stream<Item = Vec<Address>>,
         from: Option<&Interface>,
         p: &HandshakeParams,
     ) -> Result<SecureChannel> {
-        use futures::stream::{FuturesUnordered, StreamExt};
-        let mut futs = FuturesUnordered::new();
-        for (a, delay_ms) in self.dial_plan(addrs) {
-            let p = p.clone();
-            let n = self.clone();
-            futs.push(async move {
-                // Stagger slightly so preferred (direct / highest-priority relay) addresses win ties.
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-                n.dial_one(&a, from, &p).await
-            });
-        }
+        // Of all that went wrong, what helps the most to know.
+        let telling = |e: &Error| match e {
+            Error::Auth(_) => 2,
+            Error::Refused(_) => 1,
+            _ => 0,
+        };
+        let mut addrs = std::pin::pin!(addrs.fuse());
+        let mut tried = HashSet::new();
+        let mut dials = FuturesUnordered::new();
+        let mut unheard = FuturesUnordered::new();
+        // Those that are waited for, and since when.
+        let mut waits: Vec<(Address, Instant)> = Vec::new();
+        let mut hold = Instant::now();
         let mut last = Error::NotFound("no dialable address".into());
-        while let Some(r) = futs.next().await {
-            match r {
-                Ok(ch) => return Ok(ch),
-                Err(e @ Error::Auth(_)) => last = e,
-                Err(e) => {
-                    if !matches!(last, Error::Auth(_)) {
-                        last = e
+        let spoilt = |a: &Address| {
+            let of = p.expect.filter(|_| Kind::of_address(a) == Kind::Relayed);
+            let st = self.inner.st.lock().unwrap();
+            of.map_or(0, |p| st.spoilt(&p, a.as_str()))
+        };
+        let spoils = |a: &Address| {
+            if let Some(p) = p.expect.filter(|_| Kind::of_address(a) == Kind::Relayed) {
+                self.inner.st.lock().unwrap().spoils(p, a.as_str());
+            }
+        };
+        // How many are tried that aren't spoilt. Once there are none the others
+        // needn't wait any longer.
+        let (mut going, none) = (0, watch::Sender::new(false));
+        loop {
+            // Most answer at once. The other side needn't take the rest too.
+            let held = !unheard.is_empty() && Instant::now() < hold;
+            tokio::select! {
+                Some(mut found) = addrs.next() => {
+                    found.retain(|a| tried.insert(a.clone()));
+                    for (a, mut delay_ms) in self.dial_plan(&found) {
+                        let bad = spoilt(&a);
+                        going += usize::from(bad == 0);
+                        if bad > 0 {
+                            delay_ms += 600 << (bad - 1).min(5);
+                        }
+                        let mut none = none.subscribe();
+                        dials.push(async move {
+                            // Stagger slightly so preferred (direct / highest-priority relay) addresses win ties.
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                                _ = none.wait_for(|none| *none), if bad > 0 => {}
+                            }
+                            (bad == 0, self.dial_one(&a, from, p).await, a)
+                        });
+                    }
+                    none.send_replace(going == 0);
+                }
+                Some((good, dialed, a)) = dials.next(), if !held => match dialed {
+                    Ok(ch) => {
+                        // One that's silent holds up the others only once.
+                        if waits.is_empty() {
+                            hold = Instant::now() + FIRST_WORD;
+                        }
+                        waits.push((a.clone(), Instant::now()));
+                        let word = first_word(ch, self.inner.cfg.handshake_timeout);
+                        unheard.push(async move { (good, word.await, a) });
+                    }
+                    Err(e) => {
+                        going -= usize::from(good);
+                        none.send_replace(going == 0);
+                        last = if telling(&e) >= telling(&last) { e } else { last };
+                    }
+                },
+                Some((good, heard, a)) = unheard.next() => {
+                    waits.retain(|(w, _)| *w != a);
+                    match heard {
+                        Ok(ch) => {
+                            let long = waits.iter().filter(|(_, at)| at.elapsed() >= FIRST_WORD);
+                            long.for_each(|(a, _)| spoils(a));
+                            return Ok(ch);
+                        }
+                        Err(e) => {
+                            spoils(&a);
+                            going -= usize::from(good);
+                            none.send_replace(going == 0);
+                            last = if telling(&e) >= telling(&last) { e } else { last };
+                        }
                     }
                 }
+                _ = tokio::time::sleep_until(hold), if held => {}
+                else => return Err(last),
             }
         }
-        Err(last)
     }
 
     /// Which addresses to dial, and after how many milliseconds: direct
@@ -1332,7 +2343,7 @@ impl Node {
         let mut relays = Vec::new();
         let mut last_resort = Vec::new();
         for a in addrs {
-            if !seen.insert(a.clone()) || self.inner.transports.get(a.scheme()).is_none() {
+            if !seen.insert(a.clone()) || !self.inner.transports.knows(a) {
                 continue;
             }
             if self.inner.transports.address_priority(a) <= crate::transport::LAST_RESORT {
@@ -1367,37 +2378,53 @@ impl Node {
 
     /// Ensure a session to `peer` exists (dialling all known addresses).
     pub async fn connect(&self, peer: PeerId) -> Result<()> {
-        if self.is_connected(&peer) {
-            return Ok(());
-        }
         if self.is_blocked(&peer) {
             return Err(Error::Auth("this device is blocked".into()));
         }
-        let addrs = self.addresses_of(peer).await;
-        let ch = self.dial_peer(peer, &addrs, None).await?;
+        if self.is_connected(&peer) || !self.inner.st.lock().unwrap().apart(&peer).is_empty() {
+            return Ok(());
+        }
+        let ch = self.dial_peer(peer, self.addresses_of(peer), None).await?;
         self.register_session(ch);
         Ok(())
     }
 
-    /// Every address known for `peer`, looked up again.
-    async fn addresses_of(&self, peer: PeerId) -> Vec<Address> {
-        let mut addrs = {
+    /// Every address of `peer`: those known, then those looked up as they're
+    /// found.
+    fn addresses_of(&self, peer: PeerId) -> impl Stream<Item = Vec<Address>> + '_ {
+        let known = {
             let st = self.inner.st.lock().unwrap();
-            st.peers
-                .get(&peer)
-                .map(|e| e.addresses.clone())
-                .unwrap_or_default()
+            let known = st.peers.get(&peer).map(|e| e.addresses.clone());
+            known.unwrap_or_default()
         };
         let set = self.inner.discovery.read().unwrap().clone();
-        for r in set.lookup(&peer).await {
-            for a in &r.addresses {
-                if !addrs.contains(a) {
-                    addrs.push(a.clone());
-                }
-            }
-            self.add_peer_record(&r);
+        let found = set.lookups(peer).map(|record| {
+            self.add_peer_record(&record);
+            record.addresses
+        });
+        stream::iter([known]).chain(found)
+    }
+
+    /// Learn what discovery says about `peer`.
+    async fn look_up(&self, peer: PeerId) {
+        let set = self.inner.discovery.read().unwrap().clone();
+        for record in set.lookup(&peer).await {
+            self.add_peer_record(&record);
         }
-        addrs
+    }
+
+    fn signal(&self, to: PeerId, what: &serde_json::Value) -> Result<()> {
+        let data = what.to_string().into_bytes();
+        let said = Msg::Signal { data };
+        if !said.fits() {
+            return Err(Error::protocol("that's too much to say at once"));
+        }
+        let st = self.inner.st.lock().unwrap();
+        let session = st.sessions(&to).iter().find(|s| s.feats.said_hello());
+        let session = session.ok_or(Error::Closed)?;
+        // It may well be an answer.
+        session.ctl.reply(said);
+        Ok(())
     }
 
     /// Open the paths that are missing to a device that is connected already.
@@ -1418,16 +2445,99 @@ impl Node {
         if wanted(None).is_empty() {
             return;
         }
-        let mut addrs = self.addresses_of(peer).await;
+        // What's known already doesn't have to wait for one who doesn't answer.
+        let mut looks = std::pin::pin!(self.look_up(peer));
+        let soon = Duration::from_secs(2);
+        if tokio::time::timeout(soon, &mut looks).await.is_err() {
+            tokio::join!(self.open_paths(peer, &wanted), looks);
+        }
+        self.open_paths(peer, &wanted).await;
+    }
+
+    /// Those of the ones it knows that are `wanted`.
+    async fn open_paths(
+        &self,
+        peer: PeerId,
+        wanted: &impl Fn(Option<&[Address]>) -> Vec<paths::Want>,
+    ) {
+        let known = {
+            let st = self.inner.st.lock().unwrap();
+            st.peers.get(&peer).map(|e| e.addresses.clone())
+        };
+        let mut addrs = known.unwrap_or_default();
+        // What we can agree on here needs no server for it.
+        let agreeing = self.inner.st.lock().unwrap().knows(&peer);
+        for t in self.inner.transports.all().iter().filter(|_| agreeing) {
+            if let Some(address) = t.address_over_signals(&peer) {
+                addrs.retain(|a| a.scheme() != address.scheme());
+                addrs.push(address);
+            }
+        }
         // The best relays first: there may not be room for all.
         addrs.sort_by_key(|a| std::cmp::Reverse(self.inner.transports.address_priority(a)));
-        let wants = wanted(Some(&addrs));
+        let mut wants = wanted(Some(&addrs));
+        let max = self.inner.cfg.max_sessions_per_peer;
+        let full = {
+            let mut st = self.inner.st.lock().unwrap();
+            let st = &mut *st;
+            let has = st.sessions.get(&peer).map_or(&[][..], |all| all);
+            // Some only let through what it takes to stay in use.
+            let full = has.len() >= max;
+            // Who receives knows which ones aren't worth keeping. Who isn't heard
+            // only knows that none of them may be.
+            let gets = st.moves(&peer, Role::Receiver);
+            let mut all = st.transfers.going().filter(|t| t.rec.peer == peer);
+            let least = usize::from(all.any(|t| t.is_unheard()));
+            let now = Instant::now();
+            let (behind, around) = (st.behind(now), st.knows(&peer));
+            let has = st.sessions.entry(peer).or_default();
+            if let Some((_, _, tried)) = st.widen.get_mut(&peer) {
+                let best = tried.best;
+                let poor = |s: &&Sess| s.is_poor(now, best, &behind);
+                let poor = has.iter().filter(|s| !is_alone(s, has, None)).filter(poor);
+                let poor = poor.count();
+                // With that much still to come it's worth to look at all.
+                let pace: f64 = has.iter().filter_map(|s| s.pace(now, &behind)).sum();
+                let coming = st.transfers.going().filter(|t| t.rec.peer == peer);
+                let coming = coming.filter(|t| !t.sends());
+                let left: u64 = coming.map(Transfer::left).sum();
+                let long = around && left as f64 > pace * LONG.as_secs_f64();
+                let room = match full {
+                    true if gets => Room::Full {
+                        poor: poor.max(least),
+                        spare: if long {
+                            (2 * max).saturating_sub(has.len())
+                        } else {
+                            0
+                        },
+                    },
+                    true => Room::Full {
+                        poor: least,
+                        spare: 0,
+                    },
+                    false => Room::Free(max - has.len()),
+                };
+                tried.knows(has.iter().map(|s| &s.info));
+                wants = tried.next(wants, room);
+                // Before the other side closes one that's better.
+                let relays = |w: &&paths::Want| matches!(w, paths::Want::Through(_));
+                let relays = wants.iter().filter(relays).count().min(poor);
+                for _ in 0..if full && gets && !around { relays } else { 0 } {
+                    if let Some(i) = worst(has, None, now, best, &behind) {
+                        let _ = has.remove(i).close.send(true);
+                    }
+                }
+            }
+            full
+        };
         let dials = wants.iter().map(|w| async {
             let mut some = addrs.clone();
             some.retain(|a| w.suits(a));
-            if let Ok(ch) = self.dial_peer(peer, &some, w.from()).await {
-                let max = self.inner.cfg.max_sessions_per_peer;
-                if self.inner.st.lock().unwrap().sessions(&peer).len() < max {
+            let some = stream::iter([some]);
+            if let Ok(ch) = self.dial_peer(peer, some, w.from()).await {
+                // The worst one makes room for it.
+                let direct = Kind::of(&ch.info) == Kind::Direct;
+                if full || direct || self.inner.st.lock().unwrap().sessions(&peer).len() < max {
                     self.register_session(ch);
                 }
             }
@@ -1438,7 +2548,7 @@ impl Node {
     async fn dial_peer(
         &self,
         peer: PeerId,
-        addrs: &[Address],
+        addrs: impl Stream<Item = Vec<Address>>,
         from: Option<&Interface>,
     ) -> Result<SecureChannel> {
         let p = HandshakeParams {
@@ -1456,13 +2566,6 @@ impl Node {
         if self.is_shut_down() {
             return; // a dial that finished after shutdown must not revive us
         }
-        if self.is_blocked(&ch.remote) {
-            tracing::debug!(
-                "dropping session with blocked device {}",
-                ch.remote.fingerprint()
-            );
-            return;
-        }
         let SecureChannel {
             remote,
             suite,
@@ -1470,30 +2573,44 @@ impl Node {
             tx,
             rx,
             received,
+            taken,
             ..
         } = ch;
+        let old = suite == apart::old::SUITE;
         let (ctl_tx, ctl_rx) = Ctl::new();
-        let (data_tx, data_rx) = mpsc::channel::<Msg>(8);
-        let (serve_tx, serve_rx) = mpsc::unbounded_channel::<ServeReq>();
+        let (data_tx, data_rx) = mpsc::channel::<Msg>(2);
         let (close_tx, close_rx) = watch::channel(false);
-        let queued: Queued = Arc::default();
+        let asked = Arc::<Asked>::default();
         let feats = Arc::<Feats>::default();
         let probe_ack = Arc::new(AtomicU64::new(
             PROBE_PING | self.inner.epoch.elapsed().as_millis() as u64,
         ));
         let sid;
-        let learn;
+        let (learn, refused);
         {
             let mut st = self.inner.st.lock().unwrap();
+            // They may just have been blocked.
+            if st.peers.get(&remote).is_some_and(|p| p.blocked) {
+                tracing::debug!("{} is blocked", remote.fingerprint());
+                return;
+            }
             if !st.let_in(&remote) {
                 tracing::debug!("too many strangers: not {}", remote.fingerprint());
                 return;
             }
             st.next_sess += 1;
             sid = st.next_sess;
+            // While files are on the move there can be more for a moment: who receives
+            // them sees which are the best, and closes the others.
+            let moves = [Role::Receiver, Role::Sender].map(|role| st.moves(&remote, role));
+            let more = moves != [false; 2] && st.knows(&remote);
+            let max = self.inner.cfg.max_sessions_per_peer << usize::from(more);
+            let best = st.widen.get(&remote).map_or(0.0, |(.., tried)| tried.best);
+            let now = Instant::now();
+            let behind = st.behind(now);
             let list = st.sessions.entry(remote).or_default();
-            if list.len() >= self.inner.cfg.max_sessions_per_peer {
-                if let Some(i) = (0..list.len()).min_by_key(|&i| list[i].id) {
+            if list.len() >= max {
+                if let Some(i) = worst(list, Some(&info), now, best, &behind) {
                     let _ = list.remove(i).close.send(true);
                 }
             }
@@ -1502,14 +2619,19 @@ impl Node {
                 ctl: ctl_tx.clone(),
                 info: info.clone(),
                 close: close_tx,
+                asked: asked.clone(),
                 feats: feats.clone(),
                 probe_ack: probe_ack.clone(),
+                taken,
                 speed: Arc::new(Mutex::new(Speed::new(received.clone()))),
+                since: Instant::now(),
                 used: Instant::now(),
+                probe: None,
             });
-            // Best kind first: control messages take the first.
-            list.sort_by_key(|s| Kind::of(&s.info));
-            st.backoff.remove(&remote);
+            // Best kind first: control messages take the first. Of two alike
+            // the older one may be dead, and the other side have moved on.
+            list.sort_by_key(|s| (Kind::of(&s.info), std::cmp::Reverse(s.id)));
+            refused = st.refused.remove(&remote).is_some();
             let e = st.remember(remote);
             e.last_seen = crate::store::now_secs();
             learn = e.name.is_none() && e.addresses.is_empty();
@@ -1519,21 +2641,23 @@ impl Node {
             // fetch its signed record so we can show its name and redial it.
             let node = self.clone();
             tokio::spawn(async move {
-                let set = node.inner.discovery.read().unwrap().clone();
-                let fut = set.lookup(&remote);
-                if let Ok(recs) = tokio::time::timeout(Duration::from_secs(15), fut).await {
-                    for r in recs {
-                        node.add_peer_record(&r);
-                    }
-                }
+                let learn = node.look_up(remote);
+                let _ = tokio::time::timeout(Duration::from_secs(15), learn).await;
             });
+        }
+        if refused {
+            self.emit_person(remote);
         }
         self.emit(Event::SessionUp {
             peer: remote,
             info: info.clone(),
             suite: suite.to_string(),
         });
-        ctl_tx.send(self.hello());
+        {
+            // One that says something newer comes after it.
+            let _st = self.inner.st.lock().unwrap();
+            ctl_tx.send(self.hello());
+        }
         ctl_tx.send(Msg::Profile {
             name: self.display_name(),
         });
@@ -1547,52 +2671,94 @@ impl Node {
             let mut data_rx = data_rx;
             let mut ping = tokio::time::interval(keepalive);
             let mut n = 0u64;
+            // Held until they're sent.
+            let mut dues = Vec::new();
             loop {
-                // Held until it's sent.
-                let (m, _due) = tokio::select! {
+                let more = dues.len() < 64;
+                let (m, due) = tokio::select! {
                     biased;
                     _ = wclose.changed() => break,
-                    m = ctl_rx.recv() => match m { Some(m) => m, None => break },
-                    m = data_rx.recv() => match m { Some(m) => (m, None), None => break },
-                    _ = ping.tick() => { n += 1; (Msg::Ping { n }, None) }
-                };
-                let bytes = match m.encode() {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        tracing::error!("not sent: {e}");
+                    m = ctl_rx.recv(), if more => match m { Some(m) => m, None => break },
+                    m = data_rx.recv(), if more => match m { Some(m) => (m, None), None => break },
+                    // What was there goes in one piece.
+                    _ = std::future::ready(()), if !dues.is_empty() => {
+                        if tx.flush().await.is_err() {
+                            break;
+                        }
+                        dues.clear();
                         continue;
                     }
+                    _ = ping.tick() => { n += 1; (Msg::Ping { n }, None) }
                 };
-                if tx.send(&bytes).await.is_err() {
+                dues.push(due);
+                let bytes = match old {
+                    true => apart::old::encode(m),
+                    false => {
+                        let failed = |e: &Error| tracing::error!("not sent: {e}");
+                        m.encode().inspect_err(failed).ok()
+                    }
+                };
+                let Some(bytes) = bytes else { continue };
+                if tx.put(&bytes).await.is_err() {
                     break;
                 }
                 meter().add(Io::NetOut, bytes.len());
             }
         });
 
-        // Server: reads requested chunks from disk, outside the state lock.
+        // Server: reads what was asked for from disk, outside the state lock.
         let node = self.clone();
-        let q2 = queued.clone();
+        let asked2 = asked.clone();
         let ctl2 = ctl_tx.clone();
-        let f2 = feats.clone();
         let server = tokio::spawn(async move {
-            let mut serve_rx = serve_rx;
-            while let Some(req) = serve_rx.recv().await {
-                q2.lock().unwrap().remove(&(req.id, req.file, req.index));
-                match node.serve(remote, &req, &f2).await {
-                    Ok(Some((msg, wire))) => {
-                        let wait = node.upload_wait(remote, &req.id, wire);
-                        if !wait.is_zero() {
-                            tokio::time::sleep(wait).await;
-                        }
-                        if data_tx.send(msg).await.is_err() {
-                            break;
-                        }
+            // One of each transfer at a time: a disk that hangs or a slow module
+            // holds up no other.
+            let (mut serves, mut since) = (JoinSet::new(), HashMap::<_, (_, Held)>::new());
+            loop {
+                // The others needn't wait for those that are slow.
+                let slow = since.values().map(|(_, held)| held);
+                let slow = slow.filter(|held| held.since.elapsed() >= SLOW);
+                let quick = since.len() - slow.inspect(|held| held.over()).count();
+                let next = match quick < SERVES && since.len() < SERVES_SLOW {
+                    true => asked2.next(|of| match since.values().any(|(its, _)| its == of) {
+                        true => SLOW,
+                        // That's next to nothing.
+                        false if of.1 != asked::Kind::Pieces => Duration::ZERO,
+                        false => node.upload_wait(remote, &of.0, 0),
+                    }),
+                    false => Err(Some(SLOW)),
+                };
+                let wait = match next {
+                    Ok(req) => {
+                        let (node, asked, of) = (node.clone(), asked2.clone(), req.of());
+                        let (ctl, data) = (ctl2.clone(), data_tx.clone());
+                        let held = Held::new(&node, remote, of);
+                        let done = held.clone();
+                        let one = serves.spawn(async move {
+                            let served = node.serve(remote, req, &asked).await;
+                            served.said.into_iter().for_each(|m| ctl.reply(m));
+                            if let Some((msg, wire)) = served.pieces {
+                                node.upload_wait(remote, &of.0, wire as i64);
+                                done.over();
+                                let _ = data.send(msg).await;
+                            }
+                        });
+                        since.insert(one.id(), (of, held));
+                        continue;
                     }
-                    Ok(None) => {}
-                    Err(msg) => {
-                        ctl2.send(msg);
+                    // The limit may be raised or lifted before that.
+                    Err(wait) => {
+                        let wait = wait.map(|w| w.min(Duration::from_millis(500)));
+                        let most = if quick > 0 { SLOW } else { Duration::MAX };
+                        wait.unwrap_or(most).min(most)
                     }
+                };
+                tokio::select! {
+                    Some(done) = serves.join_next_with_id() => {
+                        since.remove(&done.map_or_else(|e| e.id(), |(id, _)| id));
+                    }
+                    _ = asked2.more() => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
             }
         });
@@ -1607,12 +2773,10 @@ impl Node {
                 peer: remote,
                 sid,
                 ctl: ctl_tx,
-                serve: serve_tx,
-                queued,
+                asked,
                 feats,
                 probe_ack,
             };
-            node.on_session_up(&ctx);
             let reason = loop {
                 let next = async {
                     match ctx.ctl.caught_up(idle).await {
@@ -1625,71 +2789,123 @@ impl Node {
                     r = next => r,
                 };
                 let bytes = match frame {
-                    None => break "idle timeout".to_string(),
+                    None => break SILENCE.to_string(),
                     Some(Err(e)) => break e.to_string(),
                     Some(Ok(b)) => b,
                 };
                 meter().add(Io::NetIn, bytes.len());
-                let msg = match Msg::decode(&bytes) {
-                    Ok(m) => m,
-                    Err(e) => break format!("malformed message: {e}"),
+                let msg = match () {
+                    () if old => node.old_says(&ctx, &bytes),
+                    () if ctx.feats.apart.load(Ordering::Relaxed) => Msg::decode_common(&bytes),
+                    () => match Msg::decode(&bytes) {
+                        Ok(m) => Some(m),
+                        Err(e) => break format!("malformed message: {e}"),
+                    },
                 };
+                let Some(msg) = msg else { continue };
                 if node.is_shut_down() {
                     break "shut down".to_string();
                 }
-                // One at a time: a slow module slows down who sends.
-                if let Msg::Packed {
-                    id,
-                    file,
-                    index,
-                    by,
-                    data,
-                } = msg
-                {
-                    node.on_packed(&ctx, id, file, index, by, data).await;
-                } else if let Err(e) = node.on_msg(&ctx, msg) {
+                if let Err(e) = node.on_msg(&ctx, msg) {
                     break format!("protocol error: {e}");
                 }
             };
             writer.abort();
             server.abort();
-            node.on_session_down(remote, sid, reason);
+            let met = ctx.feats.said_hello();
+            node.on_session_down(remote, sid, reason, met);
         });
     }
 
-    fn on_session_up(&self, ctx: &SessCtx) {
-        let st = self.inner.st.lock().unwrap();
-        let peer = ctx.peer;
-        st.greet(&peer, &ctx.ctl);
-        drop(st);
-        self.pump_peer(&peer);
-    }
-
-    fn on_session_down(&self, peer: PeerId, sid: u64, reason: String) {
+    /// `met` if they said anything on it.
+    fn on_session_down(&self, peer: PeerId, sid: u64, reason: String, met: bool) {
         let mut st = self.inner.st.lock().unwrap();
+        let apart = st.apart(&peer).iter().any(|s| s.id == sid);
+        if apart && st.sessions(&peer).iter().all(|s| s.id != sid) {
+            drop(st);
+            return self.apart_is_down(peer, sid, reason);
+        }
+        // Or it made room for another one.
+        let mut lost = false;
+        let mut over = None;
         if let Some(v) = st.sessions.get_mut(&peer) {
-            v.retain(|s| s.id != sid);
+            if let Some(i) = v.iter().position(|s| s.id == sid) {
+                over = Some(v.remove(i));
+                lost = true;
+            }
             if v.is_empty() {
                 st.sessions.remove(&peer);
                 st.over.remove(&peer);
             }
         }
+        let mut of_use = true;
+        if let Some(s) = over.filter(|s| Kind::of(&s.info) == Kind::Relayed) {
+            let worked = s.since.elapsed() >= LASTS || s.speed.lock().unwrap().has_worked();
+            of_use = reason != SILENCE && worked || apart;
+            // Most of those that go to sleep say nothing before.
+            if let Some(spoilt) = st.spoilt.get_mut(&peer).filter(|_| worked) {
+                spoilt.remove(paths::relay_host(&s.info.remote));
+            }
+            if !of_use {
+                st.spoils(peer, &s.info.remote);
+            }
+        }
+        if of_use && met {
+            st.backoff.remove(&peer);
+        }
         // Requests outstanding on the dead session are re-issued at once.
-        for t in st.transfers.values_mut().filter(|t| t.rec.peer == peer) {
-            t.inflight.retain(|_, c| c.sess != sid);
-            t.hash_inflight.retain(|_, (_, s, _)| *s != sid);
+        for t in st.transfers.going_mut() {
+            t.nothing_comes(|s| s == sid);
         }
         // What was said on it may be lost: say where we are on another.
-        if let Some(s) = st.sessions(&peer).first() {
+        let other = st.sessions(&peer).iter().find(|s| s.feats.said_hello());
+        if let Some(s) = other {
             st.greet(&peer, &s.ctl);
-            st.explain(&peer, &s.feats, |m| s.ctl.send(m));
         }
-        // Look for a replacement soon.
-        st.widen.remove(&peer);
+        // Look for a replacement soon, but not for what was tried before.
+        if let Some((backoff, at, tried)) = st.widen.get_mut(&peer).filter(|_| lost) {
+            if of_use {
+                backoff.reset();
+            }
+            let first = self.peer_id() < peer;
+            let soon = if first { Duration::ZERO } else { WIDEN_SECOND };
+            let soon = Instant::now() + soon;
+            // There may be one that always ends at once.
+            let soon = tried.last.map_or(soon, |last| soon.max(last + WIDEN));
+            *at = (*at).min(soon);
+        }
+        let away = !st.sessions.contains_key(&peer);
+        // One that doesn't want us closes it right after the handshake. That's
+        // no better than not being there.
+        if away && (!met || !of_use) {
+            self.put_off(&mut st, peer);
+        }
+        let mut without = HashSet::new();
+        for t in st.transfers.going_mut().filter(|_| away) {
+            if t.swarm.as_ref().is_some_and(|s| s.has(&peer)) {
+                t.leaves(&peer, false);
+                without.insert(t.rec.peer);
+            }
+        }
+        let waits = |t: &&Transfer| away && t.rec.peer == peer && t.status() == Status::Active;
+        let wait: Vec<_> = st
+            .transfers
+            .going()
+            .filter(waits)
+            .map(|t| t.rec.id)
+            .collect();
         drop(st);
+        if !away {
+            // It may have been the one that said more than the others.
+            self.agree_anew(peer);
+        }
+        self.inner.wake.notify_one();
         tracing::debug!("session {sid} to {peer:?} down: {reason}");
         self.emit(Event::SessionDown { peer, reason });
         self.pump_peer(&peer);
+        without.iter().for_each(|p| self.pump_peer(p));
+        // They have no path now.
+        wait.iter().for_each(|id| self.emit_update(id));
     }
 
     // ----- message handling -------------------------------------------------
@@ -1697,1224 +2913,222 @@ impl Node {
     fn on_msg(&self, ctx: &SessCtx, msg: Msg) -> Result<()> {
         match msg {
             Msg::Hello {
-                version, features, ..
-            } => {
-                if version != PROTOCOL_VERSION {
-                    return Err(Error::Unsupported(format!(
-                        "peer speaks protocol {version}"
-                    )));
+                version,
+                features,
+                oldest,
+                ..
+            } => match apart::Version::of(version, oldest) {
+                Some(theirs) => self.comes_apart(ctx, theirs)?,
+                None => self.on_hello(ctx, &features),
+            },
+            Msg::Waiting { files } => self.waits_there(ctx.peer, files),
+            Msg::Signal { data } => {
+                // One nobody here knows of isn't worth the session.
+                if let Ok(what) = serde_json::from_slice(&data) {
+                    self.inner.signals.heard(ctx.peer, what, data.len());
                 }
-                let mut bits = FEAT_KNOWN;
-                if features.iter().any(|f| f == "have") {
-                    bits |= FEAT_HAVE;
-                }
-                if features.iter().any(|f| f == FEATURE_CDC) {
-                    bits |= FEAT_CDC;
-                }
-                if features.iter().any(|f| f == "pause-why") {
-                    bits |= FEAT_PAUSE_WHY;
-                }
-                if features.iter().any(|f| f == "pause-failed") {
-                    bits |= FEAT_PAUSE_FAILED;
-                }
-                let there = features.iter().filter_map(|f| change::feature(f));
-                *ctx.feats.changers.lock().unwrap() = there.collect();
-                let known = ctx.feats.bits.swap(bits, Ordering::Relaxed) & FEAT_KNOWN != 0;
-                self.agree_anew(ctx.peer);
-                let st = self.inner.st.lock().unwrap();
-                st.explain(&ctx.peer, &ctx.feats, |m| match known {
-                    false => ctx.ctl.send(m),
-                    // It can say hello as often as it likes.
-                    true => ctx.ctl.reply(m),
-                });
             }
-            Msg::Ping { n } => {
-                ctx.ctl.reply(Msg::Pong { n });
-            }
+            Msg::Ping { n } => ctx.ctl.reply(Msg::Pong { n }),
             Msg::Pong { n } => {
                 if n & PROBE_PING != 0 {
                     ctx.probe_ack.fetch_max(n, Ordering::Relaxed);
-                } else if n & TOLD_PING != 0 {
-                    self.on_told(ctx, n);
                 }
             }
-            Msg::Offer { manifest } => self.on_offer(ctx, manifest)?,
-            Msg::OfferReply { id, reply } => self.on_offer_reply(ctx, id, reply),
-            Msg::GetHashes {
-                id,
-                file,
-                start,
-                count,
-            } => self.on_get_hashes(ctx, id, file, start, count),
-            Msg::Hashes {
-                id,
-                file,
-                start,
-                hashes,
-            } => self.on_hashes(ctx, id, file, start, hashes),
-            Msg::Request { id, file, ranges } => self.on_request(ctx, id, file, ranges),
-            Msg::Chunk {
-                id,
-                file,
-                index,
-                data,
-            } => {
-                let wire = data.len();
-                self.on_chunk(ctx, id, file, index, data, wire)
-            }
-            Msg::ChunkZ {
-                id,
-                file,
-                index,
-                data,
-            } => {
-                // One that can't be undone is as wrong as one with other bytes.
-                let raw = match self.misses(ctx, id, file, index) {
-                    true => Zstd::unpack_now(&data).unwrap_or_default(),
-                    false => Vec::new(),
-                };
-                self.on_chunk(ctx, id, file, index, raw, data.len())
-            }
-            // Taken care of by the reader.
-            Msg::Packed { .. } => {}
-            Msg::Control { id, control } => self.on_control(ctx, id, control),
-            Msg::Resume {
-                id,
-                role,
-                manifest_digest,
-                paused,
-            } => self.on_resume(ctx, id, role, manifest_digest, paused),
-            Msg::Done { id } => self.on_done(ctx, id),
-            Msg::Error { id, code, message } => self.on_error(ctx, id, code, message),
-            Msg::FileFailed { id, file, reason } => self.on_file_failed(ctx, id, file, reason),
-            Msg::Have { id, file, ranges } => self.on_have(ctx, id, file, ranges),
-            Msg::GetChunkMap {
-                id,
-                file,
-                start,
-                count,
-            } => self.on_get_chunk_map(ctx, id, file, start, count),
-            Msg::ChunkMap {
-                id,
-                file,
-                start,
-                chunks,
-            } => self.on_chunk_map(ctx, id, file, start, chunks),
             Msg::Profile { name } => self.on_profile(ctx, name),
-        }
-        Ok(())
-    }
-
-    /// Look up a transfer that belongs to the session's peer. Messages about
-    /// other peers' transfers are ignored: one peer can never influence
-    /// another peer's transfer even if it guesses its id.
-    fn with_transfer<R>(
-        &self,
-        peer: &PeerId,
-        id: &TransferId,
-        f: impl FnOnce(&mut State, TransferId) -> R,
-    ) -> Option<R> {
-        let mut st = self.inner.st.lock().unwrap();
-        match st.transfers.get(id) {
-            Some(t) if t.rec.peer == *peer => Some(f(&mut st, *id)),
-            _ => None,
-        }
-    }
-
-    /// Whether one more offer from `peer`, of so many bytes, may wait for an
-    /// answer. A stranger's takes the place of those that strangers withdrew.
-    fn make_room(&self, st: &mut State, peer: &PeerId, bytes: usize) -> bool {
-        let waits = |t: &&Transfer| t.rec.status == Status::AwaitingDecision;
-        let theirs = st.transfers.values().filter(|t| t.rec.peer == *peer);
-        if theirs.filter(waits).count() >= self.inner.cfg.max_pending_offers_per_peer {
-            return false;
-        }
-        let familiar = st.familiar();
-        if familiar.contains(peer) {
-            return true;
-        }
-        let offers = st.transfers.values();
-        let mut offers: Vec<_> = offers
-            .filter(|t| !familiar.contains(&t.rec.peer))
-            .map(|t| {
-                let over = t.rec.status.is_final() && !t.rec.notify_pending;
-                (over, t.rec.updated_at, t.signed.bytes.len(), t.rec.id)
-            })
-            .collect();
-        // Those that are over last, and the oldest of them at the very end.
-        offers.sort_unstable_by_key(|&(over, at, ..)| (over, std::cmp::Reverse(at)));
-        let mut all = bytes + offers.iter().map(|o| o.2).sum::<usize>();
-        while offers.len() >= MAX_STRANGERS || all > MAX_STRANGERS_OFFER {
-            let Some((true, _, bytes, id)) = offers.pop() else {
-                return false;
-            };
-            all -= bytes;
-            if let Err(e) = self.forget(st, &id) {
-                tracing::warn!("forgetting transfer {id}: {e}");
-            }
-            self.emit(Event::TransferRemoved { id });
-        }
-        true
-    }
-
-    /// Whether a chunk belongs to files that are being received from the
-    /// session's peer, and isn't there yet.
-    fn misses(&self, ctx: &SessCtx, id: TransferId, file: u32, index: u64) -> bool {
-        let st = self.inner.st.lock().unwrap();
-        let t = st.transfers.get(&id).filter(|t| t.rec.peer == ctx.peer);
-        t.is_some_and(|t| t.misses(file, index))
-    }
-
-    fn on_offer(&self, ctx: &SessCtx, signed: SignedManifest) -> Result<()> {
-        let m = signed.open()?;
-        if m.sender != ctx.peer {
-            return Err(Error::Auth(
-                "offer signed by a different identity than the session peer".into(),
-            ));
-        }
-        let refuse = |reason: String| {
-            ctx.ctl.reply(Msg::OfferReply {
-                id: m.transfer_id,
-                reply: OfferReply::Reject { reason },
-            })
-        };
-        // Not a reason to end the session: it would only be offered again.
-        if let Err(e) = m.validate() {
-            refuse(format!("The other device can't take this: {e}"));
-            return Ok(());
-        }
-        let me = self.peer_id();
-        let mut st = self.inner.st.lock().unwrap();
-        if self.is_shut_down() {
-            return Ok(());
-        }
-        if let Some(t) = st.transfers.get(&m.transfer_id) {
-            if t.rec.peer != ctx.peer {
-                return Ok(()); // id collision with another peer's transfer: ignore
-            }
-            // Re-sent offer (reconnect): repeat our current answer.
-            if let Some(r) = t.reply_for_resent_offer() {
-                ctx.ctl.reply(r);
-            }
-            if matches!(t.rec.status, Status::Failed { .. }) {
-                ctx.ctl.reply(t.hold(&ctx.feats));
-            }
-            return Ok(());
-        }
-        let over = st.over.get(&ctx.peer);
-        if over.is_some_and(|over| over.contains(&m.transfer_id)) {
-            return Ok(());
-        }
-        if m.recipient.is_some_and(|r| r != me) {
-            refuse("offer addressed to another device".into());
-            return Ok(());
-        }
-        if !self.make_room(&mut st, &ctx.peer, signed.bytes.len()) {
-            refuse("too many pending offers".into());
-            return Ok(());
-        }
-        let now = crate::store::now_secs();
-        let rec = TransferRecord {
-            id: m.transfer_id,
-            role: Role::Receiver,
-            peer: ctx.peer,
-            status: Status::AwaitingDecision,
-            paused_local: false,
-            paused_remote: false,
-            remote_pause: None,
-            sources: vec![],
-            dest_dir: None,
-            accepted: vec![],
-            finished: vec![None; m.files.len()],
-            failed: Default::default(),
-            notify_pending: false,
-            removed: false,
-            created_at: now,
-            updated_at: now,
-            paused_reason: None,
-            rate_limit: None,
-            allow_metered: false,
-            priority: Default::default(),
-            modules: Vec::new(),
-            made: None,
-        };
-        let id = rec.id;
-        let store = &self.inner.store;
-        let saved = store.save_manifest(&id, &signed);
-        if let Err(e) = saved.and_then(|_| store.save_transfer(&rec)) {
-            // It's offered again when they connect the next time.
-            let _ = store.delete_transfer(&id);
-            drop(st);
-            self.emit(Event::Warning {
-                id: None,
-                peer: Some(ctx.peer),
-                message: format!(
-                    "Someone wants to send files, but there's no room to note that down: {e}"
-                ),
-            });
-            return Ok(());
-        }
-        let t = Transfer::new(rec, m, signed);
-        st.transfers.insert(id, t);
-        let peer_entry = st.peers.get(&ctx.peer).cloned();
-        let auto = peer_entry
-            .as_ref()
-            .is_some_and(|p| p.auto_accept && p.verified);
-        let summary = self.summary_locked(&st, &id);
-        drop(st);
-        if auto {
-            let dest = peer_entry.and_then(|p| p.dest_dir);
-            // Fails only if the user was faster.
-            let _ = self.accept_inner(
+            Msg::Offer {
                 id,
-                AcceptOptions {
-                    files: None,
-                    dest_dir: dest,
-                },
-            );
-        } else {
-            ctx.ctl.reply(Msg::OfferReply {
-                id,
-                reply: OfferReply::Pending,
-            });
-            if let Some(s) = summary {
-                self.emit(Event::OfferReceived { transfer: s });
-            }
-        }
-        Ok(())
-    }
-
-    fn on_offer_reply(&self, ctx: &SessCtx, id: TransferId, reply: OfferReply) {
-        let changed = self.with_transfer(&ctx.peer, &id, |st, id| {
-            let t = st.transfers.get_mut(&id).unwrap();
-            if t.rec.role != Role::Sender {
-                return false;
-            }
-            let open = t.rec.status == Status::Offered;
-            match reply {
-                OfferReply::Pending => return open,
-                // Also after a cancel here, which may have come too late.
-                OfferReply::Accept { files } if t.rec.accepted.is_empty() => {
-                    let n = t.manifest.files.len() as u32;
-                    t.rec.accepted = files.into_iter().filter(|f| *f < n).collect();
-                    t.rec.accepted.sort_unstable();
-                    t.rec.accepted.dedup();
-                    if open {
-                        t.rec.status = Status::Active;
-                    }
-                }
-                OfferReply::Reject { reason } if open => t.rec.status = Status::Rejected { reason },
-                _ => return false,
-            }
-            t.touch(self.inner.store.as_ref());
-            true
-        });
-        if changed == Some(true) {
-            self.emit_update(&id);
-        }
-    }
-
-    fn on_get_hashes(&self, ctx: &SessCtx, id: TransferId, file: u32, start: u64, count: u32) {
-        let reply = self.with_transfer(&ctx.peer, &id, |st, id| {
-            let t = st.transfers.get_mut(&id).unwrap();
-            if t.rec.role != Role::Sender
-                || !matches!(t.rec.status, Status::Active | Status::Offered)
-            {
-                return None;
-            }
-            let hs = t.sender_hashes(file, self.inner.store.as_ref())?;
-            let s = start.min(hs.len() as u64) as usize;
-            let e = (s + count.min(MAX_HASHES_PER_MSG) as usize).min(hs.len());
-            Some(Msg::Hashes {
-                id,
-                file,
-                start,
-                hashes: hs[s..e].to_vec(),
-            })
-        });
-        match reply {
-            Some(Some(m)) => {
-                ctx.ctl.reply(m);
-            }
-            // Gone because we are shutting down: say nothing, the peer
-            // resumes with our next start.
-            None if self.is_shut_down() => {}
-            None => {
-                ctx.ctl.reply(Msg::Error {
-                    id: Some(id),
-                    code: ErrorCode::UnknownTransfer,
-                    message: "unknown transfer".into(),
-                });
-            }
-            _ => {}
-        }
-    }
-
-    fn on_hashes(&self, ctx: &SessCtx, id: TransferId, file: u32, start: u64, hashes: Vec<Hash>) {
-        let r = self.with_transfer(&ctx.peer, &id, |st, id| {
-            let t = st.transfers.get_mut(&id).unwrap();
-            t.on_hashes(file, start, hashes, self.inner.store.as_ref())
-        });
-        match r {
-            Some(Err(e)) => self.on_metadata_error(&id, file, e),
-            Some(Ok(())) => {
-                self.seek(&id);
-                self.pump_peer(&ctx.peer)
-            }
-            None => {}
-        }
-    }
-
-    fn on_get_chunk_map(&self, ctx: &SessCtx, id: TransferId, file: u32, start: u64, count: u32) {
-        let reply = self.with_transfer(&ctx.peer, &id, |st, id| {
-            let t = st.transfers.get_mut(&id).unwrap();
-            if t.rec.role != Role::Sender
-                || !matches!(t.rec.status, Status::Active | Status::Offered)
-                || !t.is_cdc()
-            {
-                return None;
-            }
-            let map = t.sender_chunk_map(file, self.inner.store.as_ref())?;
-            let s = start.min(map.len() as u64) as usize;
-            let e = (s + count.min(MAX_HASHES_PER_MSG) as usize).min(map.len());
-            let chunks = map[s..e].iter().map(|&(_, len, h)| (len, h)).collect();
-            Some(Msg::ChunkMap {
-                id,
-                file,
-                start,
-                chunks,
-            })
-        });
-        match reply {
-            Some(Some(m)) => {
-                ctx.ctl.reply(m);
-            }
-            None if self.is_shut_down() => {}
-            None => {
-                ctx.ctl.reply(Msg::Error {
-                    id: Some(id),
-                    code: ErrorCode::UnknownTransfer,
-                    message: "unknown transfer".into(),
-                });
-            }
-            _ => {}
-        }
-    }
-
-    fn on_chunk_map(
-        &self,
-        ctx: &SessCtx,
-        id: TransferId,
-        file: u32,
-        start: u64,
-        chunks: Vec<(u32, Hash)>,
-    ) {
-        let r = self.with_transfer(&ctx.peer, &id, |st, id| {
-            let t = st.transfers.get_mut(&id).unwrap();
-            t.on_chunk_map(file, start, chunks, self.inner.store.as_ref())
-        });
-        match r {
-            Some(Err(e)) => self.on_metadata_error(&id, file, e),
-            Some(Ok(())) => {
-                self.seek(&id);
-                self.pump_peer(&ctx.peer)
-            }
-            None => {}
-        }
-    }
-
-    fn on_request(&self, ctx: &SessCtx, id: TransferId, file: u32, ranges: Vec<ChunkRange>) {
-        let ok = self.with_transfer(&ctx.peer, &id, |st, id| {
-            let t = &st.transfers[&id];
-            t.rec.role == Role::Sender
-                && t.rec.status == Status::Active
-                && !t.local_paused()
-                && !t.rec.paused_remote
-                && t.rec.wants(file)
-        });
-        match ok {
-            None if self.is_shut_down() => return,
-            None => {
-                ctx.ctl.reply(Msg::Error {
-                    id: Some(id),
-                    code: ErrorCode::UnknownTransfer,
-                    message: "unknown transfer".into(),
-                });
-                return;
-            }
-            Some(false) => return,
-            Some(true) => {}
-        }
-        // Bounded so a receiver cannot queue unlimited reads, but never below
-        // what any receiver keeps in flight (the browser asks for 32 at
-        // once): dropped requests are only re-sent after the receiver's
-        // request timeout, which stalls the transfer. A chunk already queued
-        // is not queued again: on a slow link the receiver re-asks for
-        // chunks still waiting here, and serving those twice would put every
-        // new request behind a backlog of stale copies.
-        let cap = (self.inner.cfg.max_inflight * 4).max(MIN_SERVE_QUEUE);
-        let mut queued = ctx.queued.lock().unwrap();
-        for r in ranges.iter().take(MAX_RANGES) {
-            for i in 0..r.count as u64 {
-                if queued.len() >= cap {
-                    return; // excess is dropped; the receiver will re-request
-                }
-                let Some(index) = r.start.checked_add(i) else {
-                    return;
+                said,
+                note,
+                share,
+                pages,
+                page,
+            } => {
+                let offer = Offer {
+                    said,
+                    note,
+                    share,
+                    pages,
+                    page,
                 };
-                if !queued.insert((id, file, index)) {
-                    continue;
-                }
-                if ctx.serve.send(ServeReq { id, file, index }).is_err() {
-                    return;
-                }
+                self.on_offer(ctx, id, offer)?;
             }
-        }
-    }
-
-    /// A chunk that was asked for, as it goes out, and its size on the wire.
-    async fn serve(
-        &self,
-        peer: PeerId,
-        req: &ServeReq,
-        feats: &Feats,
-    ) -> std::result::Result<Option<(Msg, u64)>, Msg> {
-        let ServeReq { id, file, index } = *req;
-        let Some((mut data, name, worth)) = self.read_chunk(peer, req, feats)? else {
-            return Ok(None);
-        };
-        let raw = data.len();
-        let changed = async {
-            let (piece, mut by, mut helped) = (
-                Piece {
-                    id,
-                    file,
-                    index,
-                    name,
-                },
-                Vec::new(),
-                None,
-            );
-            for c in self.chain(&id).await? {
-                if c.optional() && !worth {
-                    continue;
-                }
-                let new = c.pack(&piece, &data).await;
-                let new = new.map_err(|e| Error::Other(format!("{}: {e}", c.name())))?;
-                if c.optional() {
-                    helped = Some(new.is_some());
-                }
-                if let Some(new) = new {
-                    data = new;
-                    by.push(c.name().to_string());
-                }
-            }
-            Ok::<_, Error>((by, helped))
-        };
-        let (by, helped) = match changed.await {
-            Ok(done) => done,
-            Err(e) => {
-                self.fail(&id, e.to_string());
-                return Ok(None);
-            }
-        };
-        let wire = data.len();
-        self.note_sent(&id, file, index, raw, wire, helped);
-        let msg = match &by[..] {
-            [] => Msg::Chunk {
+            Msg::Say { id, said, heard } => self.on_say(ctx, id, said, heard),
+            Msg::Over { id, how } => self.on_over(ctx, id, how),
+            Msg::GetList { id, page } => self.on_get_list(ctx, id, page)?,
+            Msg::List { id, page, data } => self.on_list(ctx, id, page, data),
+            Msg::GetCuts { id, of } => self.on_get_cuts(ctx, id, of)?,
+            Msg::Cuts { id, of, cuts, not } => self.on_cuts(ctx, id, of, (cuts, not)),
+            Msg::Get { id, what } => self.on_get(ctx, id, what)?,
+            Msg::Pieces { id, what, by, data } => self.on_pieces(ctx, id, (what, by), data)?,
+            Msg::Without { id, what, not } => self.on_without(ctx, id, what, not),
+            Msg::Got {
                 id,
-                file,
-                index,
-                data,
-            },
-            [zstd] if zstd == ZSTD => Msg::ChunkZ {
-                id,
-                file,
-                index,
-                data,
-            },
-            _ if data.len() > MAX_PACKED => {
-                self.fail(&id, format!("{} made a chunk too large.", by.join(", ")));
-                return Ok(None);
-            }
-            _ => Msg::Packed {
-                id,
-                file,
-                index,
-                by,
-                data,
-            },
-        };
-        Ok(Some((msg, wire as u64)))
+                files,
+                bytes,
+                new,
+            } => self.on_got(ctx, id, (files, bytes), new),
+            Msg::Shares { id, what } => self.on_shares(ctx, id, what),
+        }
+        Ok(())
     }
 
-    /// Runs on the per-session server task (not under the lock while reading).
-    /// A file that can no longer be served (gone, changed, unreadable) is
-    /// failed on its own; the rest of the transfer carries on. Also its name,
-    /// and whether trying to make it smaller is worth it.
-    fn read_chunk(
-        &self,
-        peer: PeerId,
-        req: &ServeReq,
-        feats: &Feats,
-    ) -> std::result::Result<Option<(Vec<u8>, String, bool)>, Msg> {
-        let (path, off, len, expect, offered, worth) = {
-            let mut st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get_mut(&req.id) else {
-                return Ok(None);
-            };
-            if t.rec.peer != peer
-                || t.rec.role != Role::Sender
-                || t.rec.status != Status::Active
-                || t.local_paused()
-                || t.rec.paused_remote
-                || !t.rec.wants(req.file)
-            {
-                return Ok(None);
-            }
-            if let Some(reason) = t.rec.failed.get(&req.file) {
-                return Err(Msg::FileFailed {
-                    id: req.id,
-                    file: req.file,
-                    reason: reason.clone(),
-                });
-            }
-            let f = req.file as usize;
-            let Some((off, len, expect)) =
-                t.sender_chunk_spec(req.file, req.index, self.inner.store.as_ref())
-            else {
-                return Ok(None);
-            };
-            let offered = t.manifest.files[f].path.clone();
-            let worth = t.worth_compressing(f);
-            // Known before the first Have: counting what was sent until then
-            // would jump ahead by all that's buffered on the way, and back.
-            t.peer_acks |= feats.has(FEAT_HAVE);
-            (t.rec.sources[f].clone(), off, len, expect, offered, worth)
-        };
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        let mut buf = vec![0u8; len as usize];
-        let problem = match File::open(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(format!(
-                "{name} was moved or deleted on the sending device, so it can't be sent."
-            )),
-            Err(e) => Some(format!(
-                "{name} can't be opened on the sending device: {e}."
-            )),
-            Ok(file) => match fsio::read_at(&file, &mut buf, off)
-                .inspect(|_| meter().add(Io::DiskRead, buf.len()))
-            {
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Some(changed(&name)),
-                Err(e) => Some(format!("{name} can't be read on the sending device: {e}.")),
-                Ok(()) if manifest::chunk_hash(&buf) != expect => Some(changed(&name)),
-                Ok(()) => None,
-            },
-        };
-        match problem {
-            None => Ok(Some((buf, offered, worth))),
-            Some(reason) => {
-                self.fail_file(&req.id, req.file, reason.clone());
-                Err(Msg::FileFailed {
-                    id: req.id,
-                    file: req.file,
-                    reason,
-                })
-            }
+    /// The first word on a connection. It can come again, when what they can do changes.
+    fn on_hello(&self, ctx: &SessCtx, features: &[String]) {
+        let there: HashMap<_, _> = features.iter().filter_map(|f| change::feature(f)).collect();
+        let mut changers = ctx.feats.changers.lock().unwrap();
+        let same = *changers == there;
+        *changers = there;
+        drop(changers);
+        let known = ctx.feats.hello.swap(true, Ordering::Relaxed);
+        if !known || !same {
+            self.agree_anew(ctx.peer);
+        }
+        if known {
+            return;
+        }
+        let mut st = self.inner.st.lock().unwrap();
+        // They were updated, or this one was.
+        let was_apart = st.others.remove(&ctx.peer).is_some();
+        let on = st.sessions(&ctx.peer).iter().find(|s| s.id == ctx.sid);
+        let on = on.filter(|s| Kind::of(&s.info) == Kind::Relayed);
+        if on.is_none_or(|s| st.spoilt(&ctx.peer, &s.info.remote) < 2) {
+            st.backoff.remove(&ctx.peer);
+        }
+        // Who has a better one hardly comes this way: they may have been started anew, or be on another
+        // network, and nothing says that the others are dead.
+        let at = self.probed_at();
+        let all = st.sessions.get_mut(&ctx.peer).into_iter().flatten();
+        let better = all.take_while(|s| s.id != ctx.sid);
+        better.for_each(|s| s.probe(at));
+        st.greet(&ctx.peer, &ctx.ctl);
+        self.share_with(&mut st, ctx);
+        let theirs = st.transfers.going().filter(|t| t.rec.peer == ctx.peer);
+        let theirs = Vec::from_iter(theirs.filter(|t| t.takes()).map(|t| t.rec.id));
+        drop(st);
+        // They may have been started anew, and know nothing of what they couldn't read.
+        for id in theirs {
+            self.deals(&id, Transfer::tries_all);
+        }
+        self.inner
+            .signals
+            .heard(ctx.peer, serde_json::Value::Null, 0);
+        self.inner.wake.notify_one();
+        self.pump_peer(&ctx.peer);
+        if was_apart {
+            self.emit_person(ctx.peer);
         }
     }
 
-    /// Sender: remember a chunk went out, and report progress now and then
-    /// (the receiver reports its own as chunks arrive).
-    fn note_sent(
-        &self,
-        id: &TransferId,
-        file: u32,
-        index: u64,
-        raw: usize,
-        wire: usize,
-        compressed: Option<bool>,
-    ) {
-        let progress = {
-            let mut st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get_mut(id) else {
-                return;
-            };
-            t.raw_bytes += raw as u64;
-            t.wire_bytes += wire as u64;
-            if let Some(z) = t.zstats.get_mut(file as usize) {
-                z.tries += 1;
-                match compressed {
-                    Some(true) => z.misses = 0,
-                    Some(false) => z.misses = z.misses.saturating_add(1),
-                    None => {}
-                }
-            }
-            let Some(count) = t.file_chunk_count(file as usize) else {
-                return;
-            };
-            let Some(slot) = t.sent.get_mut(file as usize) else {
-                return;
-            };
-            let bm = slot.get_or_insert_with(|| Bitmap::new(count));
-            if index >= count || bm.get(index) {
-                return;
-            }
-            bm.set(index);
-            let now = Instant::now();
-            if t.last_progress
-                .is_none_or(|p| now.duration_since(p) > Duration::from_millis(250))
-            {
-                t.last_progress = Some(now);
-                Some((t.bytes_done(), t.bytes_total()))
-            } else {
-                None
-            }
-        };
-        if let Some((bytes_done, bytes_total)) = progress {
-            self.emit(Event::Progress {
-                id: *id,
-                bytes_done,
-                bytes_total,
-            });
-        }
-    }
-
-    /// The whole transfer as one bar of chunk states, for a detailed view.
-    pub fn transfer_map(&self, id: &TransferId) -> Option<TransferMap> {
-        let st = self.inner.st.lock().unwrap();
-        Some(st.transfers.get(id)?.map())
-    }
-
-    /// Give up on one file of a transfer. Completes (or fails) the transfer
-    /// if nothing else is left.
-    fn fail_file(&self, id: &TransferId, file: u32, reason: String) {
-        {
-            let mut st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get_mut(id) else {
-                return;
-            };
-            if t.rec.status.is_terminal()
-                || !t.rec.wants(file)
-                || t.rec.failed.contains_key(&file)
-                || t.rec
-                    .finished
-                    .get(file as usize)
-                    .is_some_and(|f| f.is_some())
-            {
-                return;
-            }
-            t.rec.failed.insert(file, reason.clone());
-            t.inflight.retain(|(f, _), _| *f != file);
-            t.hash_inflight.remove(&file);
-            if let Some(Some(rf)) = t.files.get_mut(file as usize) {
-                rf.handle = None;
-            }
-            let done = t.settle();
-            t.touch(self.inner.store.as_ref());
-            if done == Some(true) {
-                st.tell_end(id);
-            }
-        }
-        self.emit(Event::Warning {
-            id: Some(*id),
-            peer: None,
-            message: reason,
-        });
-        self.emit_update(id);
-    }
-
-    /// The peer's own name, from inside the authenticated session. It never
-    /// replaces a nickname the user gave them.
     fn on_profile(&self, ctx: &SessCtx, name: Option<String>) {
-        let Some(name) = name.and_then(|n| manifest::shown_name(&n)) else {
+        let Some(name) = name.as_deref().and_then(manifest::shown_name) else {
             return;
         };
-        let changed = {
-            let mut st = self.inner.st.lock().unwrap();
-            match st.peers.get_mut(&ctx.peer) {
-                Some(e) if !e.nickname && e.name.as_deref() != Some(name.as_str()) => {
-                    e.name = Some(name);
-                    self.save_peers(&st);
-                    true
-                }
-                _ => false,
-            }
-        };
-        if changed {
-            self.emit(Event::PeerUpdated { peer: ctx.peer });
-            let ids: Vec<TransferId> = self
-                .inner
-                .st
-                .lock()
-                .unwrap()
-                .transfers
-                .values()
-                .filter(|t| t.rec.peer == ctx.peer)
-                .map(|t| t.rec.id)
-                .collect();
-            for id in ids {
-                self.emit_update(&id);
-            }
-        }
-    }
-
-    fn on_file_failed(&self, ctx: &SessCtx, id: TransferId, file: u32, reason: String) {
-        let ours = self.with_transfer(&ctx.peer, &id, |st, id| {
-            st.transfers
-                .get(&id)
-                .is_some_and(|t| t.rec.role == Role::Receiver)
-        });
-        if ours == Some(true) {
-            self.fail_file(&id, file, reason);
-            self.pump_peer(&ctx.peer);
-        }
-    }
-
-    fn on_chunk(
-        &self,
-        ctx: &SessCtx,
-        id: TransferId,
-        file: u32,
-        index: u64,
-        data: Vec<u8>,
-        wire: usize,
-    ) {
-        let r = self.with_transfer(&ctx.peer, &id, |st, id| {
-            if let Some(s) = st.sessions(&ctx.peer).iter().find(|s| s.id == ctx.sid) {
-                let mut speed = s.speed.lock().unwrap();
-                let asked = st
-                    .transfers
-                    .get(&id)
-                    .and_then(|t| t.inflight.get(&(file, index)));
-                let asked = asked.filter(|c| c.sess == ctx.sid).map(|c| c.at);
-                speed.arrived(Instant::now(), data.len() as u64, asked);
-            }
-            let t = st.transfers.get_mut(&id).unwrap();
-            t.wire_bytes += wire as u64;
-            t.raw_bytes += data.len() as u64;
-            t.on_chunk(
-                file,
-                index,
-                &data,
-                &self.inner.cfg,
-                self.inner.store.as_ref(),
-            )
-        });
-        let Some(r) = r else { return };
-        match r {
-            Err(e @ Error::Integrity(_)) => {
-                self.emit(Event::Warning {
-                    id: Some(id),
-                    peer: Some(ctx.peer),
-                    message: e.to_string(),
-                });
-                let st = self.inner.st.lock().unwrap();
-                let bad = st.transfers.get(&id).is_some_and(|t| t.bad >= MAX_BAD);
-                drop(st);
-                if bad {
-                    self.on_metadata_error(&id, file, e);
-                }
-            }
-            Err(e @ Error::Io(_)) => {
-                // Disk full, folder gone, no permission: nothing received so
-                // far is lost, so pause with the reason instead of failing.
-                let (name, dir) = {
-                    let st = self.inner.st.lock().unwrap();
-                    let Some(t) = st.transfers.get(&id) else {
-                        return;
-                    };
-                    let name = t
-                        .manifest
-                        .files
-                        .get(file as usize)
-                        .map(|f| f.path.clone())
-                        .unwrap_or_default();
-                    (
-                        name,
-                        t.rec
-                            .dest_dir
-                            .clone()
-                            .unwrap_or_else(|| self.download_dir()),
-                    )
-                };
-                self.pause_with_reason(id, describe_write_error(&e, &name, &dir, "save into"));
-            }
-            Err(e) => self.fail(&id, e.to_string()),
-            Ok(out) => {
-                self.apply_outcome(id, out);
-                self.pump_peer(&ctx.peer);
-            }
-        }
-    }
-
-    fn apply_outcome(&self, id: TransferId, out: ChunkOutcome) {
-        if let Some(reason) = out.pause {
-            self.pause_with_reason(id, reason);
-        }
-        for (index, path) in out.files_completed {
-            self.emit(Event::FileCompleted { id, index, path });
-        }
-        if out.progress {
-            if let Some((d, t)) = self.progress(&id) {
-                self.emit(Event::Progress {
-                    id,
-                    bytes_done: d,
-                    bytes_total: t,
-                });
-            }
-        }
-        if out.transfer_completed {
-            self.inner.st.lock().unwrap().tell_end(&id);
-            self.emit_update(&id);
-            self.received(&id);
-        }
-    }
-
-    /// Sender: the receiver confirms chunks it has verified and stored.
-    fn on_have(&self, ctx: &SessCtx, id: TransferId, file: u32, ranges: Vec<ChunkRange>) {
-        let progress = self.with_transfer(&ctx.peer, &id, |st, id| {
-            let t = st.transfers.get_mut(&id).unwrap();
-            if t.rec.role != Role::Sender || (file as usize) >= t.manifest.files.len() {
-                return None;
-            }
-            t.ensure_sender_meta(file, self.inner.store.as_ref());
-            let count = t.file_chunk_count(file as usize)?;
-            let bm = t.acked[file as usize].get_or_insert_with(|| Bitmap::new(count));
-            for r in &ranges {
-                bm.set_range(r.start, r.start.saturating_add(r.count as u64));
-            }
-            t.peer_acks = true;
-            // It had arrived already when it couldn't be read here any more.
-            if bm.is_full() && t.rec.failed.remove(&file).is_some() {
-                t.touch(self.inner.store.as_ref());
-            }
-            let now = Instant::now();
-            if t.last_progress
-                .is_none_or(|p| now.duration_since(p) > Duration::from_millis(250))
-            {
-                t.last_progress = Some(now);
-                Some((t.bytes_done(), t.bytes_total()))
-            } else {
-                None
-            }
-        });
-        if let Some(Some((bytes_done, bytes_total))) = progress {
-            self.emit(Event::Progress {
-                id,
-                bytes_done,
-                bytes_total,
-            });
-        }
-    }
-
-    fn on_control(&self, ctx: &SessCtx, id: TransferId, c: Control) {
-        let cancelled = matches!(c, Control::Cancel { .. });
-        let changed = self.with_transfer(&ctx.peer, &id, |st, id| {
-            let t = st.transfers.get_mut(&id).unwrap();
-            if t.rec.status.is_final() {
-                return false;
-            }
-            let failed = matches!(t.rec.status, Status::Failed { .. });
-            let again = failed && c == Control::Resume && t.goes_on();
-            let knows = matches!(
-                c,
-                Control::Cancel { .. }
-                    | Control::PauseFor {
-                        why: PauseWhy::Failed
-                    }
-            );
-            if failed && !knows {
-                ctx.ctl.reply(t.hold(&ctx.feats));
-            }
-            match c {
-                // Pause state is repeated periodically: only a change counts.
-                // A plain Pause from a peer that gave a reason before keeps it.
-                Control::Pause if t.rec.paused_remote => return false,
-                Control::PauseFor { why }
-                    if t.rec.paused_remote && t.rec.remote_pause == Some(why) =>
-                {
-                    return false
-                }
-                Control::Resume if !t.rec.paused_remote && !again => return false,
-                Control::Pause => {
-                    t.rec.paused_remote = true;
-                    t.rec.remote_pause = None;
-                }
-                Control::PauseFor { why } => {
-                    t.rec.paused_remote = true;
-                    t.rec.remote_pause = Some(why);
-                }
-                Control::Resume => {
-                    t.rec.paused_remote = false;
-                    t.rec.remote_pause = None;
-                }
-                Control::Cancel { reason } => {
-                    t.rec.status = Status::Cancelled {
-                        by_local: false,
-                        reason,
-                    };
-                    t.cleanup(self.inner.cfg.keep_partial_on_cancel);
-                }
-            }
-            t.inflight.clear();
-            t.touch(self.inner.store.as_ref());
-            true
-        });
-        match changed {
-            Some(true) => {
-                self.emit_update(&id);
-                self.pump_peer(&ctx.peer);
-            }
-            // It overtook the offer.
-            None if cancelled => self.inner.st.lock().unwrap().is_over(&ctx.peer, id),
-            _ => {}
-        }
-    }
-
-    fn on_resume(&self, ctx: &SessCtx, id: TransferId, role: Role, digest: Hash, paused: bool) {
-        let r = self.with_transfer(&ctx.peer, &id, |st, id| {
-            let t = st.transfers.get_mut(&id).unwrap();
-            if t.digest != digest || t.rec.role == role {
-                return Some(Msg::Error {
-                    id: Some(id),
-                    code: ErrorCode::NotAuthorized,
-                    message: "manifest mismatch".into(),
-                });
-            }
-            let failed = matches!(t.rec.status, Status::Failed { .. });
-            let again = failed && t.goes_on();
-            if (t.rec.paused_remote != paused || again) && !t.rec.status.is_final() {
-                t.rec.paused_remote = paused;
-                if !paused {
-                    t.rec.remote_pause = None;
-                }
-                t.touch(self.inner.store.as_ref());
-            }
-            match &t.rec.status {
-                Status::Completed if t.rec.role == Role::Receiver => return Some(Msg::Done { id }),
-                // Give the original reason: this reply can overtake the
-                // pending cancel notice sent on session start, and the peer
-                // keeps whichever arrives first.
-                Status::Cancelled { reason, .. } | Status::Rejected { reason } => {
-                    return Some(Msg::Control {
-                        id,
-                        control: Control::Cancel {
-                            reason: reason.clone(),
-                        },
-                    })
-                }
-                _ => {}
-            }
-            if failed {
-                // Not a cancel: it can be retried here. Hold it there until
-                // it is (a cancel would end it for good, retry or not).
-                ctx.ctl.reply(t.hold(&ctx.feats));
-            }
-            // An accepted-but-unacknowledged offer: the receiver resuming
-            // proves acceptance (its Accept reply may have been lost).
-            None
-        });
-        match r {
-            // Not "unknown": cleared by our shutdown. A cancel here would
-            // end a transfer that resumes fine after the restart.
-            None if self.is_shut_down() => {}
-            None => {
-                ctx.ctl.reply(Msg::Control {
-                    id,
-                    control: Control::Cancel {
-                        reason: "unknown transfer".into(),
-                    },
-                });
-            }
-            Some(Some(m)) => {
-                ctx.ctl.reply(m);
-            }
-            Some(None) => {
-                self.emit_update(&id);
-                self.pump_peer(&ctx.peer);
-            }
-        }
-    }
-
-    /// The peer knows how one ended.
-    fn on_told(&self, ctx: &SessCtx, n: u64) {
         let mut st = self.inner.st.lock().unwrap();
-        let mut owed = st
-            .transfers
-            .values()
-            .filter(|t| t.rec.peer == ctx.peer && t.rec.notify_pending);
-        if let Some(id) = owed.find(|t| told_ping(&t.rec.id) == n).map(|t| t.rec.id) {
-            self.told(&mut st, &id);
+        match st.renamed.get_mut(&ctx.peer) {
+            Some((_, later)) => *later = Some(name),
+            None => st.calls(ctx.peer, name),
+        }
+        drop(st);
+        self.inner.wake.notify_one();
+    }
+
+    /// Do this apart from what called it: the disk may take its time.
+    fn apart<T: Work>(&self, with: T, what: impl FnOnce(&Node, T) + Send + 'static) {
+        #[cfg(test)]
+        if let Some(later) = self.inner.apart.lock().unwrap().as_mut() {
+            let name = format!("{with:?}");
+            later.push_back((name, Box::new(move |node| what(node, with))));
+            return;
+        }
+        let node = self.clone();
+        tokio::task::spawn_blocking(move || what(&node, with));
+    }
+
+    /// Do this now. Others may have done something since what came before it.
+    fn then<T: Work>(&self, with: T, what: impl FnOnce(&Node, T) + Send + 'static) {
+        #[cfg(test)]
+        if let Some(later) = self.inner.apart.lock().unwrap().as_mut() {
+            let name = format!("{with:?}");
+            later.push_front((name, Box::new(move |node| what(node, with))));
+            return;
+        }
+        what(self, with);
+    }
+
+    /// Make sure that what's here stays, and save which chunks that is.
+    /// Do this to a transfer, if it's still there.
+    fn with<R>(&self, id: &TransferId, what: impl FnOnce(&mut Transfer) -> R) -> Option<R> {
+        let mut st = self.inner.st.lock().unwrap();
+        st.transfers.get_mut(id).map(what)
+    }
+
+    // ----- what's left of those that are over --------------------------------
+
+    /// Delete what's left of a transfer that's over, but not what was received
+    /// of it. That may take a while with many files.
+    fn clear(&self, t: &mut Transfer) {
+        self.delete(vec![self.left(t)]);
+    }
+
+    /// The folders that are no longer needed, as it's over.
+    fn left(&self, t: &mut Transfer) -> Left {
+        let staging = &t.get.staging;
+        staging.over.store(true, Ordering::SeqCst);
+        t.rec.staged |= staging.made.load(Ordering::SeqCst);
+        let its = t.staging_dir().filter(|_| t.rec.staged && !t.sends());
+        Left {
+            id: t.rec.id,
+            dirs: t.rec.made.clone().into_iter().chain(its).collect(),
+            recent: t.rec.updated_at + BACK_WITHIN > crate::store::now_secs(),
+            forget: false,
         }
     }
 
-    fn told(&self, st: &mut State, id: &TransferId) {
-        let t = st.transfers.get_mut(id).unwrap();
-        t.rec.notify_pending = false;
-        let res = if t.rec.removed {
-            self.forget(st, id)
-        } else {
-            self.inner.store.save_transfer(&t.rec)
-        };
-        if let Err(e) = res {
-            tracing::warn!("persisting transfer {id}: {e}");
+    fn delete(&self, mut left: Vec<Left>) {
+        left.retain(|left| !left.dirs.is_empty() || left.forget);
+        if left.is_empty() {
+            return;
         }
-    }
-
-    fn forget(&self, st: &mut State, id: &TransferId) -> Result<()> {
-        if let Some(mut t) = st.transfers.remove(id) {
-            t.forget_made();
-            st.is_over(&t.rec.peer, *id);
-        }
-        let _ = std::fs::remove_file(self.sealed_path(id));
-        self.inner.store.delete_transfer(id)
-    }
-
-    fn on_done(&self, ctx: &SessCtx, id: TransferId) {
-        let changed = self.with_transfer(&ctx.peer, &id, |st, id| {
-            let t = st.transfers.get_mut(&id).unwrap();
-            if t.rec.role != Role::Sender || t.rec.status == Status::Completed {
-                return false;
+        self.apart(("clear", left), move |node, (_, left)| {
+            for left in left {
+                let gone = |dir: &PathBuf| match std::fs::remove_dir_all(dir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        !node.inner.drives.may_have(dir)
+                    }
+                    done => done.is_ok(),
+                };
+                let (id, store) = (left.id, &node.inner.store);
+                let gone = left.dirs.iter().filter(|dir| !gone(dir)).count() == 0;
+                if !gone && left.recent {
+                    let mut st = node.inner.st.lock().unwrap();
+                    st.left_at = Some(Instant::now() + LEFT_AGAIN);
+                    st.left.push(left);
+                } else if left.forget {
+                    if let Err(e) = store.delete_transfer(&id) {
+                        tracing::warn!("forgetting transfer {id}: {e}");
+                    }
+                } else if gone {
+                    node.with(&id, |t| {
+                        (t.rec.made, t.rec.staged) = (None, false);
+                        t.get.staging.made.store(false, Ordering::SeqCst);
+                        let _ = t.save(store);
+                    });
+                }
             }
-            // Also if it was cancelled here: that came too late, they have
-            // the files.
-            t.rec.status = Status::Completed;
-            t.rec.updated_at = crate::store::now_secs();
-            t.forget_made();
-            self.told(st, &id);
-            true
         });
-        if changed == Some(true) {
-            self.emit_update(&id);
-        }
     }
 
-    fn on_error(&self, ctx: &SessCtx, id: Option<TransferId>, code: ErrorCode, message: String) {
-        let Some(id) = id else { return };
-        match code {
-            ErrorCode::SourceChanged => {
-                if self.with_transfer(&ctx.peer, &id, |_, _| ()).is_some() {
-                    self.fail(&id, format!("sender reports: {message}"));
-                }
-            }
-            ErrorCode::UnknownTransfer => self.emit(Event::Warning {
-                id: Some(id),
-                peer: Some(ctx.peer),
-                message: "The other device no longer has this transfer (it was removed or cancelled there).".into(),
-            }),
-            _ => self.emit(Event::Warning { id: Some(id), peer: Some(ctx.peer), message: format!("The other device reported a problem: {message}") }),
+    /// FileShare ended before that was done.
+    fn forget_all(&self) {
+        let mut st = self.inner.st.lock().unwrap();
+        let over = |t: &&Transfer| t.rec.removed && t.rec.deal.settled();
+        let over = st.transfers.values().filter(over).map(|t| t.rec.id);
+        for id in over.collect::<Vec<_>>() {
+            self.forget(&mut st, &id);
         }
-    }
-
-    /// The sender's chunk list for a file couldn't be taken: say why, in
-    /// words, and what to do.
-    fn on_metadata_error(&self, id: &TransferId, file: u32, e: Error) {
-        let (name, dir) = {
-            let st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get(id) else {
-                return;
-            };
-            let name = t
-                .manifest
-                .files
-                .get(file as usize)
-                .map(|f| f.path.clone())
-                .unwrap_or_default();
-            (name, self.inner.cfg.state_dir.clone())
-        };
-        match e {
-            Error::Io(_) => self.pause_with_reason(*id, describe_write_error(&e, &name, &dir, "save progress into")),
-            Error::Integrity(_) => self.fail(
-                id,
-                format!(
-                    "What the sender sends of \"{name}\" doesn't match what they offered, so it wasn't kept. \
-                     This points to a bug or tampering on their side; ask them to send it again."
-                ),
-            ),
-            other => self.fail(id, format!("Couldn't use the sender's details for \"{name}\": {other}")),
-        }
-    }
-
-    // ----- scheduling ------------------------------------------------------
-
-    fn pump_peer(&self, peer: &PeerId) {
-        // Chunks identical to ones we already hold are copied locally instead
-        // of fetched; finishing those can free more work, so go round again
-        // (bounded, so one call never hogs the lock).
-        for _ in 0..64 {
-            let outcomes = {
-                let mut st = self.inner.st.lock().unwrap();
-                let sessions: Vec<Sess> = st.sessions(peer).to_vec();
-                if sessions.is_empty() {
-                    return;
-                }
-                let ids: Vec<TransferId> = st
-                    .transfers
-                    .values()
-                    .filter(|t| {
-                        t.rec.peer == *peer
-                            && t.rec.role == Role::Receiver
-                            && t.rec.status == Status::Active
-                    })
-                    .map(|t| t.rec.id)
-                    .collect();
-                let mut outcomes = Vec::new();
-                let limit = self.inner.policy.limits().download;
-                let mut app = self.inner.policy.buckets.lock().unwrap();
-                let peer_limit = st.peers.get(peer).and_then(|p| p.limits.download);
-                let now = Instant::now();
-                let st = &mut *st;
-                let mut lanes = st.lanes(peer, &sessions, now);
-                let asked = st.transfers.values().filter(|t| t.rec.peer == *peer);
-                let asked = asked.flat_map(|t| t.hash_inflight.values());
-                let mut room = MAX_ASKED.saturating_sub(asked.map(|(.., size)| size).sum());
-                for id in ids {
-                    let t = st.transfers.get_mut(&id).unwrap();
-                    // Download limits pace what we ask for: the sender only
-                    // sends what was requested.
-                    let peer_bucket = st.peer_down.entry(*peer).or_default();
-                    let allowance = tightest([
-                        app.1.available(limit, now),
-                        peer_bucket.available(peer_limit, now),
-                        t.bucket.available(t.rec.rate_limit, now),
-                    ]);
-                    let budget = allowance.map(|a| if a > 0.0 { a.ceil() as u64 } else { 0 });
-                    let mut requested = 0u64;
-                    for (si, m) in t.pump(
-                        &self.inner.cfg,
-                        &mut lanes,
-                        budget,
-                        &mut room,
-                        &mut requested,
-                    ) {
-                        sessions[si].ctl.send(m);
-                    }
-                    if requested > 0 {
-                        app.1.charge(limit, requested, now);
-                        peer_bucket.charge(peer_limit, requested, now);
-                        t.bucket.charge(t.rec.rate_limit, requested, now);
-                    }
-                    for out in t.copy_duplicates(&self.inner.cfg, self.inner.store.as_ref()) {
-                        outcomes.push((id, out));
-                    }
-                }
-                for (l, s) in lanes.iter().zip(&sessions) {
-                    if l.was_idle && l.chunks > 0 {
-                        s.speed.lock().unwrap().asked(now);
-                    }
-                }
-                outcomes
-            };
-            if outcomes.is_empty() {
-                return;
-            }
-            for (id, out) in outcomes {
-                self.apply_outcome(id, out);
-            }
-        }
+        let ended = st.transfers.values_mut().filter(|t| !t.is_open());
+        let left = ended.map(|t| self.left(t)).collect();
+        self.delete(left);
     }
 
     fn spawn_ticker(&self) {
@@ -2923,19 +3137,22 @@ impl Node {
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(node.inner.cfg.tick);
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut last_announce: Option<Instant> = None;
+            node.keep_announcing();
+            let mut awake = crate::store::now_secs();
             loop {
                 tokio::select! {
                     _ = iv.tick() => {},
+                    _ = node.inner.wake.notified() => {},
                     _ = shut.changed() => return,
+                }
+                // The device slept, or a phone froze the app: what was
+                // connected may be gone without a word.
+                let now = crate::store::now_secs();
+                if now > std::mem::replace(&mut awake, now) + 15 {
+                    node.network_changed();
                 }
                 node.tick();
                 node.watch_network();
-                if last_announce.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
-                    last_announce = Some(Instant::now());
-                    let n = node.clone();
-                    tokio::spawn(async move { n.announce().await });
-                }
             }
         });
     }
@@ -2947,23 +3164,13 @@ impl Node {
     /// silent, and redial without backoff.
     fn watch_network(&self) {
         let now = Instant::now();
+        for s in self.inner.st.lock().unwrap().every_session_mut() {
+            if !s.works(now, self.inner.cfg.probe_timeout) {
+                let _ = s.close.send(true);
+            }
+        }
         let changed = {
             let mut w = self.inner.net.lock().unwrap();
-            if let Some((at, since_ms)) = w.probe {
-                if now.duration_since(at) > self.inner.cfg.probe_timeout {
-                    w.probe = None;
-                    let st = self.inner.st.lock().unwrap();
-                    for s in st.sessions.values().flatten() {
-                        // A live path answers the probe's own Ping.
-                        // Bluetooth isn't on the network that changed.
-                        if Kind::of(&s.info) != Kind::Nearby
-                            && s.probe_ack.load(Ordering::Relaxed) < PROBE_PING | since_ms
-                        {
-                            let _ = s.close.send(true);
-                        }
-                    }
-                }
-            }
             if w.checked
                 .is_some_and(|t| now.duration_since(t) < Duration::from_secs(2))
             {
@@ -2973,14 +3180,16 @@ impl Node {
             let sig = crate::transport::interface_signature();
             let changed = w.sig.as_ref().is_some_and(|old| *old != sig);
             w.sig = Some(sig);
-            if changed {
-                w.probe = Some((now, self.inner.epoch.elapsed().as_millis() as u64));
-            }
             changed
         };
         if changed {
-            self.network_changed_inner(false);
+            self.network_changed();
         }
+    }
+
+    fn probed_at(&self) -> (Instant, u64) {
+        let since_ms = self.inner.epoch.elapsed().as_millis() as u64;
+        (Instant::now(), since_ms)
     }
 
     /// Tell the node the network changed (apps can call this from OS
@@ -2988,20 +3197,6 @@ impl Node {
     /// couple of seconds). Sessions that stay silent for `probe_timeout`
     /// are dropped and redialled.
     pub fn network_changed(&self) {
-        self.network_changed_inner(true);
-    }
-
-    fn network_changed_inner(&self, start_probe: bool) {
-        let probe = {
-            let mut w = self.inner.net.lock().unwrap();
-            if start_probe {
-                w.probe = Some((
-                    Instant::now(),
-                    self.inner.epoch.elapsed().as_millis() as u64,
-                ));
-            }
-            w.probe.map(|(_, since_ms)| PROBE_PING | since_ms)
-        };
         tracing::info!("network changed; re-announcing and checking connections");
         {
             let mut ls = self.inner.listeners.lock().unwrap();
@@ -3022,1061 +3217,167 @@ impl Node {
             let mut st = self.inner.st.lock().unwrap();
             st.backoff.clear();
             st.widen.clear();
-            let mut n = 0u64;
-            for s in st.sessions.values().flatten() {
-                n += 1;
-                s.ctl.send(Msg::Ping {
-                    n: probe.unwrap_or(n),
-                });
+            for (_, looks) in st.widening.drain() {
+                looks.abort();
             }
+            for peer in st.dialing.keys().copied().collect::<Vec<_>>() {
+                self.dial_again(&mut st, peer);
+            }
+            let at = self.probed_at();
+            st.every_session_mut().for_each(|s| s.probe(at));
         }
-        let node = self.clone();
-        tokio::spawn(async move { node.announce().await });
+        for transport in self.inner.transports.all() {
+            transport.network_changed();
+        }
+        self.inner.networks.send_modify(|n| *n += 1);
+        self.keep_announcing();
+    }
+
+    /// Changes each time this device may be on another network, or has slept.
+    pub fn networks(&self) -> watch::Receiver<u64> {
+        self.inner.networks.subscribe()
     }
 
     fn tick(&self) {
         if self.is_shut_down() {
             return;
         }
-        // Hashing progress has no events of its own: report it here.
-        let hashing: Vec<TransferId> = {
-            let st = self.inner.st.lock().unwrap();
-            st.preparing
-                .iter()
-                .filter(|(_, p)| p.status == Status::Offered)
-                .map(|(id, _)| *id)
-                .chain(
-                    st.transfers
-                        .values()
-                        .filter(|t| !t.checking.is_empty())
-                        .map(|t| t.rec.id),
-                )
-                .collect()
-        };
-        for id in hashing {
-            self.emit_update(&id);
-        }
+        self.note_peers();
         let now = Instant::now();
-        let mut to_dial = Vec::new();
-        let to_widen;
-        let mut peers_to_pump = HashSet::new();
+        self.prune_expired_codes(now);
+        let mut pump = HashSet::new();
+        let (mut steps, mut more) = (Vec::new(), Vec::new());
+        let apart;
         {
             let mut st = self.inner.st.lock().unwrap();
-            let timeout = self.inner.cfg.request_timeout;
+            let listing = |t: &Transfer| !t.sends() && !t.rec.listed && t.is_open();
+            let familiar = match st.transfers.going().any(listing) {
+                true => st.familiar(),
+                false => HashSet::new(),
+            };
             let st = &mut *st;
-            let node_limit = self.inner.policy.limits().download.is_some();
+            let node_limit = self.inner.policy.limits().download;
             for s in st.sessions.values().flatten() {
                 s.speed.lock().unwrap().look(now);
             }
-            for t in st.transfers.values_mut() {
+            let (near, others) = self.share_tick(st, now);
+            steps.extend(others.into_iter().map(|id| (id, Step::Shows)));
+            // The others may have what didn't come of the limits.
+            let mut give_back = |back: line::Back| -> u64 {
+                for (who, bytes) in &back {
+                    let theirs = st.peers.get(who).and_then(|p| p.limits.download);
+                    let bucket = st.peer_down.entry(*who).or_default();
+                    bucket.charge(theirs, -(*bytes as i64), now);
+                }
+                let all = back.values().sum();
+                let mut app = self.inner.policy.buckets.lock().unwrap();
+                app.1.charge(node_limit, -(all as i64), now);
+                all
+            };
+            give_back(st.transfers.given_up());
+            for t in st.transfers.going_mut() {
+                if t.stale && t.save_at.is_none_or(|at| at <= now) {
+                    let _ = t.save(&self.inner.store);
+                }
+                steps.extend(t.next_step(now).map(|step| (t.rec.id, step)));
+                if t.untold {
+                    more.push((t.rec.id, t.more()));
+                }
+                if t.sends() {
+                    continue;
+                }
+                let peer = t.rec.peer;
+                let theirs = st.sessions.get(&peer).map_or(&[][..], |s| s);
+                // On connecting they're told of all of it.
+                let new: Vec<_> = std::mem::take(&mut t.news).iter().collect();
+                deal::say_on_each(theirs, &t.tells_got(&new));
+                if t.takes() || familiar.contains(&peer) {
+                    if let Some(s) = t.asks_pages_on(theirs) {
+                        t.next_pages(s.id, &s.ctl);
+                    }
+                }
+                let back = t.inflight.given_up();
+                if !back.is_empty() {
+                    let back = give_back(back);
+                    t.had = t.had.saturating_sub(back);
+                    t.bucket.charge(t.rec.rate_limit, -(back as i64), now);
+                }
+                if !t.takes() || !t.is_moving() {
+                    continue;
+                }
                 // A download held back by a speed limit asks for more as its
-                // allowance comes back.
-                let limited = node_limit
-                    || t.rec.rate_limit.is_some()
-                    || st
-                        .peers
-                        .get(&t.rec.peer)
-                        .is_some_and(|p| p.limits.download.is_some());
-                if limited && t.rec.role == Role::Receiver && t.rec.status == Status::Active {
-                    peers_to_pump.insert(t.rec.peer);
-                }
-                let before = t.inflight.len() + t.hash_inflight.len();
-                let paths = st.sessions.get(&t.rec.peer).map_or(&[][..], |s| s);
-                t.inflight.retain(|_, c| {
-                    now < c.until
-                        || paths.iter().any(|s| {
-                            let speed = s.speed.lock().unwrap();
-                            s.id == c.sess && speed.is_coming(now, c.at, timeout)
-                        })
-                });
-                t.hash_inflight
-                    .retain(|_, (at, ..)| now.duration_since(*at) < timeout);
-                // Requests timed out, or an active download has nothing in
-                // flight (e.g. after a retry or a lost reply): ask again.
-                let idle = t.rec.role == Role::Receiver
-                    && t.rec.status == Status::Active
-                    && !t.local_paused()
-                    && !t.rec.paused_remote
-                    && t.inflight.is_empty()
-                    && t.hash_inflight.is_empty();
-                // Several paths: see whether one has gone silent.
-                let several = !t.inflight.is_empty()
-                    && st.sessions.get(&t.rec.peer).is_some_and(|s| s.len() > 1);
-                if idle || several || before != t.inflight.len() + t.hash_inflight.len() {
-                    peers_to_pump.insert(t.rec.peer);
-                }
-                t.maybe_flush(false, self.inner.store.as_ref());
-            }
-            // Tell senders which chunks arrived (peers that understand it).
-            for t in st
-                .transfers
-                .values_mut()
-                .filter(|t| !t.unreported.is_empty())
-            {
-                let sessions = st
-                    .sessions
-                    .get(&t.rec.peer)
-                    .map(|v| v.as_slice())
-                    .unwrap_or(&[]);
-                if sessions.is_empty() {
-                    t.unreported.truncate(1 << 16);
-                    continue;
-                }
-                let batch = std::mem::take(&mut t.unreported);
-                let Some(s) = sessions.iter().find(|s| s.feats.has(FEAT_HAVE)) else {
-                    continue;
-                };
-                for m in have_messages(t.rec.id, batch) {
-                    s.ctl.send(m);
+                // allowance comes back. And of several paths one may have gone
+                // silent.
+                let limits = [node_limit, t.rec.rate_limit];
+                let peer_limit = st.peers.get(&peer).and_then(|p| p.limits.download);
+                let limited = limits.into_iter().chain([peer_limit]).any(|l| l.is_some());
+                let idle = t.load() == 0 && t.regions.is_empty();
+                let asked = !t.inflight.is_empty() || !t.regions.is_empty();
+                let several = theirs.len() > 1 && asked;
+                if limited || idle || several || t.swarm.is_some() {
+                    pump.insert(peer);
                 }
             }
-            let mut reassert = Vec::new();
-            for t in st.transfers.values_mut() {
-                if !t.rec.status.is_terminal() && t.pause_reassert.is_some_and(|at| at <= now) {
-                    t.pause_reassert = Some(now + self.inner.cfg.keepalive);
-                    reassert.push((t.rec.peer, t.rec.id, t.pause_why()));
-                }
+            if st.left_at.is_none_or(|at| at <= now) {
+                self.delete(std::mem::take(&mut st.left));
             }
-            for (peer, id, why) in reassert {
-                st.send_pause(&peer, id, why);
-            }
-            let wanted: HashSet<PeerId> = st
-                .transfers
-                .values()
-                .filter(|t| t.wants_connection())
+            let wants = st.transfers.going().filter(|t| t.wants_connection());
+            let wanted: HashSet<PeerId> = wants
                 .map(|t| t.rec.peer)
+                .chain(near)
+                .chain(st.wanted.iter().copied())
                 .collect();
             for p in wanted {
-                if !st.sessions(&p).is_empty() || st.dialing.contains(&p) {
-                    continue;
-                }
-                let due = st.backoff.get(&p).is_none_or(|(_, at)| *at <= now);
-                if due {
-                    st.dialing.insert(p);
-                    to_dial.push(p);
+                let blocked = st.peers.get(&p).is_some_and(|e| e.blocked);
+                if !blocked {
+                    self.dial_if_due(st, p);
                 }
             }
-            to_widen = st.more_paths(self.peer_id(), now, &self.inner.cfg);
+            for p in st.more_paths(self.peer_id(), now, &self.inner.cfg) {
+                let node = self.clone();
+                let looks = tokio::spawn(async move {
+                    node.add_paths(p).await;
+                    let mut st = node.inner.st.lock().unwrap();
+                    let mine = |t: &AbortHandle| t.id() == tokio::task::id();
+                    if st.widening.get(&p).is_some_and(mine) {
+                        st.widening.remove(&p);
+                    }
+                });
+                st.widening.insert(p, looks.abort_handle());
+            }
+            st.transfers.sort();
+            apart = st.wait_apart();
+        }
+        self.tell_apart(apart);
+        for (id, more) in more {
+            self.emit_progress(id, more);
+        }
+        for (id, step) in steps {
+            self.goes_on(id, step);
         }
         self.update_holds();
-        for p in peers_to_pump {
+        for p in pump {
             self.pump_peer(&p);
         }
-        for p in to_dial {
-            let n = self.clone();
-            tokio::spawn(async move {
-                let r = n.connect(p).await;
-                let mut st = n.inner.st.lock().unwrap();
-                st.dialing.remove(&p);
-                if let Err(e) = r {
-                    let (cfg_base, cfg_max) =
-                        (n.inner.cfg.reconnect_base, n.inner.cfg.reconnect_max);
-                    let entry = st
-                        .backoff
-                        .entry(p)
-                        .or_insert_with(|| (Backoff::new(cfg_base, cfg_max), Instant::now()));
-                    let d = entry.0.next_delay();
-                    entry.1 = Instant::now() + d;
-                    tracing::debug!("reconnect to {p:?} failed ({e}); retry in {d:?}");
-                }
-            });
-        }
-        for p in to_widen {
-            let n = self.clone();
-            tokio::spawn(async move {
-                n.add_paths(p).await;
-                n.inner.st.lock().unwrap().dialing.remove(&p);
-            });
-        }
     }
 
-    /// Persist all dirty progress (called on shutdown and periodically).
-    pub fn flush_all(&self) {
-        let mut st = self.inner.st.lock().unwrap();
-        for t in st.transfers.values_mut() {
-            t.maybe_flush(true, self.inner.store.as_ref());
+    fn goes_on(&self, id: TransferId, step: Step) {
+        match step {
+            Step::Lists => {
+                let node = self.clone();
+                // If it doesn't work, the transfer says so.
+                tokio::spawn(async move { _ = node.lists(id).await });
+            }
+            Step::Shows => self.emit_update(&id),
+            Step::Agrees => self.agree_once_more(&id),
+            Step::Offers => self.offers_again(&id),
+            Step::LooksForHeld => {
+                self.apart(("held", id), |node, (_, id)| node.look_held(id));
+            }
+            Step::IsListed => self.is_listed(id),
+            Step::Looks => self.look(id),
+            Step::Keeps => self.keep(id, false),
         }
-    }
-
-    // ----- public transfer API ---------------------------------------------
-
-    /// Offer files/directories to a peer. Returns as soon as the manifest is
-    /// built and persisted; delivery, consent and transfer proceed in the
-    /// background and survive restarts.
-    pub async fn send(
-        &self,
-        peer: PeerId,
-        paths: Vec<PathBuf>,
-        opts: SendOptions,
-    ) -> Result<TransferId> {
-        let id = self
-            .register_send(self.pending_send(peer, paths, opts))
-            .await?;
-        self.prepare(id).await?;
-        Ok(id)
-    }
-
-    /// Like [`Node::send`], but returns as soon as the transfer exists.
-    /// While its files are read and hashed it shows as preparing, with
-    /// progress, and can be cancelled; if they can't be read it fails with
-    /// the reason. Problems found right away (a path that doesn't exist,
-    /// nothing to send) are returned here.
-    pub async fn start_send(
-        &self,
-        peer: PeerId,
-        paths: Vec<PathBuf>,
-        opts: SendOptions,
-    ) -> Result<TransferId> {
-        let id = self
-            .register_send(self.pending_send(peer, paths, opts))
-            .await?;
-        let node = self.clone();
-        tokio::spawn(async move {
-            let _ = node.prepare(id).await;
-        });
-        Ok(id)
-    }
-
-    fn pending_send(&self, peer: PeerId, paths: Vec<PathBuf>, opts: SendOptions) -> PendingSend {
-        PendingSend {
-            id: TransferId::random(),
-            peer,
-            paths,
-            message: opts.message,
-            chunk_size: opts.chunk_size,
-            created_at: crate::store::now_secs(),
-            modules: Some(opts.modules.unwrap_or_else(|| self.inner.changers.usual())),
-        }
-    }
-
-    /// List the files, remember the send (so it starts over after a
-    /// restart) and show it as preparing.
-    async fn register_send(&self, mut pending: PendingSend) -> Result<TransferId> {
-        if self.is_shut_down() {
-            return Err(Error::Other(
-                "FileShare is shutting down; send again once it has restarted.".into(),
-            ));
-        }
-        if self.is_blocked(&pending.peer) {
-            return Err(Error::Other(
-                "You blocked this device: unblock it to send to it.".into(),
-            ));
-        }
-        let paths = pending.paths.clone();
-        let (paths, sources) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let mut out = Vec::with_capacity(paths.len());
-            for p in &paths {
-                out.push(std::fs::canonicalize(p).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::NotFound => {
-                        Error::NotFound(format!("{} (it was moved or deleted)", p.display()))
-                    }
-                    std::io::ErrorKind::PermissionDenied => {
-                        Error::Other(format!("FileShare isn't allowed to read {}.", p.display()))
-                    }
-                    _ => Error::Other(format!("{} can't be read: {e}", p.display())),
-                })?);
-            }
-            let sources = manifest::collect_sources(&out)?;
-            if sources.is_empty() {
-                return Err(Error::NotFound(
-                    "nothing to send: the folders are empty".into(),
-                ));
-            }
-            Ok((out, sources))
-        })
-        .await
-        .map_err(|e| Error::Other(e.to_string()))??;
-        pending.paths = paths;
-        let files = sources
-            .iter()
-            .map(|s| {
-                (
-                    s.rel.clone(),
-                    s.path.clone(),
-                    std::fs::metadata(&s.path).map(|m| m.len()).unwrap_or(0),
-                )
-            })
-            .collect();
-        let id = pending.id;
-        {
-            let mut st = self.inner.st.lock().unwrap();
-            // A resumed send the user cancelled while its files were listed.
-            if st
-                .preparing
-                .get(&id)
-                .is_some_and(|p| p.status.is_terminal())
-            {
-                return Err(Error::Cancelled("cancelled while preparing".into()));
-            }
-            self.inner.store.save_pending_send(&pending)?;
-            st.preparing.insert(
-                id,
-                Prep {
-                    pending,
-                    files,
-                    sources,
-                    progress: Arc::default(),
-                    status: Status::Offered,
-                },
-            );
-        }
-        self.emit_update(&id);
-        Ok(id)
-    }
-
-    /// Register and prepare a send, showing a failure to start as a failed
-    /// transfer (after a restart or a retry nobody is waiting for an error).
-    async fn run_send(&self, pending: PendingSend) {
-        let id = pending.id;
-        match self.register_send(pending.clone()).await {
-            Ok(_) => {
-                let _ = self.prepare(id).await;
-            }
-            Err(_) if self.is_shut_down() => {}
-            Err(Error::Cancelled(_)) => {}
-            Err(e) => {
-                let reason = format!("The files couldn't be prepared, so nothing was sent: {e}. Send them again once they're back.");
-                let _ = self.inner.store.delete_pending_send(&id);
-                self.inner.st.lock().unwrap().preparing.insert(
-                    id,
-                    Prep {
-                        pending,
-                        files: Vec::new(),
-                        sources: Vec::new(),
-                        progress: Arc::default(),
-                        status: Status::Failed {
-                            reason: reason.clone(),
-                        },
-                    },
-                );
-                self.emit(Event::Warning {
-                    id: Some(id),
-                    peer: None,
-                    message: reason,
-                });
-                self.emit_update(&id);
-            }
-        }
-    }
-
-    /// Hash the files of a registered send and turn it into an offer.
-    async fn prepare(&self, tid: TransferId) -> Result<()> {
-        let modules = match self.change_first(tid).await {
-            Ok(m) => m,
-            Err(e) => {
-                self.prep_failed(&tid, &e);
-                return Err(e);
-            }
-        };
-        let fits = {
-            let st = self.inner.st.lock().unwrap();
-            let p = st.preparing.get(&tid);
-            p.map_or(Ok(()), |p| manifest::check_file_count(&p.sources))
-        };
-        if let Err(e) = fits {
-            self.prep_failed(&tid, &e);
-            return Err(e);
-        }
-        let (pending, sources, progress, use_cdc) = {
-            let st = self.inner.st.lock().unwrap();
-            let p = st
-                .preparing
-                .get(&tid)
-                .ok_or_else(|| Error::NotFound(format!("transfer {tid}")))?;
-            let use_cdc = self.inner.cfg.chunking == ChunkingMode::Cdc && {
-                let ss = st.sessions(&p.pending.peer);
-                ss.is_empty() || ss.iter().any(|s| s.feats.has(FEAT_CDC))
-            };
-            (
-                p.pending.clone(),
-                p.sources.clone(),
-                p.progress.clone(),
-                use_cdc,
-            )
-        };
-        let peer = pending.peer;
-        let id = self.inner.identity.clone();
-        let chunk = pending.chunk_size.unwrap_or(self.inner.cfg.chunk_size);
-        let msg = pending.message.clone();
-        enum Prepared {
-            Fixed(Vec<Vec<Hash>>),
-            Cdc(Vec<Vec<(u32, Hash)>>),
-        }
-        let prog = progress.clone();
-        let built = tokio::task::spawn_blocking(move || -> Result<_> {
-            if use_cdc {
-                let (m, maps) =
-                    manifest::build_cdc_manifest_with(&id, &sources, Some(peer), msg, &prog)?;
-                Ok((m, Prepared::Cdc(maps)))
-            } else {
-                let (m, hashes) =
-                    manifest::build_manifest_with(&id, &sources, Some(peer), chunk, msg, &prog)?;
-                Ok((m, Prepared::Fixed(hashes)))
-            }
-        })
-        .await
-        .map_err(|e| Error::Other(e.to_string()))
-        .and_then(|r| r);
-        let (mut m, prep) = match built {
-            Ok(b) => b,
-            Err(e) => {
-                self.prep_failed(&tid, &e);
-                return Err(e);
-            }
-        };
-        m.transfer_id = tid;
-        // Better now than once it was accepted there.
-        if self.knows(&peer) {
-            let about = About::of(&m, Role::Sender, peer);
-            if let Err(e) = self.agree(about, &modules).await {
-                self.prep_failed(&tid, &e);
-                return Err(e);
-            }
-        }
-        let signed = match m.sign(&self.inner.identity) {
-            Ok(signed) => signed,
-            Err(e) => {
-                self.prep_failed(&tid, &e);
-                return Err(e);
-            }
-        };
-        let rec = TransferRecord {
-            id: tid,
-            role: Role::Sender,
-            peer,
-            status: Status::Offered,
-            paused_local: false,
-            paused_remote: false,
-            remote_pause: None,
-            sources: {
-                let st = self.inner.st.lock().unwrap();
-                st.preparing
-                    .get(&tid)
-                    .map(|p| p.sources.iter().map(|s| s.path.clone()).collect())
-                    .unwrap_or_default()
-            },
-            dest_dir: None,
-            accepted: vec![],
-            finished: vec![],
-            failed: Default::default(),
-            notify_pending: false,
-            removed: false,
-            created_at: pending.created_at,
-            updated_at: crate::store::now_secs(),
-            paused_reason: None,
-            rate_limit: None,
-            allow_metered: false,
-            priority: Default::default(),
-            modules,
-            made: Some(self.made(&tid)).filter(|d| d.exists()),
-        };
-        let store = self.inner.store.as_ref();
-        {
-            // Checked and saved under the lock: once cancelled or shut
-            // down, nothing of this send may reach the state folder.
-            let mut st = self.inner.st.lock().unwrap();
-            if self.is_shut_down()
-                || st
-                    .preparing
-                    .get(&tid)
-                    .is_none_or(|p| p.status != Status::Offered)
-            {
-                return Err(Error::Cancelled("cancelled while preparing".into()));
-            }
-            let saved = (|| -> Result<Transfer> {
-                store.save_manifest(&tid, &signed)?;
-                store.save_transfer(&rec)?;
-                let mut t = Transfer::new(rec, m, signed.clone());
-                match prep {
-                    Prepared::Fixed(hashes) => {
-                        for (i, h) in hashes.iter().enumerate() {
-                            store.save_hashes(&tid, i as u32, h)?;
-                        }
-                        t.hashes = hashes.into_iter().map(|h| Some(Arc::new(h))).collect();
-                    }
-                    Prepared::Cdc(maps) => {
-                        let mut layouts = Vec::with_capacity(maps.len());
-                        for (i, pairs) in maps.iter().enumerate() {
-                            store.save_chunk_map(&tid, i as u32, pairs)?;
-                            layouts.push(Some(Arc::new(pairs_to_layout(pairs).ok_or_else(
-                                || Error::Integrity("invalid CDC chunk map".into()),
-                            )?)));
-                        }
-                        t.chunk_maps = layouts;
-                    }
-                }
-                Ok(t)
-            })();
-            let mut t = match saved {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = store.delete_transfer(&tid);
-                    drop(st);
-                    self.prep_failed(&tid, &e);
-                    return Err(e);
-                }
-            };
-            st.preparing.remove(&tid);
-            // Held from the start on a metered network (see accept).
-            t.held = self.inner.policy.holding() && !t.rec.allow_metered;
-            let held = t.held.then(|| t.pause_why());
-            st.transfers.insert(tid, t);
-            st.send_peer(&peer, Msg::Offer { manifest: signed });
-            if let Some(why) = held {
-                st.send_pause(&peer, tid, why);
-            }
-            st.backoff.remove(&peer);
-            // The transfer is saved: no need to start over after a restart.
-            // Under the lock, so whoever sees it offered finds nothing left.
-            let _ = store.delete_pending_send(&tid);
-        }
-        self.emit_update(&tid);
-        Ok(())
-    }
-
-    /// Hashing stopped with `e`: say why, unless it was cancelled or we
-    /// are shutting down (then it starts over after the restart).
-    fn prep_failed(&self, id: &TransferId, e: &Error) {
-        let reason = {
-            let mut st = self.inner.st.lock().unwrap();
-            let Some(p) = st.preparing.get_mut(id) else {
-                return;
-            };
-            if p.status != Status::Offered || self.is_shut_down() {
-                return;
-            }
-            let i = p.progress.files_done.load(Ordering::Relaxed) as usize;
-            let name = p
-                .files
-                .get(i)
-                .map(|f| f.0.clone())
-                .unwrap_or_else(|| "a file".into());
-            let reason = match e {
-                Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
-                    format!("\"{name}\" was moved or deleted while it was being prepared, so nothing was sent. Send again once it's back.")
-                }
-                Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
-                    format!("FileShare isn't allowed to read \"{name}\", so nothing was sent.")
-                }
-                Error::Io(io) => {
-                    format!("\"{name}\" couldn't be read ({io}), so nothing was sent.")
-                }
-                e => format!("The files couldn't be prepared, so nothing was sent: {e}"),
-            };
-            p.status = Status::Failed {
-                reason: reason.clone(),
-            };
-            // Under the lock: whoever sees it failed finds nothing to resume.
-            let _ = self.inner.store.delete_pending_send(id);
-            let _ = std::fs::remove_dir_all(self.made(id));
-            reason
-        };
-        self.emit(Event::Warning {
-            id: Some(*id),
-            peer: None,
-            message: reason,
-        });
-        self.emit_update(id);
-    }
-
-    /// Stop a send that is still being prepared. False if `id` isn't one.
-    fn cancel_prep(&self, id: &TransferId) -> bool {
-        let mut st = self.inner.st.lock().unwrap();
-        let Some(p) = st.preparing.get_mut(id) else {
-            return false;
-        };
-        if p.status == Status::Offered {
-            p.progress.cancel.store(true, Ordering::Relaxed);
-            p.status = Status::Cancelled {
-                by_local: true,
-                reason: "Cancelled while its files were being prepared.".into(),
-            };
-            let _ = self.inner.store.delete_pending_send(id);
-            let _ = std::fs::remove_dir_all(self.made(id));
-        }
-        true
-    }
-
-    /// A send that failed while being prepared, taken out to run again.
-    fn take_failed_prep(&self, id: &TransferId) -> Option<PendingSend> {
-        let mut st = self.inner.st.lock().unwrap();
-        match st.preparing.get(id) {
-            Some(p) if matches!(p.status, Status::Failed { .. } | Status::Cancelled { .. }) => {
-                st.preparing.remove(id).map(|p| p.pending)
-            }
-            _ => None,
-        }
-    }
-
-    /// Sends that were still being prepared when we stopped start over.
-    fn resume_pending_sends(&self) {
-        let pending = match self.inner.store.load_pending_sends() {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!("cannot read sends to resume: {e}");
-                return;
-            }
-        };
-        for mut p in pending {
-            p.paths = p.paths.into_iter().map(fsio::relocated).collect();
-            {
-                let mut st = self.inner.st.lock().unwrap();
-                if st.transfers.contains_key(&p.id) {
-                    drop(st);
-                    let _ = self.inner.store.delete_pending_send(&p.id);
-                    continue;
-                }
-                // Listed (and cancellable) at once; the files are filled in
-                // when they have been found again.
-                st.preparing.insert(
-                    p.id,
-                    Prep {
-                        pending: p.clone(),
-                        files: Vec::new(),
-                        sources: Vec::new(),
-                        progress: Arc::default(),
-                        status: Status::Offered,
-                    },
-                );
-            }
-            let node = self.clone();
-            tokio::spawn(async move { node.run_send(p).await });
-        }
-    }
-
-    /// Accept an offer (optionally a subset, optionally into a chosen dir).
-    pub fn accept(&self, id: TransferId, opts: AcceptOptions) -> Result<()> {
-        self.accept_inner(id, opts)
-    }
-
-    fn accept_inner(&self, id: TransferId, opts: AcceptOptions) -> Result<()> {
-        let peer = {
-            let mut st = self.inner.st.lock().unwrap();
-            let default_dir = self.download_dir();
-            let peer_dir = st
-                .transfers
-                .get(&id)
-                .and_then(|t| st.peers.get(&t.rec.peer))
-                .and_then(|p| p.dest_dir.clone());
-            let t = st.transfers.get_mut(&id).ok_or_else(|| {
-                Error::NotFound(format!("transfer {id} (it may have been removed)"))
-            })?;
-            if t.rec.status != Status::AwaitingDecision {
-                return Err(Error::Other(
-                    "This offer was already answered (accepted, declined or withdrawn).".into(),
-                ));
-            }
-            let n = t.manifest.files.len() as u32;
-            let mut files: Vec<u32> = opts.files.unwrap_or_else(|| (0..n).collect());
-            files.retain(|f| *f < n);
-            files.sort_unstable();
-            files.dedup();
-            if files.is_empty() {
-                return Err(Error::Other("Pick at least one file to accept.".into()));
-            }
-            t.rec.dest_dir = Some(opts.dest_dir.or(peer_dir).unwrap_or(default_dir));
-            t.rec.accepted = files.clone();
-            t.rec.status = Status::Active;
-            t.init_receiver(self.inner.store.as_ref());
-            t.touch(self.inner.store.as_ref());
-            // Held from the start on a metered network, before anything is
-            // asked for; the tick would only catch it up to 500 ms later.
-            t.held = self.inner.policy.holding() && !t.rec.allow_metered;
-            let held = t.held.then(|| t.pause_why());
-            let peer = t.rec.peer;
-            st.send_peer(
-                &peer,
-                Msg::OfferReply {
-                    id,
-                    reply: OfferReply::Accept { files },
-                },
-            );
-            if let Some(why) = held {
-                st.send_pause(&peer, id, why);
-            }
-            peer
-        };
-        // Zero-length-only transfers may already be complete.
-        self.finish_ready(id);
-        // Data that arrived in a sealed mailbox box needs no network.
-        self.fill_from_sealed(&id);
-        self.emit_update(&id);
-        self.pump_peer(&peer);
-        Ok(())
-    }
-
-    // ---- Sealed (mailbox) transfers -------------------------------------
-
-    fn sealed_path(&self, id: &TransferId) -> PathBuf {
-        self.inner
-            .cfg
-            .state_dir
-            .join("sealed")
-            .join(format!("{id}.box"))
-    }
-
-    /// Seal an outgoing transfer (manifest plus all file data) to its
-    /// recipient, for delivery through an untrusted mailbox while the peer is
-    /// offline. Fails if the sealed box would exceed `max_bytes` or a source
-    /// changed since it was offered. The transfer stays `Offered`, so a
-    /// direct connection later still works; whichever path finishes first wins.
-    pub async fn seal_outgoing(&self, id: TransferId, max_bytes: usize) -> Result<Vec<u8>> {
-        let (peer, signed, sources, files, chunk, version) = {
-            let st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get(&id).ok_or_else(|| {
-                Error::NotFound(format!("transfer {id} (it may have been removed)"))
-            })?;
-            if t.rec.role != Role::Sender || t.rec.status != Status::Offered {
-                return Err(Error::Other(
-                    "Only offers still waiting for an answer can be left in the mailbox.".into(),
-                ));
-            }
-            if !t.rec.modules.is_empty() {
-                return Err(Error::Unsupported(format!(
-                    "{} changes this transfer on its way, which the mailbox has no way to do",
-                    t.rec.modules.join(", ")
-                )));
-            }
-            (
-                t.rec.peer,
-                t.signed.clone(),
-                t.rec.sources.clone(),
-                t.manifest.files.clone(),
-                t.manifest.chunk_size,
-                t.manifest.version,
-            )
-        };
-        let total: u64 = files.iter().map(|f| f.size).sum::<u64>()
-            + signed.bytes.len() as u64
-            + 256 * files.len() as u64;
-        if total + sealed::SEAL_OVERHEAD as u64 > max_bytes as u64 {
-            return Err(Error::Unsupported(format!(
-                "transfer too large for the mailbox ({total} > {max_bytes} bytes)"
-            )));
-        }
-        let payload = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let mut data = Vec::with_capacity(files.len());
-            for (f, path) in files.iter().zip(&sources) {
-                let bytes = std::fs::read(path)?;
-                if bytes.len() as u64 != f.size || !verify_sealed_file(version, chunk, f, &bytes) {
-                    return Err(Error::Integrity(format!(
-                        "source file {} changed after it was offered",
-                        path.display()
-                    )));
-                }
-                data.push(serde_bytes::ByteBuf::from(bytes));
-            }
-            Ok(postcard::to_stdvec(&SealedPayload {
-                manifest: signed,
-                files: data,
-            })?)
-        })
-        .await
-        .map_err(|e| Error::Other(e.to_string()))??;
-        let out = sealed::seal(&peer, &payload)?;
-        if out.len() > max_bytes {
-            return Err(Error::Unsupported(
-                "transfer too large for the mailbox".into(),
-            ));
-        }
-        Ok(out)
-    }
-
-    /// Import a sealed transfer fetched from a mailbox. It becomes a normal
-    /// incoming offer (consent rules apply; trusted peers auto-accept), and
-    /// on acceptance its files are written without any network. Returns
-    /// `None` if the transfer is already known (e.g. it arrived directly).
-    pub fn import_sealed(&self, boxed: &[u8]) -> Result<Option<TransferId>> {
-        let plain = sealed::open(&self.inner.identity, boxed)?;
-        let p: SealedPayload = postcard::from_bytes(&plain)?;
-        let m = p.manifest.verify()?;
-        let me = self.peer_id();
-        if m.recipient != Some(me) {
-            return Err(Error::Auth(
-                "sealed transfer is addressed to another device".into(),
-            ));
-        }
-        if p.files.len() != m.files.len() {
-            return Err(Error::malformed("sealed transfer file count mismatch"));
-        }
-        for (i, (f, data)) in m.files.iter().zip(&p.files).enumerate() {
-            if data.len() as u64 != f.size || !verify_sealed_file(m.version, m.chunk_size, f, data)
-            {
-                return Err(Error::Integrity(format!(
-                    "sealed file {i} does not match its manifest"
-                )));
-            }
-        }
-        let id = m.transfer_id;
-        let sender = m.sender;
-        let mut st = self.inner.st.lock().unwrap();
-        if st.transfers.contains_key(&id) {
-            return Ok(None);
-        }
-        if st.peers.get(&sender).is_some_and(|p| p.blocked) {
-            return Err(Error::Auth("sealed transfer from a blocked device".into()));
-        }
-        if !self.make_room(&mut st, &sender, p.manifest.bytes.len()) {
-            return Err(Error::protocol("too many pending offers from this peer"));
-        }
-        let path = self.sealed_path(&id);
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        crate::store::write_atomic(&path, boxed)?;
-        let store = self.inner.store.as_ref();
-        for (i, data) in p.files.iter().enumerate() {
-            if m.version == PROTOCOL_VERSION_CDC {
-                let pairs: Vec<(u32, Hash)> = cdc::chunk_bytes(
-                    data,
-                    cdc::CDC_MIN_SIZE as usize,
-                    cdc::CDC_AVG_SIZE as usize,
-                    cdc::CDC_MAX_SIZE as usize,
-                )
-                .into_iter()
-                .map(|c| (c.len, c.hash))
-                .collect();
-                store.save_chunk_map(&id, i as u32, &pairs)?;
-            } else {
-                let hashes: Vec<Hash> = data
-                    .chunks(m.chunk_size as usize)
-                    .map(manifest::chunk_hash)
-                    .collect();
-                store.save_hashes(&id, i as u32, &hashes)?;
-            }
-        }
-        let now = crate::store::now_secs();
-        let rec = TransferRecord {
-            id,
-            role: Role::Receiver,
-            peer: sender,
-            status: Status::AwaitingDecision,
-            paused_local: false,
-            paused_remote: false,
-            remote_pause: None,
-            sources: vec![],
-            dest_dir: None,
-            accepted: vec![],
-            finished: vec![None; m.files.len()],
-            failed: Default::default(),
-            notify_pending: false,
-            removed: false,
-            created_at: now,
-            updated_at: now,
-            paused_reason: None,
-            rate_limit: None,
-            allow_metered: false,
-            priority: Default::default(),
-            modules: Vec::new(),
-            made: None,
-        };
-        store.save_manifest(&id, &p.manifest)?;
-        store.save_transfer(&rec)?;
-        st.transfers.insert(id, Transfer::new(rec, m, p.manifest));
-        st.remember(sender).last_seen = now;
-        let peer_entry = st.peers.get(&sender).cloned();
-        let auto = peer_entry
-            .as_ref()
-            .is_some_and(|p| p.auto_accept && p.verified);
-        let summary = self.summary_locked(&st, &id);
-        drop(st);
-        if auto {
-            let dest = peer_entry.and_then(|p| p.dest_dir);
-            self.accept_inner(
-                id,
-                AcceptOptions {
-                    files: None,
-                    dest_dir: dest,
-                },
-            )?;
-        } else if let Some(s) = summary {
-            self.emit(Event::OfferReceived { transfer: s });
-        }
-        Ok(Some(id))
-    }
-
-    /// Write the accepted files of a sealed transfer from its stored box.
-    fn fill_from_sealed(&self, id: &TransferId) {
-        let path = self.sealed_path(id);
-        let Ok(boxed) = std::fs::read(&path) else {
-            return;
-        };
-        let payload = sealed::open(&self.inner.identity, &boxed)
-            .and_then(|plain| Ok(postcard::from_bytes::<SealedPayload>(&plain)?));
-        let p = match payload {
-            Ok(p) => p,
-            Err(e) => {
-                self.fail(id, format!("stored sealed transfer unreadable: {e}"));
-                return;
-            }
-        };
-        let (mut files_done, mut completed, mut error) = (Vec::new(), false, None);
-        {
-            let mut st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get_mut(id) else {
-                return;
-            };
-            if t.rec.role != Role::Receiver || t.rec.status != Status::Active {
-                return;
-            }
-            let store = self.inner.store.as_ref();
-            'files: for f in t.rec.accepted.clone() {
-                let Some(data) = p.files.get(f as usize) else {
-                    continue;
-                };
-                let spans: Vec<(u64, u32)> = if t.is_cdc() {
-                    cdc::chunk_bytes(
-                        data,
-                        cdc::CDC_MIN_SIZE as usize,
-                        cdc::CDC_AVG_SIZE as usize,
-                        cdc::CDC_MAX_SIZE as usize,
-                    )
-                    .into_iter()
-                    .map(|c| (c.offset, c.len))
-                    .collect()
-                } else {
-                    let cs = t.manifest.chunk_size as usize;
-                    data.chunks(cs)
-                        .enumerate()
-                        .map(|(idx, s)| ((idx * cs) as u64, s.len() as u32))
-                        .collect()
-                };
-                for (index, (off, len)) in spans.into_iter().enumerate() {
-                    let chunk = &data[off as usize..off as usize + len as usize];
-                    match t.on_chunk(f, index as u64, chunk, &self.inner.cfg, store) {
-                        Ok(out) => {
-                            files_done.extend(out.files_completed);
-                            completed |= out.transfer_completed;
-                        }
-                        Err(e) => {
-                            error = Some(e.to_string());
-                            break 'files;
-                        }
-                    }
-                }
-            }
-            t.maybe_flush(true, store);
-        }
-        for (index, path) in files_done {
-            self.emit(Event::FileCompleted {
-                id: *id,
-                index,
-                path,
-            });
-        }
-        if let Some(e) = error {
-            self.fail(id, e);
-            return;
-        }
-        if completed {
-            let _ = std::fs::remove_file(&path);
-            self.inner.st.lock().unwrap().tell_end(id);
-            self.received(id);
-        }
-    }
-
-    /// Finish what needs nothing more from the sender: files without content,
-    /// and what a crash cut short after the last of it came.
-    fn finish_ready(&self, id: TransferId) {
-        let mut st = self.inner.st.lock().unwrap();
-        let Some(t) = st.transfers.get_mut(&id) else {
-            return;
-        };
-        let out = t.finish_ready_files(self.inner.store.as_ref());
-        drop(st);
-        self.apply_outcome(id, out);
-    }
-
-    pub fn reject(&self, id: TransferId, reason: impl Into<String>) -> Result<()> {
-        let reason = reason.into();
-        {
-            let mut st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get_mut(&id).ok_or_else(|| {
-                Error::NotFound(format!("transfer {id} (it may have been removed)"))
-            })?;
-            if t.rec.status != Status::AwaitingDecision {
-                return Err(Error::Other(
-                    "This offer was already answered (accepted, declined or withdrawn).".into(),
-                ));
-            }
-            t.rec.status = Status::Rejected { reason };
-            t.rec.notify_pending = true;
-            t.touch(self.inner.store.as_ref());
-            let _ = std::fs::remove_file(self.sealed_path(&id));
-            st.tell_end(&id);
-        }
-        self.emit_update(&id);
-        Ok(())
-    }
-
-    pub fn pause(&self, id: TransferId) -> Result<()> {
-        self.set_paused(id, true)
-    }
-
-    pub fn resume(&self, id: TransferId) -> Result<()> {
-        self.set_paused(id, false)
-    }
-
-    fn set_paused(&self, id: TransferId, paused: bool) -> Result<()> {
-        let peer = {
-            let mut st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get_mut(&id).ok_or_else(|| {
-                Error::NotFound(format!("transfer {id} (it may have been removed)"))
-            })?;
-            if t.rec.status.is_terminal() {
-                return Err(Error::Other("This transfer has already finished.".into()));
-            }
-            let was = t.local_paused();
-            t.rec.paused_local = paused;
-            t.rec.paused_reason = None;
-            t.pause_reassert = Some(Instant::now() + self.inner.cfg.keepalive);
-            t.inflight.clear();
-            t.maybe_flush(true, self.inner.store.as_ref());
-            t.touch(self.inner.store.as_ref());
-            let peer = t.rec.peer;
-            let now_paused = t.local_paused();
-            if now_paused != was || paused {
-                let why = t.pause_why();
-                st.send_pause(&peer, id, why);
-            }
-            if !paused {
-                st.backoff.remove(&peer);
-            }
-            peer
-        };
-        self.emit_update(&id);
-        self.pump_peer(&peer);
-        Ok(())
-    }
-
-    /// Pause on our side and tell the user why (shown until resumed).
-    fn pause_with_reason(&self, id: TransferId, reason: String) {
-        let paused = {
-            let mut st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get_mut(&id) else {
-                return;
-            };
-            if t.rec.status.is_terminal() {
-                return;
-            }
-            let was = t.local_paused();
-            t.rec.paused_local = true;
-            t.rec.paused_reason = Some(reason.clone());
-            t.pause_reassert = Some(Instant::now() + self.inner.cfg.keepalive);
-            t.inflight.clear();
-            t.maybe_flush(true, self.inner.store.as_ref());
-            t.touch(self.inner.store.as_ref());
-            let peer = t.rec.peer;
-            let why = t.pause_why();
-            st.send_pause(&peer, id, why);
-            !was
-        };
-        if paused {
-            self.emit(Event::Warning {
-                id: Some(id),
-                peer: None,
-                message: reason,
-            });
-        }
-        self.emit_update(&id);
     }
 
     // -- Speed limits, metered networks, priorities ----------------------
@@ -4109,71 +3410,10 @@ impl Node {
     }
 
     /// Limits for one device; see [`PeerEntry::limits`].
-    pub fn set_peer_rate_limits(&self, peer: PeerId, limits: RateLimits) {
-        self.set_peer(peer, |e| e.limits = limits);
+    pub fn set_peer_rate_limits(&self, peer: PeerId, limits: RateLimits) -> Result<()> {
+        let saved = self.set_peer(peer, |e| e.limits = limits);
         self.pump_peer(&peer);
-    }
-
-    /// One transfer's own limit (upload if we send, download if we receive).
-    pub fn set_transfer_rate_limit(&self, id: TransferId, limit: Option<u64>) -> Result<()> {
-        let peer = {
-            let mut st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get_mut(&id).ok_or_else(|| {
-                Error::NotFound(format!("transfer {id} (it may have been removed)"))
-            })?;
-            t.rec.rate_limit = limit.filter(|&l| l > 0);
-            t.touch(self.inner.store.as_ref());
-            t.rec.peer
-        };
-        self.emit_update(&id);
-        self.pump_peer(&peer);
-        Ok(())
-    }
-
-    /// Download order of files, like a torrent client: higher priority
-    /// files are fetched first (each finishes, and can be opened, before
-    /// lower ones), and `Skip` ones not at all. Only the receiver decides.
-    pub fn set_file_priority(
-        &self,
-        id: TransferId,
-        files: &[u32],
-        priority: FilePriority,
-    ) -> Result<()> {
-        let (peer, out) = {
-            let mut st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get_mut(&id).ok_or_else(|| {
-                Error::NotFound(format!("transfer {id} (it may have been removed)"))
-            })?;
-            if t.rec.role != Role::Receiver {
-                return Err(Error::Other(
-                    "Only the receiving side can choose the order of files.".into(),
-                ));
-            }
-            if t.rec.status.is_terminal() {
-                return Err(Error::Other("This transfer has already finished.".into()));
-            }
-            for &f in files {
-                if f as usize >= t.manifest.files.len() {
-                    return Err(Error::NotFound(format!("file {f}")));
-                }
-                if priority == FilePriority::Normal {
-                    t.rec.priority.remove(&f);
-                } else {
-                    t.rec.priority.insert(f, priority);
-                }
-            }
-            // Skipped files no longer hold the transfer open.
-            let mut out = ChunkOutcome::default();
-            if t.rec.status == Status::Active {
-                out.transfer_completed = t.settle() == Some(true);
-            }
-            t.touch(self.inner.store.as_ref());
-            (t.rec.peer, out)
-        };
-        self.apply_outcome(id, out);
-        self.emit_update(&id);
-        self.pump_peer(&peer);
-        Ok(())
+        saved
     }
 
     /// Tell the node whether the current network is metered (mobile data,
@@ -4198,62 +3438,9 @@ impl Node {
         self.inner.policy.pause_on_metered()
     }
 
-    /// Let one transfer use a metered network anyway (or stop letting it).
-    pub fn set_allow_metered(&self, id: TransferId, allow: bool) -> Result<()> {
-        {
-            let mut st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get_mut(&id).ok_or_else(|| {
-                Error::NotFound(format!("transfer {id} (it may have been removed)"))
-            })?;
-            t.rec.allow_metered = allow;
-            t.touch(self.inner.store.as_ref());
-        }
-        self.update_holds();
-        self.emit_update(&id);
-        Ok(())
-    }
-
-    /// Hold or release transfers for the metered-network rule. The peer
-    /// sees an ordinary pause, so it stops sending (or asking) too.
-    fn update_holds(&self) {
-        let holding = self.inner.policy.holding();
-        let now = Instant::now();
-        let mut changed = Vec::new();
-        {
-            let mut st = self.inner.st.lock().unwrap();
-            let st = &mut *st;
-            let mut msgs = Vec::new();
-            for t in st.transfers.values_mut() {
-                let hold = holding && !t.rec.allow_metered && !t.rec.status.is_terminal();
-                if hold == t.held {
-                    continue;
-                }
-                let was = t.local_paused();
-                t.held = hold;
-                if t.local_paused() != was {
-                    t.inflight.clear();
-                    t.pause_reassert = Some(now + self.inner.cfg.keepalive);
-                    if hold {
-                        t.maybe_flush(true, self.inner.store.as_ref());
-                    }
-                }
-                // Sent even when a user pause already holds it: the
-                // reason shown on the other side may change.
-                msgs.push((t.rec.peer, t.rec.id, t.pause_why()));
-                changed.push((t.rec.id, t.rec.peer));
-            }
-            for (peer, id, why) in msgs {
-                st.send_pause(&peer, id, why);
-            }
-        }
-        for (id, peer) in changed {
-            self.emit_update(&id);
-            self.pump_peer(&peer);
-        }
-    }
-
-    /// How long to wait before sending `n` more bytes of `id` to `peer`.
-    fn upload_wait(&self, peer: PeerId, id: &TransferId, n: u64) -> Duration {
+    /// How long to wait before sending `n` more bytes of `id` to `peer`, or that
+    /// many fewer than was said before.
+    fn upload_wait(&self, peer: PeerId, id: &TransferId, n: i64) -> Duration {
         let limit = self.inner.policy.limits().upload;
         let now = Instant::now();
         let mut st = self.inner.st.lock().unwrap();
@@ -4278,466 +3465,52 @@ impl Node {
         }
         wait
     }
+}
 
-    /// After a restart, re-read the chunks each unfinished download already
-    /// has and check them against their hashes, in the background. A
-    /// staging file damaged while we were away (power cut on a disk that
-    /// ignores flushes, edited by hand ...) then costs only its bad chunks,
-    /// and never ends up in a finished file.
-    fn recheck(&self) -> impl Future<Output = ()> + Send + 'static {
-        type Job = (
-            TransferId,
-            u32,
-            PathBuf,
-            Vec<(u64, u64, u32, Hash)>,
-            Arc<manifest::HashProgress>,
-        );
-        let mut open = Vec::new();
-        let jobs: Vec<Job> = {
-            let mut st = self.inner.st.lock().unwrap();
-            let mut jobs = Vec::new();
-            for t in st.transfers.values_mut() {
-                if t.rec.role == Role::Receiver && t.rec.status == Status::Active {
-                    open.push(t.rec.id);
-                }
-                let progress = Arc::new(manifest::HashProgress::default());
-                let mut todo = Vec::new();
-                let mut nothing = Vec::new();
-                let mut files: Vec<u32> = t.checking.iter().copied().collect();
-                files.sort_unstable();
-                for f in files {
-                    let fi = f as usize;
-                    let (Some(Some(rf)), Some(path)) = (t.files.get(fi), t.part_path(f)) else {
-                        nothing.push(f);
-                        continue;
-                    };
-                    let Some(hashes) = rf.hashes.as_ref() else {
-                        nothing.push(f);
-                        continue;
-                    };
-                    let chunks: Vec<_> = rf
-                        .bitmap
-                        .ones()
-                        .filter_map(|i| {
-                            t.chunk_span(fi, i)
-                                .map(|(off, len)| (i, off, len, hashes[i as usize]))
-                        })
-                        .collect();
-                    todo.push((t.rec.id, f, path, chunks, progress.clone()));
-                }
-                // Nothing to read for these: don't hold them back.
-                for f in nothing {
-                    t.checking.remove(&f);
-                }
-                if !todo.is_empty() {
-                    let bytes = todo
-                        .iter()
-                        .flat_map(|j| j.3.iter())
-                        .map(|c| c.2 as u64)
-                        .sum();
-                    t.check_progress = Some((progress, bytes, todo.len() as u32));
-                }
-                jobs.extend(todo);
-            }
-            jobs
-        };
-        let node = self.clone();
-        async move {
-            for &id in &open {
-                node.finish_ready(id);
-            }
-            for (id, f, path, chunks, progress) in jobs {
-                if node.is_shut_down() {
-                    return;
-                }
-                let p = progress.clone();
-                let bad = tokio::task::spawn_blocking(move || {
-                    let Ok(file) = File::open(&path) else {
-                        return chunks.iter().map(|c| c.0).collect();
-                    };
-                    let mut buf = Vec::new();
-                    chunks
-                        .iter()
-                        .filter(|&&(_, off, len, hash)| {
-                            buf.resize(len as usize, 0);
-                            let bad = fsio::read_at(&file, &mut buf, off).is_err()
-                                || manifest::chunk_hash(&buf) != hash;
-                            p.bytes.fetch_add(len as u64, Ordering::Relaxed);
-                            meter().add(Io::DiskRead, len as usize);
-                            bad
-                        })
-                        .map(|c| c.0)
-                        .collect::<Vec<u64>>()
-                })
-                .await
-                .unwrap_or_default();
-                progress.files_done.fetch_add(1, Ordering::Relaxed);
-                node.finish_recheck(id, f, bad);
-            }
-            for id in &open {
-                node.fill_from_sealed(id);
-            }
-        }
-    }
+/// What's to be done about a transfer as time goes by.
+enum Step {
+    /// Sender: find out what's in it.
+    Lists,
+    /// Say how far that is.
+    Shows,
+    /// See whether a module works by now.
+    Agrees,
+    LooksForHeld,
+    /// Say once more what there is for them.
+    Offers,
+    /// Receiver: all of its list came.
+    IsListed,
+    Looks,
+    Keeps,
+}
 
-    fn finish_recheck(&self, id: TransferId, f: u32, bad: Vec<u64>) {
-        let (peer, out, name) = {
-            let mut st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get_mut(&id) else {
-                return;
-            };
-            t.checking.remove(&f);
-            if t.checking.is_empty() {
-                t.check_progress = None;
-            }
-            let name = t
-                .manifest
-                .files
-                .get(f as usize)
-                .map(|e| e.path.clone())
-                .unwrap_or_default();
-            if !bad.is_empty() {
-                if let Some(Some(rf)) = t.files.get_mut(f as usize) {
-                    for &i in &bad {
-                        rf.bitmap.clear(i);
-                    }
-                    let _ = self.inner.store.save_bitmap(&id, f, &rf.bitmap);
-                }
-                t.have_at
-                    .retain(|_, at| !(at.0 == f && bad.contains(&at.1)));
-            }
-            let out = if t.rec.status == Status::Active {
-                t.finish_ready_files(self.inner.store.as_ref())
-            } else {
-                ChunkOutcome::default()
-            };
-            (t.rec.peer, out, name)
-        };
-        if !bad.is_empty() {
-            let n = bad.len();
-            self.emit(Event::Warning {
-                id: Some(id),
-                peer: None,
-                message: format!(
-                    "{n} piece{} of \"{name}\" didn't match after the restart (damaged on disk) and will be downloaded again.",
-                    if n == 1 { "" } else { "s" }
-                ),
-            });
-        }
-        self.apply_outcome(id, out);
-        self.emit_update(&id);
-        self.pump_peer(&peer);
-    }
-
-    pub fn cancel(&self, id: TransferId, reason: impl Into<String>) -> Result<()> {
-        let reason = reason.into();
-        if self.cancel_prep(&id) {
-            self.emit_update(&id);
-            return Ok(());
-        }
-        {
-            let mut st = self.inner.st.lock().unwrap();
-            let keep = self.inner.cfg.keep_partial_on_cancel;
-            let t = st.transfers.get_mut(&id).ok_or_else(|| {
-                Error::NotFound(format!("transfer {id} (it may have been removed)"))
-            })?;
-            if t.rec.status.is_terminal() {
-                return Ok(());
-            }
-            t.cancel(reason, keep, self.inner.store.as_ref());
-            let _ = std::fs::remove_file(self.sealed_path(&id));
-            st.tell_end(&id);
-        }
-        self.emit_update(&id);
-        Ok(())
-    }
-
-    /// Forget a finished transfer (keeps received files). If the peer doesn't
-    /// know yet how it ended, it's only out of sight until it does.
-    pub fn remove(&self, id: TransferId) -> Result<()> {
-        let mut st = self.inner.st.lock().unwrap();
-        if let Some(p) = st.preparing.get(&id) {
-            if !p.status.is_terminal() {
-                return Err(Error::Other(
-                    "Its files are still being prepared: cancel it first, then remove it.".into(),
-                ));
-            }
-            st.preparing.remove(&id);
-            let _ = std::fs::remove_dir_all(self.made(&id));
-            self.emit(Event::TransferRemoved { id });
-            return Ok(());
-        }
-        let t = st.transfers.get_mut(&id).filter(|t| !t.rec.removed);
-        let t =
-            t.ok_or_else(|| Error::NotFound(format!("transfer {id} (it may have been removed)")))?;
-        if !t.rec.status.is_terminal() {
-            return Err(Error::Other(
-                "This transfer is still going: cancel it first, then remove it.".into(),
-            ));
-        }
-        t.rec.removed = true;
-        if matches!(t.rec.status, Status::Failed { .. }) {
-            // The peer holds it for a retry, which won't come now.
-            let keep = self.inner.cfg.keep_partial_on_cancel;
-            t.cancel("removed".into(), keep, self.inner.store.as_ref());
-            st.tell_end(&id);
-        } else if t.rec.notify_pending {
-            self.inner.store.save_transfer(&t.rec)?;
-        } else {
-            self.forget(&mut st, &id)?;
-        }
-        self.emit(Event::TransferRemoved { id });
-        Ok(())
-    }
-
-    fn fail(&self, id: &TransferId, reason: String) {
-        {
-            let mut st = self.inner.st.lock().unwrap();
-            let Some(t) = st.transfers.get_mut(id) else {
-                return;
-            };
-            if t.rec.status.is_terminal() {
-                return;
-            }
-            t.rec.status = Status::Failed {
-                reason: reason.clone(),
-            };
-            t.maybe_flush(true, self.inner.store.as_ref());
-            t.touch(self.inner.store.as_ref());
-            // Hold it on the other side until it is retried here.
-            let peer = t.rec.peer;
-            st.send_pause(&peer, *id, Some(PauseWhy::Failed));
-        }
-        self.emit(Event::Warning {
-            id: Some(*id),
-            peer: None,
-            message: reason,
-        });
-        self.emit_update(id);
-    }
-
-    /// Restart a failed transfer (e.g. after the user restored a source
-    /// file or after a hash-list mismatch). Progress is kept.
-    pub fn retry(&self, id: TransferId) -> Result<()> {
-        if let Some(pending) = self.take_failed_prep(&id) {
-            let node = self.clone();
-            tokio::spawn(async move { node.run_send(pending).await });
-            return Ok(());
-        }
-        let peer = {
-            let mut st = self.inner.st.lock().unwrap();
-            let t = st.transfers.get_mut(&id).ok_or_else(|| {
-                Error::NotFound(format!("transfer {id} (it may have been removed)"))
-            })?;
-            if !matches!(t.rec.status, Status::Failed { .. }) {
-                return Err(Error::Other(
-                    "Only transfers that failed can be retried.".into(),
-                ));
-            }
-            t.retry();
-            t.touch(self.inner.store.as_ref());
-            let (peer, why) = (t.rec.peer, t.pause_why());
-            // Release the hold the failure put on the other side, unless
-            // there's another.
-            st.send_pause(&peer, id, why);
-            peer
-        };
-        self.emit_update(&id);
-        self.pump_peer(&peer);
-        Ok(())
-    }
-
-    // ----- queries ---------------------------------------------------------
-
-    pub fn transfers(&self) -> Vec<TransferSummary> {
-        let st = self.inner.st.lock().unwrap();
-        let mut v: Vec<_> = st
-            .transfers
-            .keys()
-            .chain(st.preparing.keys())
-            .filter_map(|id| self.summary_locked(&st, id))
-            .collect();
-        v.sort_by_key(|s| std::cmp::Reverse(s.created_at));
-        v
-    }
-
-    pub fn transfer(&self, id: &TransferId) -> Option<TransferSummary> {
-        let st = self.inner.st.lock().unwrap();
-        self.summary_locked(&st, id)
-    }
-
-    fn progress(&self, id: &TransferId) -> Option<(u64, u64)> {
-        let st = self.inner.st.lock().unwrap();
-        st.transfers
-            .get(id)
-            .map(|t| (t.bytes_done(), t.bytes_total()))
-    }
-
-    fn emit_update(&self, id: &TransferId) {
-        if let Some(s) = self.transfer(id) {
-            self.emit(Event::TransferUpdated { transfer: s });
-        }
-    }
-
-    fn summary_locked(&self, st: &State, id: &TransferId) -> Option<TransferSummary> {
-        let Some(t) = st.transfers.get(id) else {
-            return st.preparing.get(id).map(|p| self.prep_summary(st, id, p));
-        };
-        if t.rec.removed {
+impl Transfer {
+    fn next_step(&self, now: Instant) -> Option<Step> {
+        let waits = self.rec.deal.mine.waits;
+        let has = |some: &[Waits]| some.iter().any(|w| waits.has(*w));
+        let due = self.look_at.is_none_or(|at| at <= now) && !waits.has(Waits::PAUSED);
+        if !self.is_open() {
             return None;
         }
-        let peer = st.peers.get(&t.rec.peer);
-        let dest = t
-            .rec
-            .dest_dir
-            .clone()
-            .or_else(|| peer.and_then(|p| p.dest_dir.clone()))
-            .unwrap_or_else(|| self.download_dir());
-        let files = t
-            .manifest
-            .files
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let accepted = t.rec.wants(i as u32)
-                    || t.rec.status == Status::AwaitingDecision
-                    || t.rec.status == Status::Offered;
-                FileSummary {
-                    index: i as u32,
-                    path: f.path.clone(),
-                    size: f.size,
-                    root: data_encoding::HEXLOWER.encode(&f.root),
-                    mime: f.mime.clone(),
-                    accepted,
-                    bytes_done: t.file_bytes_done(i),
-                    destination: if t.rec.role == Role::Receiver {
-                        t.rec
-                            .finished
-                            .get(i)
-                            .cloned()
-                            .flatten()
-                            .or_else(|| manifest::safe_join(&dest, &f.path).ok())
-                    } else {
-                        t.rec.sources.get(i).cloned()
-                    },
-                    complete: t.file_complete(i),
-                    failed: t.rec.failed.get(&(i as u32)).cloned(),
-                    priority: t.priority(i as u32),
-                }
-            })
-            .collect();
-        Some(TransferSummary {
-            id: *id,
-            role: t.rec.role,
-            peer: t.rec.peer,
-            peer_name: peer.and_then(|p| p.name.clone()),
-            peer_fingerprint: t.rec.peer.fingerprint(),
-            peer_verified: peer.is_some_and(|p| p.verified),
-            sas: PeerId::sas(&self.peer_id(), &t.rec.peer),
-            status: t.rec.status.clone(),
-            paused_local: t.rec.paused_local,
-            paused_remote: t.rec.paused_remote,
-            remote_pause: if t.rec.paused_remote {
-                t.rec.remote_pause
-            } else {
-                None
-            },
-            message: t.manifest.message.as_deref().map(manifest::shown_text),
-            files,
-            bytes_total: t.bytes_total(),
-            bytes_done: t.bytes_done(),
-            dest_dir: (t.rec.role == Role::Receiver).then_some(dest),
-            paths: st
-                .sessions(&t.rec.peer)
-                .iter()
-                .map(|s| s.info.clone())
-                .collect(),
-            created_at: t.rec.created_at,
-            paused_reason: t.rec.paused_reason.clone(),
-            waiting_for_unmetered: t.held,
-            allow_metered: t.rec.allow_metered,
-            rate_limit: t.rec.rate_limit,
-            checking: !t.checking.is_empty(),
-            checking_progress: t
-                .check_progress
-                .as_ref()
-                .filter(|_| !t.checking.is_empty())
-                .map(|(p, bytes, files)| Hashing {
-                    bytes_done: p.bytes.load(Ordering::Relaxed).min(*bytes),
-                    bytes_total: *bytes,
-                    files_done: p.files_done.load(Ordering::Relaxed).min(*files),
-                    files_total: *files,
-                    current: t
-                        .checking
-                        .iter()
-                        .min()
-                        .and_then(|&f| t.manifest.files.get(f as usize))
-                        .map(|e| e.path.clone()),
-                }),
-            preparing: None,
-        })
-    }
-
-    /// A send still being prepared (or that stopped while it was).
-    fn prep_summary(&self, st: &State, id: &TransferId, p: &Prep) -> TransferSummary {
-        let peer_id = p.pending.peer;
-        let peer = st.peers.get(&peer_id);
-        let running = p.status == Status::Offered;
-        let bytes_total: u64 = p.files.iter().map(|f| f.2).sum();
-        let files_done = p
-            .progress
-            .files_done
-            .load(Ordering::Relaxed)
-            .min(p.files.len() as u32);
-        TransferSummary {
-            id: *id,
-            role: Role::Sender,
-            peer: peer_id,
-            peer_name: peer.and_then(|p| p.name.clone()),
-            peer_fingerprint: peer_id.fingerprint(),
-            peer_verified: peer.is_some_and(|p| p.verified),
-            sas: PeerId::sas(&self.peer_id(), &peer_id),
-            status: p.status.clone(),
-            paused_local: false,
-            paused_remote: false,
-            remote_pause: None,
-            message: p.pending.message.clone(),
-            files: p
-                .files
-                .iter()
-                .enumerate()
-                .map(|(i, (name, path, size))| FileSummary {
-                    index: i as u32,
-                    path: name.clone(),
-                    size: *size,
-                    root: String::new(),
-                    mime: None,
-                    accepted: true,
-                    bytes_done: 0,
-                    destination: Some(path.clone()),
-                    complete: false,
-                    failed: None,
-                    priority: FilePriority::Normal,
-                })
-                .collect(),
-            bytes_total,
-            bytes_done: 0,
-            dest_dir: None,
-            paths: Vec::new(),
-            created_at: p.pending.created_at,
-            paused_reason: None,
-            waiting_for_unmetered: false,
-            allow_metered: false,
-            rate_limit: None,
-            checking: false,
-            checking_progress: None,
-            preparing: running.then(|| Hashing {
-                bytes_done: p.progress.bytes.load(Ordering::Relaxed).min(bytes_total),
-                bytes_total,
-                files_done,
-                files_total: p.files.len() as u32,
-                current: p.files.get(files_done as usize).map(|f| f.0.clone()),
-            }),
+        if self.sends() {
+            return match self.rec.listed {
+                false if self.looking => Some(Step::Shows),
+                false => due.then_some(Step::Lists),
+                true if !due || self.looking => None,
+                true if waits.has(Waits::MODULE) => Some(Step::Agrees),
+                true if !self.give.held.is_empty() => Some(Step::LooksForHeld),
+                true => self.is_unheard().then_some(Step::Offers),
+            };
+        }
+        if self.looking {
+            return None;
+        }
+        let wrong = has(&[Waits::PLACE, Waits::FULL, Waits::MODULE]);
+        let looks = self.folder != Folder::There || wrong;
+        match () {
+            () if !self.rec.listed && self.is_listed() => Some(Step::IsListed),
+            () if self.takes() && looks && due => Some(Step::Looks),
+            () => self.is_due().then_some(Step::Keeps),
         }
     }
 }
@@ -4759,21 +3532,37 @@ async fn next_message(
     }
 }
 
-/// A chunk asked for: of which session, and when to ask again.
-struct InFlight {
-    at: Instant,
-    until: Instant,
-    sess: u64,
-    len: u64,
+/// `ch` once they said something on it, or an error if they don't.
+async fn first_word(mut ch: SecureChannel, within: Duration) -> Result<SecureChannel> {
+    struct Said(Option<Vec<u8>>, Box<dyn crypto::FrameReceiver>);
+    #[async_trait::async_trait]
+    impl crypto::FrameReceiver for Said {
+        async fn recv(&mut self) -> Result<Vec<u8>> {
+            match self.0.take() {
+                Some(first) => Ok(first),
+                None => self.1.recv().await,
+            }
+        }
+    }
+    let first = next_message(ch.rx.as_mut(), &ch.received, within).await;
+    ch.rx = Box::new(Said(Some(first.ok_or(Error::Timeout)??), ch.rx));
+    Ok(ch)
 }
 
 /// How much of what a peer asked for may wait to be sent before we stop
-/// listening to it. More than a device asks for at once (see [`MAX_ASKED`]),
+/// listening to it. Far more than a device asks for at once for one transfer,
 /// or two that ask each other for a lot would both stop.
 const MAX_DUE: usize = 4 << 20;
-/// How much of hashes to ask a peer for at once, give or take a message.
-const MAX_ASKED: usize = 2 << 20;
-
+/// How many files of each transfer are in events and lists. With all of them, one
+/// of many files would take megabytes each time.
+pub(crate) const FIRST_FILES: usize = 100;
+/// How many pieces are on their way for one transfer at most, however small.
+const MAX_INFLIGHT: usize = 512;
+/// Transfers that something is read of side by side for one connection. One that
+/// takes longer isn't counted, but for so many.
+const SERVES: usize = 4;
+const SERVES_SLOW: usize = 32;
+const SLOW: Duration = Duration::from_millis(100);
 /// Where the messages of a session wait to be sent, in order.
 #[derive(Clone)]
 struct Ctl {
@@ -4805,16 +3594,7 @@ impl Ctl {
     /// Say something only because the peer said something. It could go on
     /// without ever reading that.
     fn reply(&self, m: Msg) {
-        let size = 64
-            + match &m {
-                Msg::Hashes { hashes, .. } => size_of_val(&hashes[..]),
-                Msg::ChunkMap { chunks, .. } => size_of_val(&chunks[..]),
-                Msg::OfferReply {
-                    reply: OfferReply::Accept { files },
-                    ..
-                } => size_of_val(&files[..]),
-                _ => 0,
-            };
+        let size = m.size();
         self.due.send_modify(|due| *due += size);
         let _ = self.queue.send((m, Some(Due(self.due.clone(), size))));
     }
@@ -4832,30 +3612,30 @@ impl Ctl {
     }
 }
 
+#[derive(Clone)]
 struct SessCtx {
     peer: PeerId,
     sid: u64,
     ctl: Ctl,
-    serve: mpsc::UnboundedSender<ServeReq>,
-    queued: Queued,
-    /// What the peer said it supports in its Hello (FEAT_* bits).
+    asked: Arc<Asked>,
+    /// What its Hello says it can do.
     feats: Arc<Feats>,
     probe_ack: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
 struct Feats {
-    bits: AtomicU8,
-    /// Its modules that change chunks, and what each says.
+    /// It came.
+    hello: AtomicBool,
+    /// It was of a version that speaks another protocol.
+    apart: AtomicBool,
+    /// Its modules that change pieces, and what each says.
     changers: Mutex<HashMap<String, String>>,
 }
 
 impl Feats {
-    fn all(&self) -> u8 {
-        self.bits.load(Ordering::Relaxed)
-    }
-    fn has(&self, bit: u8) -> bool {
-        self.bits.load(Ordering::Relaxed) & bit != 0
+    fn said_hello(&self) -> bool {
+        self.hello.load(Ordering::Relaxed)
     }
 }
 
@@ -4863,1664 +3643,90 @@ impl Feats {
 const WIDEN: Duration = Duration::from_secs(5);
 /// How much later the second of the two devices first tries.
 const WIDEN_SECOND: Duration = Duration::from_secs(4);
+/// If it takes longer than this until everything is here, there may be more paths
+/// than usual for a moment, to see which are the best.
+const LONG: Duration = Duration::from_secs(30);
+/// How long a new connection is waited for to carry their first word, before
+/// others are tried as well.
+const FIRST_WORD: Duration = Duration::from_secs(3);
+/// How long a relay has to keep up a connection to be worth using again.
+const LASTS: Duration = Duration::from_secs(30);
+/// Why a session ends on which nothing came for too long.
+const SILENCE: &str = "idle timeout";
 /// How long a Bluetooth link stays after its last transfer.
 const NEARBY_IDLE: Duration = Duration::from_secs(30);
 
-/// Its Hello came.
-const FEAT_KNOWN: u8 = 1;
-const FEAT_HAVE: u8 = 2;
-const FEAT_CDC: u8 = 4;
-const FEAT_PAUSE_WHY: u8 = 8;
-const FEAT_PAUSE_FAILED: u8 = 16;
+/// Files that are all here get their place once there are so many of them.
+const FINISH_TOGETHER: usize = if cfg!(test) { 2 } else { 64 };
 
-/// A pause, with as much of the reason as a peer with `feats` can read.
-fn pause_control(why: PauseWhy, feats: u8) -> Control {
-    match why {
-        PauseWhy::Failed if feats & FEAT_PAUSE_FAILED == 0 => Control::Pause,
-        _ if feats & FEAT_PAUSE_WHY == 0 => Control::Pause,
-        why => Control::PauseFor { why },
-    }
-}
+/// How many are open until then: some systems allow no more than 256.
+const OPEN_TOGETHER: usize = if cfg!(test) { 1 } else { 64 };
 
-fn verify_sealed_file(version: u16, chunk_size: u32, entry: &FileEntry, data: &[u8]) -> bool {
-    if version == PROTOCOL_VERSION_CDC {
-        let descs = cdc::chunk_bytes(
-            data,
-            cdc::CDC_MIN_SIZE as usize,
-            cdc::CDC_AVG_SIZE as usize,
-            cdc::CDC_MAX_SIZE as usize,
-        );
-        cdc::cdc_file_root(&descs) == entry.root
-    } else {
-        let hashes: Vec<Hash> = data
-            .chunks(chunk_size as usize)
-            .map(manifest::chunk_hash)
-            .collect();
-        manifest::file_root(chunk_size, entry.size, &hashes) == entry.root
-    }
-}
+/// How many are made safe at once.
+const SAFE_TOGETHER: usize = if cfg!(test) { 2 } else { 4096 };
 
-fn pairs_to_layout(pairs: &[(u32, Hash)]) -> Option<Vec<(u64, u32, Hash)>> {
-    let mut out = Vec::with_capacity(pairs.len());
-    let mut off = 0u64;
-    for &(len, hash) in pairs {
-        if len == 0 || len > manifest::MAX_CHUNK_SIZE {
-            return None;
-        }
-        out.push((off, len, hash));
-        off = off.checked_add(len as u64)?;
-    }
-    Some(out)
-}
+/// When to try again to delete what couldn't be.
+const LEFT_AGAIN: Duration = Duration::from_secs(10);
 
-/// Group confirmed chunks into Have messages (sorted runs, bounded size).
-fn have_messages(id: TransferId, mut batch: Vec<(u32, u64)>) -> Vec<Msg> {
-    batch.sort_unstable();
-    batch.dedup();
-    let mut out: Vec<Msg> = Vec::new();
-    for (file, index) in batch {
-        if let Some(Msg::Have {
-            file: f, ranges, ..
-        }) = out.last_mut()
-        {
-            if *f == file {
-                if let Some(r) = ranges.last_mut() {
-                    if r.start + r.count as u64 == index && r.count < u32::MAX {
-                        r.count += 1;
-                        continue;
-                    }
-                }
-                if ranges.len() < MAX_RANGES {
-                    ranges.push(ChunkRange {
-                        start: index,
-                        count: 1,
-                    });
-                    continue;
-                }
-            }
-        }
-        out.push(Msg::Have {
-            id,
-            file,
-            ranges: vec![ChunkRange {
-                start: index,
-                count: 1,
-            }],
-        });
-    }
-    out
-}
+/// What [`Node::apart`] works with. In words it says what's done, for tests.
+trait Work: std::fmt::Debug + Send + 'static {}
+impl<T: std::fmt::Debug + Send + 'static> Work for T {}
 
-struct ServeReq {
+#[cfg(test)]
+type Apart = Box<dyn FnOnce(&Node) + Send>;
+/// By session, how many pieces are on their way, and their bytes.
+type Load = HashMap<u64, (usize, u64)>;
+
+/// So much is taken of the limits before something is read to be sent, until it's
+/// known how much it is or one of these is gone: what comes next waits for it, also
+/// over another path.
+#[derive(Clone)]
+struct Held {
+    node: Node,
+    peer: PeerId,
     id: TransferId,
-    file: u32,
-    index: u64,
+    size: i64,
+    since: Instant,
+    over: Arc<AtomicBool>,
 }
 
-// ---------------------------------------------------------------------------
-// Per-transfer state machine
-// ---------------------------------------------------------------------------
-
-/// How many chunks may be wrong before it's no use asking again: they're
-/// checked before they're sent, so none should be.
-const MAX_BAD: u32 = if cfg!(test) { 2 } else { 8 };
-
-struct RecvFile {
-    hashes: Option<Vec<Hash>>,
-    partial: Vec<Hash>,
-    chunk_map: Option<Vec<(u64, u32, Hash)>>,
-    partial_chunks: Vec<(u32, Hash)>,
-    partial_chunk_bytes: u64,
-    bitmap: Bitmap,
-    handle: Option<File>,
-    dirty: u32,
-    last_flush: Instant,
-}
-
-struct Transfer {
-    rec: TransferRecord,
-    manifest: Manifest,
-    signed: SignedManifest,
-    digest: Hash,
-    /// Sender: chunk hashes (v2 fixed, lazily loaded from the store).
-    hashes: Vec<Option<Arc<Vec<Hash>>>>,
-    /// Sender: `(offset, len, hash)` chunk layout (v3 CDC, lazily loaded from the store).
-    chunk_maps: Vec<Option<Arc<Vec<(u64, u32, Hash)>>>>,
-    /// Receiver: per-file progress (index-aligned with manifest files).
-    files: Vec<Option<RecvFile>>,
-    /// Sender: chunks sent so far, per file (in memory; for progress).
-    sent: Vec<Option<Bitmap>>,
-    /// Sender: how compression has been going, per file.
-    zstats: Vec<ZStats>,
-    /// Sender: what changes its chunks, once that's agreed on.
-    chain: Option<Vec<Arc<dyn Changer>>>,
-    /// Receiver: the changers that were told of it.
-    begun: HashSet<String>,
-    /// Receiver: chunks that weren't what was offered.
-    bad: u32,
-    /// Receiver: files whose hashes came. Someone here may have their chunks.
-    seek: Vec<u32>,
-    /// Receiver: chunks someone here has, being read. All of a file's until
-    /// it's known which.
-    kept: HashSet<(u32, u64)>,
-    /// Bytes of chunk data on the wire, and the same chunks uncompressed.
-    wire_bytes: u64,
-    raw_bytes: u64,
-    /// Sender: chunks the receiver confirmed (Have), per file.
-    acked: Vec<Option<Bitmap>>,
-    /// Sender: the receiver sends Have, so `acked` is the real progress.
-    peer_acks: bool,
-    /// Receiver: verified chunks not yet confirmed to the sender.
-    unreported: Vec<(u32, u64)>,
-    /// Receiver: where a verified copy of each chunk hash is stored.
-    have_at: HashMap<Hash, (u32, u64)>,
-    /// Receiver: chunks to copy from an identical one, found by `pump`.
-    copies: Vec<(u32, u64, u32, u64)>,
-    /// Receiver: chunks filled by copying, per file, and their bytes.
-    deduped: Vec<Option<Bitmap>>,
-    dedup_bytes: u64,
-    inflight: HashMap<(u32, u64), InFlight>,
-    /// When hashes were asked for, on which session, and how much that is.
-    hash_inflight: HashMap<u32, (Instant, u64, usize)>,
-    last_progress: Option<Instant>,
-    /// After a local pause or resume, when to repeat our pause state. A
-    /// Pause and a later Resume can be reordered across two sessions, or the
-    /// Resume lost on a session that died, leaving the peer paused while the
-    /// new session stays healthy; repeating the latest state heals that.
-    pause_reassert: Option<Instant>,
-    /// This transfer's own speed limit bucket.
-    bucket: Bucket,
-    /// Held back by the node (metered network), apart from any user pause.
-    held: bool,
-    /// Receiver: files whose stored chunks are being re-checked after a
-    /// restart; they are not finalised until that is done.
-    checking: HashSet<u32>,
-    /// How far that check has got: (progress, bytes to check, files to check).
-    check_progress: Option<(Arc<manifest::HashProgress>, u64, u32)>,
-}
-
-/// Adaptive compression for one file: a file that keeps failing to shrink
-/// (already compressed, encrypted, random) is only probed now and then.
-#[derive(Default)]
-struct ZStats {
-    misses: u8,
-    tries: u64,
-}
-
-#[derive(Default)]
-struct ChunkOutcome {
-    files_completed: Vec<(u32, PathBuf)>,
-    transfer_completed: bool,
-    progress: bool,
-    /// Received data can't be stored right now: pause, with this reason.
-    pause: Option<String>,
-}
-
-/// A source file edited after it was offered can't be sent as offered.
-fn changed(name: &str) -> String {
-    format!("{name} was changed on the sending device after it was offered, so it can't be sent as offered. Send it again to share the new version.")
-}
-
-/// What to tell the user when received data can't be written: which file,
-/// which folder, what went wrong and what to do about it.
-fn describe_write_error(e: &Error, file: &str, dir: &Path, doing: &str) -> String {
-    let dir = dir.display();
-    match e {
-        Error::Io(io) if fsio::is_storage_full(io) => {
-            format!("Not enough free space in {dir} to save \"{file}\". Paused: free up some space, then resume.")
-        }
-        Error::Io(io)
-            if io.kind() == std::io::ErrorKind::PermissionDenied
-                || io.kind() == std::io::ErrorKind::ReadOnlyFilesystem =>
-        {
-            format!("FileShare isn't allowed to write to {dir} (to save \"{file}\"). Paused: allow access or pick another folder, then resume.")
-        }
-        Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
-            format!("The folder {dir} is no longer there (a removed drive?), so \"{file}\" can't be saved. Paused: reconnect it, then resume.")
-        }
-        Error::Io(io) => {
-            format!("Couldn't {doing} {dir} for \"{file}\": {io}. Paused: resume to try again.")
-        }
-        other => {
-            format!("Couldn't {doing} {dir} for \"{file}\": {other}. Paused: resume to try again.")
-        }
-    }
-}
-
-impl Transfer {
-    fn new(rec: TransferRecord, manifest: Manifest, signed: SignedManifest) -> Self {
-        let n = manifest.files.len();
+impl Held {
+    fn new(node: &Node, peer: PeerId, (id, kind): asked::Of) -> Self {
+        let size = match kind {
+            asked::Kind::Pieces => manifest::MAX_CHUNK_SIZE.into(),
+            _ => 0,
+        };
+        node.upload_wait(peer, &id, size);
         Self {
-            digest: signed.digest(),
-            rec,
-            manifest,
-            signed,
-            hashes: vec![None; n],
-            chunk_maps: vec![None; n],
-            files: (0..n).map(|_| None).collect(),
-            sent: (0..n).map(|_| None).collect(),
-            zstats: (0..n).map(|_| ZStats::default()).collect(),
-            chain: None,
-            begun: HashSet::new(),
-            bad: 0,
-            seek: Vec::new(),
-            kept: HashSet::new(),
-            wire_bytes: 0,
-            raw_bytes: 0,
-            acked: (0..n).map(|_| None).collect(),
-            peer_acks: false,
-            unreported: Vec::new(),
-            have_at: HashMap::new(),
-            copies: Vec::new(),
-            deduped: (0..n).map(|_| None).collect(),
-            dedup_bytes: 0,
-            inflight: HashMap::new(),
-            hash_inflight: HashMap::new(),
-            pause_reassert: None,
-            last_progress: None,
-            bucket: Bucket::default(),
-            held: false,
-            checking: HashSet::new(),
-            check_progress: None,
+            node: node.clone(),
+            peer,
+            id,
+            size,
+            since: Instant::now(),
+            over: Arc::default(),
         }
     }
 
-    fn restore(
-        rec: TransferRecord,
-        signed: SignedManifest,
-        store: &dyn StateStore,
-    ) -> Result<Self> {
-        let m = signed.verify()?;
-        if m.transfer_id != rec.id {
-            return Err(Error::Integrity("record/manifest id mismatch".into()));
+    fn over(&self) {
+        if !self.over.swap(true, Ordering::SeqCst) {
+            self.node.upload_wait(self.peer, &self.id, -self.size);
         }
-        let mut t = Self::new(rec, m, signed);
-        if t.rec.role == Role::Receiver && !t.rec.accepted.is_empty() {
-            let open = !t.rec.status.is_terminal();
-            if open {
-                // A file recorded as finished whose move into place never
-                // happened (crash in between): its staging file is still
-                // there, so it is finalised again from that.
-                for fi in 0..t.rec.finished.len() {
-                    let Some(dest) = t.rec.finished[fi].clone() else {
-                        continue;
-                    };
-                    let staged = t.part_path(fi as u32).is_some_and(|p| p.exists());
-                    if !dest.exists() && staged {
-                        t.rec.finished[fi] = None;
-                    }
-                }
-            }
-            t.init_receiver(store);
-            if open {
-                // Chunks stored before the restart are checked again before
-                // their file is finalised (see `Node::recheck`).
-                for (fi, rf) in t.files.iter().enumerate() {
-                    if rf.as_ref().is_some_and(|rf| rf.bitmap.count() > 0) {
-                        t.checking.insert(fi as u32);
-                    }
-                }
-            }
-        }
-        Ok(t)
-    }
-
-    fn staging_dir(&self) -> Option<PathBuf> {
-        self.rec
-            .dest_dir
-            .as_ref()
-            .map(|d| d.join(format!(".fileshare-{}", self.rec.id)))
-    }
-
-    fn part_path(&self, f: u32) -> Option<PathBuf> {
-        self.staging_dir().map(|d| d.join(format!("{f}.part")))
-    }
-
-    fn is_cdc(&self) -> bool {
-        self.manifest.version == PROTOCOL_VERSION_CDC
-    }
-
-    fn file_chunk_count(&self, fi: usize) -> Option<u64> {
-        if fi >= self.manifest.files.len() {
-            return None;
-        }
-        if !self.is_cdc() {
-            return Some(self.manifest.chunk_count(fi));
-        }
-        match self.rec.role {
-            Role::Sender => self.chunk_maps.get(fi)?.as_ref().map(|m| m.len() as u64),
-            Role::Receiver => self
-                .files
-                .get(fi)?
-                .as_ref()?
-                .chunk_map
-                .as_ref()
-                .map(|m| m.len() as u64),
-        }
-    }
-
-    fn chunk_span(&self, fi: usize, index: u64) -> Option<(u64, u32)> {
-        if fi >= self.manifest.files.len() {
-            return None;
-        }
-        if !self.is_cdc() {
-            if index >= self.manifest.chunk_count(fi) {
-                return None;
-            }
-            return Some((
-                index * self.manifest.chunk_size as u64,
-                self.manifest.chunk_len(fi, index),
-            ));
-        }
-        let &(off, len, _) = match self.rec.role {
-            Role::Sender => self.chunk_maps.get(fi)?.as_ref()?.get(index as usize)?,
-            Role::Receiver => self
-                .files
-                .get(fi)?
-                .as_ref()?
-                .chunk_map
-                .as_ref()?
-                .get(index as usize)?,
-        };
-        Some((off, len))
-    }
-
-    fn ensure_sender_meta(&mut self, file: u32, store: &dyn StateStore) {
-        if self.is_cdc() {
-            let _ = self.sender_chunk_map(file, store);
-        } else {
-            let _ = self.sender_hashes(file, store);
-        }
-    }
-
-    fn sender_chunk_spec(
-        &mut self,
-        file: u32,
-        index: u64,
-        store: &dyn StateStore,
-    ) -> Option<(u64, u32, Hash)> {
-        let fi = file as usize;
-        if fi >= self.manifest.files.len() {
-            return None;
-        }
-        if self.is_cdc() {
-            let map = self.sender_chunk_map(file, store)?;
-            return map.get(index as usize).copied();
-        }
-        if index >= self.manifest.chunk_count(fi) {
-            return None;
-        }
-        let hs = self.sender_hashes(file, store)?;
-        Some((
-            index * self.manifest.chunk_size as u64,
-            self.manifest.chunk_len(fi, index),
-            hs[index as usize],
-        ))
-    }
-
-    fn sender_chunk_map(
-        &mut self,
-        file: u32,
-        store: &dyn StateStore,
-    ) -> Option<Arc<Vec<(u64, u32, Hash)>>> {
-        let fi = file as usize;
-        if fi >= self.chunk_maps.len() {
-            return None;
-        }
-        if self.chunk_maps[fi].is_none() {
-            let entry = &self.manifest.files[fi];
-            let pairs = store
-                .load_chunk_map(&self.rec.id, file)
-                .ok()
-                .flatten()
-                .filter(|p| {
-                    p.iter().map(|&(l, _)| l as u64).sum::<u64>() == entry.size
-                        && cdc::cdc_file_root_from_pairs(p) == entry.root
-                })?;
-            let layout = pairs_to_layout(&pairs)?;
-            self.chunk_maps[fi] = Some(Arc::new(layout));
-        }
-        self.chunk_maps[fi].clone()
-    }
-
-    fn init_receiver(&mut self, store: &dyn StateStore) {
-        let is_cdc = self.is_cdc();
-        for &f in &self.rec.accepted.clone() {
-            let fi = f as usize;
-            if self.rec.finished.get(fi).cloned().flatten().is_some() {
-                continue;
-            }
-            let entry = &self.manifest.files[fi];
-            if is_cdc {
-                let mut chunk_map = if entry.size == 0 && cdc::cdc_file_root(&[]) == entry.root {
-                    Some(Vec::new())
-                } else {
-                    store
-                        .load_chunk_map(&self.rec.id, f)
-                        .ok()
-                        .flatten()
-                        .filter(|p| {
-                            p.iter().map(|&(l, _)| l as u64).sum::<u64>() == entry.size
-                                && cdc::cdc_file_root_from_pairs(p) == entry.root
-                        })
-                        .and_then(|p| pairs_to_layout(&p))
-                };
-                let hashes = chunk_map
-                    .as_ref()
-                    .map(|m| m.iter().map(|&(_, _, h)| h).collect::<Vec<_>>());
-                let count = hashes.as_ref().map(|h| h.len() as u64).unwrap_or(0);
-                let mut bitmap = if chunk_map.is_some() {
-                    store
-                        .load_bitmap(&self.rec.id, f, count)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| Bitmap::new(count))
-                } else {
-                    Bitmap::new(0)
-                };
-                if bitmap.count() > 0 && !self.part_path(f).is_some_and(|p| p.exists()) {
-                    bitmap = Bitmap::new(count);
-                }
-                if let Some(hs) = &hashes {
-                    for i in 0..count {
-                        if bitmap.get(i) {
-                            self.have_at.entry(hs[i as usize]).or_insert((f, i));
-                        }
-                    }
-                }
-                if chunk_map.is_none() && entry.size == 0 {
-                    chunk_map = None;
-                }
-                self.files[fi] = Some(RecvFile {
-                    hashes,
-                    partial: Vec::new(),
-                    chunk_map,
-                    partial_chunks: Vec::new(),
-                    partial_chunk_bytes: 0,
-                    bitmap,
-                    handle: None,
-                    dirty: 0,
-                    last_flush: Instant::now(),
-                });
-            } else {
-                let count = self.manifest.chunk_count(fi);
-                let mut hashes = store.load_hashes(&self.rec.id, f).ok().flatten();
-                if hashes.as_ref().is_some_and(|h| {
-                    manifest::file_root(self.manifest.chunk_size, entry.size, h) != entry.root
-                }) {
-                    hashes = None;
-                }
-                if count == 0 {
-                    hashes = Some(Vec::new());
-                }
-                let mut bitmap = store
-                    .load_bitmap(&self.rec.id, f, count)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| Bitmap::new(count));
-                // The staging file vanished (user deleted it?): start over.
-                if bitmap.count() > 0 && !self.part_path(f).is_some_and(|p| p.exists()) {
-                    bitmap = Bitmap::new(count);
-                }
-                if let Some(hs) = &hashes {
-                    for i in 0..count {
-                        if bitmap.get(i) {
-                            self.have_at.entry(hs[i as usize]).or_insert((f, i));
-                        }
-                    }
-                }
-                self.files[fi] = Some(RecvFile {
-                    hashes,
-                    partial: Vec::new(),
-                    chunk_map: None,
-                    partial_chunks: Vec::new(),
-                    partial_chunk_bytes: 0,
-                    bitmap,
-                    handle: None,
-                    dirty: 0,
-                    last_flush: Instant::now(),
-                });
-            }
-        }
-        if self.rec.finished.len() != self.manifest.files.len() {
-            self.rec.finished.resize(self.manifest.files.len(), None);
-        }
-    }
-
-    fn touch(&mut self, store: &dyn StateStore) {
-        self.rec.updated_at = crate::store::now_secs();
-        if let Err(e) = store.save_transfer(&self.rec) {
-            tracing::warn!("persisting transfer {}: {e}", self.rec.id);
-        }
-    }
-
-    /// Paused on this side: by the user, or held by the node.
-    fn local_paused(&self) -> bool {
-        self.rec.paused_local || self.held
-    }
-
-    /// Why we hold this transfer, for the peer; None when we don't.
-    fn pause_why(&self) -> Option<PauseWhy> {
-        if self.rec.paused_local {
-            Some(if self.rec.paused_reason.is_some() {
-                PauseWhy::CantSave
-            } else {
-                PauseWhy::User
-            })
-        } else if self.held {
-            Some(PauseWhy::Metered)
-        } else {
-            None
-        }
-    }
-
-    /// Whether we hold it, and why, as far as the peer can read that.
-    fn hold(&self, feats: &Feats) -> Msg {
-        let why = match self.rec.status {
-            Status::Failed { .. } => Some(PauseWhy::Failed),
-            _ => self.pause_why(),
-        };
-        let control = why.map_or(Control::Resume, |why| pause_control(why, feats.all()));
-        let id = self.rec.id;
-        Msg::Control { id, control }
-    }
-
-    fn priority(&self, f: u32) -> FilePriority {
-        self.rec.priority.get(&f).copied().unwrap_or_default()
-    }
-
-    fn wants_connection(&self) -> bool {
-        if self.rec.notify_pending {
-            return crate::store::now_secs() < self.rec.updated_at + TELL_FOR;
-        }
-        match self.rec.status {
-            Status::Offered => !self.local_paused(),
-            Status::Active => !self.local_paused(),
-            _ => false,
-        }
-    }
-
-    /// How it ended, for the peer, and the ping whose answer shows that it
-    /// knows.
-    fn last_word(&self, feats: &Feats) -> Vec<Msg> {
-        let id = self.rec.id;
-        let Some(word) = self.reply_for_resent_offer() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        if self.rec.status == Status::Completed {
-            // What it was: which files were wanted, and which are there. The
-            // sender may have missed the first, and be wrong about the second:
-            // a file may be gone by the time a chunk is asked for again.
-            out.push(Msg::OfferReply {
-                id,
-                reply: OfferReply::Accept {
-                    files: self.rec.accepted.clone(),
-                },
-            });
-            let there = self.rec.finished.iter().zip(0u32..);
-            let there = there.filter(|(at, _)| at.is_some() && feats.has(FEAT_HAVE));
-            out.extend(there.map(|(_, file)| Msg::Have {
-                id,
-                file,
-                ranges: vec![ChunkRange {
-                    start: 0,
-                    count: u32::MAX,
-                }],
-            }));
-        }
-        out.push(word);
-        out.push(Msg::Ping { n: told_ping(&id) });
-        out
-    }
-
-    fn on_session_up(&self) -> Vec<Msg> {
-        let id = self.rec.id;
-        let mut out = Vec::new();
-        match (&self.rec.status, self.rec.role) {
-            (Status::Offered, Role::Sender) => out.push(Msg::Offer {
-                manifest: self.signed.clone(),
-            }),
-            (Status::Active, _) => out.push(Msg::Resume {
-                id,
-                role: self.rec.role,
-                manifest_digest: self.digest,
-                paused: self.local_paused(),
-            }),
-            (Status::AwaitingDecision, Role::Receiver) => out.push(Msg::OfferReply {
-                id,
-                reply: OfferReply::Pending,
-            }),
-            _ => {}
-        }
-        if self.rec.status == Status::Active && self.rec.role == Role::Receiver {
-            // Re-affirm acceptance in case the sender never got it.
-            out.push(Msg::OfferReply {
-                id,
-                reply: OfferReply::Accept {
-                    files: self.rec.accepted.clone(),
-                },
-            });
-        }
-        out
-    }
-
-    fn reply_for_resent_offer(&self) -> Option<Msg> {
-        let id = self.rec.id;
-        Some(match &self.rec.status {
-            Status::AwaitingDecision => Msg::OfferReply {
-                id,
-                reply: OfferReply::Pending,
-            },
-            Status::Active => Msg::OfferReply {
-                id,
-                reply: OfferReply::Accept {
-                    files: self.rec.accepted.clone(),
-                },
-            },
-            Status::Completed => Msg::Done { id },
-            Status::Rejected { reason } => Msg::OfferReply {
-                id,
-                reply: OfferReply::Reject {
-                    reason: reason.clone(),
-                },
-            },
-            Status::Cancelled { reason, .. } => Msg::Control {
-                id,
-                control: Control::Cancel {
-                    reason: reason.clone(),
-                },
-            },
-            // Failed can still be retried: keep the transfer alive on the
-            // sender (the caller also holds it there, saying why).
-            Status::Failed { .. } if !self.rec.accepted.is_empty() => Msg::OfferReply {
-                id,
-                reply: OfferReply::Accept {
-                    files: self.rec.accepted.clone(),
-                },
-            },
-            Status::Failed { .. } | Status::Offered => return None,
-        })
-    }
-
-    fn sender_hashes(&mut self, file: u32, store: &dyn StateStore) -> Option<Arc<Vec<Hash>>> {
-        let fi = file as usize;
-        if fi >= self.hashes.len() {
-            return None;
-        }
-        if self.hashes[fi].is_none() {
-            let entry = &self.manifest.files[fi];
-            let h = store
-                .load_hashes(&self.rec.id, file)
-                .ok()
-                .flatten()
-                .filter(|h| {
-                    manifest::file_root(self.manifest.chunk_size, entry.size, h) == entry.root
-                })?;
-            self.hashes[fi] = Some(Arc::new(h));
-        }
-        self.hashes[fi].clone()
-    }
-
-    /// It's to be received, its hash is known, and it isn't there yet.
-    fn misses(&self, file: u32, index: u64) -> bool {
-        self.rec.role == Role::Receiver
-            && self.rec.status == Status::Active
-            && !self.rec.failed.contains_key(&file)
-            && self.files.get(file as usize).is_some_and(|rf| {
-                let rf = rf.as_ref().filter(|rf| rf.hashes.is_some());
-                rf.is_some_and(|rf| index < rf.bitmap.len() && !rf.bitmap.get(index))
-            })
-    }
-
-    fn on_hashes(
-        &mut self,
-        file: u32,
-        start: u64,
-        hashes: Vec<Hash>,
-        store: &dyn StateStore,
-    ) -> Result<()> {
-        if self.rec.role != Role::Receiver || self.rec.status != Status::Active || self.is_cdc() {
-            return Ok(());
-        }
-        let fi = file as usize;
-        let count = match self.manifest.files.get(fi) {
-            Some(_) => self.manifest.chunk_count(fi),
-            None => return Ok(()),
-        };
-        let entry = self.manifest.files[fi].clone();
-        let cs = self.manifest.chunk_size;
-        let id = self.rec.id;
-        let Some(Some(rf)) = self.files.get_mut(fi) else {
-            return Ok(());
-        };
-        if rf.hashes.is_some() || start != rf.partial.len() as u64 {
-            return Ok(()); // not the page that's asked for now
-        }
-        self.hash_inflight.remove(&file);
-        let some = hashes.len() as u64;
-        if some == 0 && start < count || start + some > count {
-            rf.partial.clear();
-            return Err(Error::Integrity(
-                "sender sent too many chunk hashes, or none".into(),
-            ));
-        }
-        rf.partial.extend(hashes);
-        if rf.partial.len() as u64 == count {
-            let list = std::mem::take(&mut rf.partial);
-            if manifest::file_root(cs, entry.size, &list) != entry.root {
-                return Err(Error::Integrity(format!(
-                    "chunk hash list for {} does not match the signed manifest",
-                    entry.path
-                )));
-            }
-            store.save_hashes(&id, file, &list)?;
-            rf.hashes = Some(list);
-            self.seek.push(file);
-            if let Some(hs) = rf.hashes.as_ref() {
-                for i in 0..hs.len() as u64 {
-                    if rf.bitmap.get(i) {
-                        self.have_at.entry(hs[i as usize]).or_insert((file, i));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn on_chunk_map(
-        &mut self,
-        file: u32,
-        start: u64,
-        chunks: Vec<(u32, Hash)>,
-        store: &dyn StateStore,
-    ) -> Result<()> {
-        if self.rec.role != Role::Receiver || self.rec.status != Status::Active || !self.is_cdc() {
-            return Ok(());
-        }
-        let fi = file as usize;
-        let Some(entry) = self.manifest.files.get(fi).cloned() else {
-            return Ok(());
-        };
-        let id = self.rec.id;
-        let part = self.part_path(file);
-        let Some(Some(rf)) = self.files.get_mut(fi) else {
-            return Ok(());
-        };
-        if rf.chunk_map.is_some() || start != rf.partial_chunks.len() as u64 {
-            return Ok(());
-        }
-        self.hash_inflight.remove(&file);
-        if chunks.is_empty() && rf.partial_chunk_bytes < entry.size {
-            rf.partial_chunks.clear();
-            rf.partial_chunk_bytes = 0;
-            return Err(Error::Integrity(
-                "sender sent an incomplete CDC chunk map".into(),
-            ));
-        }
-        // Each but the last has the least length there is, so the list can't
-        // take more memory than the file is worth.
-        let mut bytes = rf.partial_chunk_bytes;
-        let fits = chunks.iter().all(|&(len, _)| {
-            bytes = bytes.saturating_add(len as u64);
-            let least = if bytes == entry.size {
-                1
-            } else {
-                cdc::CDC_MIN_SIZE
-            };
-            bytes <= entry.size && (least..=cdc::CDC_MAX_SIZE).contains(&len)
-        });
-        if !fits {
-            rf.partial_chunks.clear();
-            rf.partial_chunk_bytes = 0;
-            return Err(Error::Integrity("impossible CDC chunk map".into()));
-        }
-        rf.partial_chunk_bytes = bytes;
-        rf.partial_chunks.extend(chunks);
-
-        if rf.partial_chunk_bytes == entry.size {
-            let pairs = std::mem::take(&mut rf.partial_chunks);
-            rf.partial_chunk_bytes = 0;
-            if cdc::cdc_file_root_from_pairs(&pairs) != entry.root {
-                return Err(Error::Integrity(format!(
-                    "CDC chunk map for {} does not match the signed manifest",
-                    entry.path
-                )));
-            }
-            let layout = pairs_to_layout(&pairs)
-                .ok_or_else(|| Error::Integrity("invalid CDC chunk layout".into()))?;
-            store.save_chunk_map(&id, file, &pairs)?;
-            let hashes: Vec<Hash> = layout.iter().map(|&(_, _, h)| h).collect();
-            let count = hashes.len() as u64;
-            let mut bitmap = store
-                .load_bitmap(&id, file, count)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| Bitmap::new(count));
-            if bitmap.count() > 0 && !part.is_some_and(|p| p.exists()) {
-                bitmap = Bitmap::new(count);
-            }
-            for i in 0..count {
-                if bitmap.get(i) {
-                    self.have_at.entry(hashes[i as usize]).or_insert((file, i));
-                }
-            }
-            rf.bitmap = bitmap;
-            rf.hashes = Some(hashes);
-            rf.chunk_map = Some(layout);
-            self.seek.push(file);
-        }
-        Ok(())
-    }
-
-    /// Decide what to request next, highest priority files first, and from
-    /// which path. Returns (session index, message) pairs. `byte_budget`
-    /// caps the bytes requested (speed limits), and `room` the hashes; what was
-    /// asked for is added to `requested`.
-    fn pump(
-        &mut self,
-        cfg: &NodeConfig,
-        lanes: &mut [Lane],
-        byte_budget: Option<u64>,
-        room: &mut usize,
-        requested: &mut u64,
-    ) -> Vec<(usize, Msg)> {
-        let mut out = Vec::new();
-        if self.rec.status != Status::Active
-            || self.local_paused()
-            || self.rec.paused_remote
-            || lanes.is_empty()
-        {
-            return out;
-        }
-        let id = self.rec.id;
-        let is_cdc = self.is_cdc();
-        let now = Instant::now();
-        let mut wanted: Vec<(u32, u64, u64)> = Vec::new();
-        let budget = cfg.max_inflight.saturating_sub(self.inflight.len());
-        // Hashes already on their way: an identical chunk waits for that one
-        // and is then copied locally (dedup) instead of fetched twice.
-        let mut busy: HashSet<Hash> = if cfg.dedup {
-            self.inflight
-                .keys()
-                .filter_map(|&(f, i)| {
-                    self.files
-                        .get(f as usize)?
-                        .as_ref()?
-                        .hashes
-                        .as_ref()
-                        .map(|h| h[i as usize])
-                })
-                .collect()
-        } else {
-            HashSet::new()
-        };
-        self.copies.clear();
-        let mut order: Vec<u32> = self
-            .rec
-            .accepted
-            .iter()
-            .copied()
-            .filter(|&f| self.priority(f) != FilePriority::Skip)
-            .collect();
-        // Stable: files of equal priority keep their order.
-        order.sort_by_key(|&f| std::cmp::Reverse(self.priority(f)));
-        let mut bytes = 0u64;
-        let over = |bytes: u64| byte_budget.is_some_and(|b| bytes >= b);
-        for f in order {
-            // Nobody here was asked yet for the chunks of those to `seek`.
-            if self.rec.failed.contains_key(&f) || self.seek.contains(&f) {
-                continue;
-            }
-            let fi = f as usize;
-            let Some(Some(rf)) = self.files.get(fi) else {
-                continue;
-            };
-            if rf.hashes.is_none() {
-                let Entry::Vacant(asked) = self.hash_inflight.entry(f) else {
-                    continue;
-                };
-                if *room == 0 {
-                    continue;
-                }
-                let si = lanes.iter().position(|l| !l.benched).unwrap_or(0);
-                let (start, left) = if is_cdc {
-                    let bytes = self.manifest.files[fi].size - rf.partial_chunk_bytes;
-                    let most = bytes / cdc::CDC_MIN_SIZE as u64 + 1;
-                    (rf.partial_chunks.len() as u64, most)
-                } else {
-                    let start = rf.partial.len() as u64;
-                    (start, self.manifest.chunk_count(fi) - start)
-                };
-                let count = left.min(MAX_HASHES_PER_MSG as u64) as u32;
-                let size = 64 + count as usize * size_of::<(u32, Hash)>();
-                *room = room.saturating_sub(size);
-                asked.insert((now, lanes[si].sess, size));
-                let m = match is_cdc {
-                    true => Msg::GetChunkMap {
-                        id,
-                        file: f,
-                        start,
-                        count,
-                    },
-                    false => Msg::GetHashes {
-                        id,
-                        file: f,
-                        start,
-                        count,
-                    },
-                };
-                out.push((si, m));
-                continue;
-            }
-            let mut i = rf.bitmap.next_missing(0);
-            while let Some(idx) = i {
-                if wanted.len() >= budget || over(bytes) {
-                    break;
-                }
-                if !self.inflight.contains_key(&(f, idx)) && !self.kept.contains(&(f, idx)) {
-                    let h = rf
-                        .hashes
-                        .as_ref()
-                        .map(|h| h[idx as usize])
-                        .unwrap_or_default();
-                    let len = self.chunk_span(fi, idx).map_or(0, |(_, l)| l as u64);
-                    let mut fetch = false;
-                    if cfg.dedup {
-                        match self.have_at.get(&h) {
-                            Some(&(sf, si)) if (sf, si) != (f, idx) => {
-                                if self.copies.len() < budget.max(8) {
-                                    self.copies.push((f, idx, sf, si));
-                                }
-                            }
-                            _ if !over(bytes) && busy.insert(h) => fetch = true,
-                            _ => {}
-                        }
-                    } else {
-                        fetch = !over(bytes);
-                    }
-                    if fetch {
-                        wanted.push((f, idx, len));
-                        bytes += len;
-                    }
-                }
-                i = rf.bitmap.next_missing(idx + 1);
-            }
-            if wanted.len() >= budget || over(bytes) {
-                break;
-            }
-        }
-        // Hand them to the paths that have them here soonest.
-        let left = match lanes.len() {
-            1 => u64::MAX,
-            _ => self.bytes_total().saturating_sub(self.bytes_done()),
-        };
-        let mut asks: Vec<Vec<(u32, u64)>> = vec![Vec::new(); lanes.len()];
-        let all_asked = wanted.is_empty();
-        for (f, idx, len) in wanted {
-            let Some(si) = paths::pick(lanes, len, left) else {
-                break;
-            };
-            *requested += len;
-            self.ask(cfg, now, &mut lanes[si], (f, idx), len);
-            asks[si].push((f, idx));
-        }
-        // Nothing left to ask for: idle paths take over what a slower one
-        // would be last with.
-        if all_asked && lanes.len() > 1 {
-            let mut late: Vec<_> = self
-                .inflight
-                .iter()
-                .map(|(&key, c)| (key, c.sess, c.len, now.duration_since(c.at)))
-                .collect();
-            late.sort_unstable_by_key(|&(key, ..)| key);
-            for (key, sess, len, asked) in late {
-                let Some(on) = lanes.iter().position(|l| l.sess == sess) else {
-                    continue;
-                };
-                if let Some(si) = paths::rescuer(lanes, on, len, asked) {
-                    lanes[on].remove(len);
-                    self.ask(cfg, now, &mut lanes[si], key, len);
-                    asks[si].push(key);
-                }
-            }
-        }
-        for (si, chunks) in asks.iter().enumerate() {
-            for batch in chunks.chunks(8) {
-                let mut by_file: HashMap<u32, Vec<ChunkRange>> = HashMap::new();
-                for &(f, idx) in batch {
-                    let ranges = by_file.entry(f).or_default();
-                    match ranges.last_mut() {
-                        Some(r) if r.start + r.count as u64 == idx => r.count += 1,
-                        _ => ranges.push(ChunkRange {
-                            start: idx,
-                            count: 1,
-                        }),
-                    }
-                }
-                for (file, ranges) in by_file {
-                    out.push((si, Msg::Request { id, file, ranges }));
-                }
-            }
-        }
-        out
-    }
-
-    /// Note that a chunk is asked of a path, and when to ask again: a slow
-    /// path gets the time it needs.
-    fn ask(&mut self, cfg: &NodeConfig, now: Instant, lane: &mut Lane, key: (u32, u64), len: u64) {
-        lane.add(len);
-        let expected = Duration::from_secs_f64(lane.finish(0).unwrap_or(0.0).min(600.0));
-        self.inflight.insert(
-            key,
-            InFlight {
-                at: now,
-                until: now + cfg.request_timeout.max(expected * 3),
-                sess: lane.sess,
-                len,
-            },
-        );
-    }
-
-    fn on_chunk(
-        &mut self,
-        file: u32,
-        index: u64,
-        data: &[u8],
-        cfg: &NodeConfig,
-        store: &dyn StateStore,
-    ) -> Result<ChunkOutcome> {
-        let mut out = ChunkOutcome::default();
-        if self.rec.role != Role::Receiver || self.rec.status != Status::Active {
-            return Ok(out);
-        }
-        let fi = file as usize;
-        if !self.rec.wants(file)
-            || self.rec.failed.contains_key(&file)
-            || fi >= self.manifest.files.len()
-        {
-            return Ok(out);
-        }
-        let Some((off, expect_len_u32)) = self.chunk_span(fi, index) else {
-            return Ok(out);
-        };
-        let expect_len = expect_len_u32 as usize;
-        let part = self
-            .part_path(file)
-            .ok_or_else(|| Error::protocol("no destination"))?;
-        let Some(Some(rf)) = self.files.get_mut(fi) else {
-            return Ok(out);
-        };
-        let Some(hashes) = rf.hashes.as_ref() else {
-            return Ok(out);
-        };
-        if rf.bitmap.get(index) {
-            self.inflight.remove(&(file, index));
-            return Ok(out); // duplicate
-        }
-        if data.len() != expect_len || manifest::chunk_hash(data) != hashes[index as usize] {
-            self.inflight.remove(&(file, index));
-            self.bad += 1;
-            return Err(Error::Integrity(format!(
-                "chunk {index} of file {file} failed verification; re-requesting"
-            )));
-        }
-        let hash = hashes[index as usize];
-        if rf.handle.is_none() {
-            std::fs::create_dir_all(part.parent().unwrap())?;
-            rf.handle = Some(
-                File::options()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&part)?,
-            );
-        }
-        fsio::write_at(rf.handle.as_ref().unwrap(), data, off)?;
-        meter().add(Io::DiskWrite, data.len());
-        rf.bitmap.set(index);
-        rf.dirty += 1;
-        self.inflight.remove(&(file, index));
-        self.unreported.push((file, index));
-        self.have_at.entry(hash).or_insert((file, index));
-        if rf.dirty >= cfg.flush_every {
-            Self::flush_file(&self.rec.id, file, rf, store);
-        }
-        let now = Instant::now();
-        if self
-            .last_progress
-            .is_none_or(|t| now.duration_since(t) > Duration::from_millis(200))
-        {
-            self.last_progress = Some(now);
-            out.progress = true;
-        }
-        let fin = self.finish_ready_files(store);
-        out.files_completed = fin.files_completed;
-        out.transfer_completed = fin.transfer_completed;
-        if out.transfer_completed {
-            out.progress = true;
-        }
-        Ok(out)
-    }
-
-    fn flush_file(id: &TransferId, file: u32, rf: &mut RecvFile, store: &dyn StateStore) {
-        if rf.dirty == 0 {
-            return;
-        }
-        // Data first, then the bitmap that claims it (crash-safety invariant).
-        if let Some(h) = &rf.handle {
-            if h.sync_data().is_err() {
-                return;
-            }
-        }
-        if store.save_bitmap(id, file, &rf.bitmap).is_ok() {
-            rf.dirty = 0;
-            rf.last_flush = Instant::now();
-        }
-    }
-
-    fn maybe_flush(&mut self, force: bool, store: &dyn StateStore) {
-        let id = self.rec.id;
-        for (i, rf) in self.files.iter_mut().enumerate() {
-            if let Some(rf) = rf {
-                if force || rf.last_flush.elapsed() > Duration::from_secs(2) {
-                    Self::flush_file(&id, i as u32, rf, store);
-                }
-            }
-        }
-    }
-
-    /// Move fully verified files into place; complete the transfer if all are.
-    fn finish_ready_files(&mut self, store: &dyn StateStore) -> ChunkOutcome {
-        let mut out = ChunkOutcome::default();
-        if self.rec.role != Role::Receiver || self.rec.status != Status::Active {
-            return out;
-        }
-        let Some(dest) = self.rec.dest_dir.clone() else {
-            return out;
-        };
-        for &f in &self.rec.accepted.clone() {
-            let fi = f as usize;
-            if self.rec.finished[fi].is_some()
-                || self.rec.failed.contains_key(&f)
-                || self.checking.contains(&f)
-            {
-                continue;
-            }
-            let ready =
-                matches!(&self.files[fi], Some(rf) if rf.hashes.is_some() && rf.bitmap.is_full());
-            if !ready {
-                continue;
-            }
-            let part = self.part_path(f).unwrap();
-            let entry = self.manifest.files[fi].clone();
-            // Someone deleted or truncated the staging file under us: what
-            // is on disk no longer matches what we received, so fetch the
-            // file again rather than finalise garbage or stall.
-            let on_disk = std::fs::metadata(&part).map(|m| m.len()).ok();
-            let reset_count = self.file_chunk_count(fi).unwrap_or(0);
-            if entry.size > 0 && on_disk.is_none_or(|n| n < entry.size) {
-                tracing::warn!(
-                    "staging file for {} vanished or shrank; downloading it again",
-                    entry.path
-                );
-                if let Some(rf) = self.files[fi].as_mut() {
-                    rf.handle = None;
-                    rf.bitmap = Bitmap::new(reset_count);
-                    rf.dirty = 0;
-                    let _ = store.save_bitmap(&self.rec.id, f, &rf.bitmap);
-                }
-                continue;
-            }
-            let res: Result<PathBuf> = (|| {
-                let rf = self.files[fi].as_mut().unwrap();
-                if let Some(h) = rf.handle.take() {
-                    if on_disk.is_some_and(|n| n > entry.size) {
-                        h.set_len(entry.size)?; // stale, longer leftover
-                    }
-                    h.sync_all()?;
-                } else if on_disk.is_some_and(|n| n > entry.size) {
-                    let h = File::options().write(true).open(&part)?;
-                    h.set_len(entry.size)?;
-                    h.sync_all()?;
-                } else if !part.exists() {
-                    std::fs::create_dir_all(part.parent().unwrap())?;
-                    File::create(&part)?.sync_all()?;
-                }
-                // The full bitmap is stored before the file moves, so the
-                // staging file is never mistaken for a partial one.
-                rf.dirty = 0;
-                let _ = store.save_bitmap(&self.rec.id, f, &rf.bitmap);
-                let target = manifest::safe_join(&dest, &entry.path)?;
-                if let Some(p) = target.parent() {
-                    std::fs::create_dir_all(p)?;
-                }
-                // Record where the file goes before moving it: a crash in
-                // between then finishes the move on restart (see
-                // `init_receiver`) instead of fetching the file again.
-                let placed = fsio::place(&part, &target, |target| {
-                    self.rec.finished[fi] = Some(target.to_path_buf());
-                    store.save_transfer(&self.rec)
-                });
-                let target = placed.inspect_err(|_| {
-                    self.rec.finished[fi] = None;
-                    let _ = store.save_transfer(&self.rec);
-                })?;
-                if let Some(p) = target.parent() {
-                    fsio::sync_dir(p);
-                }
-                fsio::apply_metadata(&target, entry.mode, entry.mtime);
-                Ok(target)
-            })();
-            match res {
-                Ok(p) => {
-                    out.files_completed.push((f, p));
-                }
-                Err(e) => {
-                    tracing::warn!("finalising {}: {e}", entry.path);
-                    out.pause = Some(describe_write_error(&e, &entry.path, &dest, "move it into"));
-                }
-            }
-        }
-        let settled = self.settle();
-        out.transfer_completed = settled == Some(true);
-        if settled.is_some() || !out.files_completed.is_empty() {
-            self.touch(store);
-        }
-        out
-    }
-
-    /// Once every accepted file is finished or given up on, end the
-    /// transfer: Completed if anything arrived, Failed if nothing could.
-    /// Returns Some(completed) when the status changed. A sender only
-    /// learns that files arrived from the receiver's Done, so on its own it
-    /// can only end the transfer as Failed.
-    fn settle(&mut self) -> Option<bool> {
-        if self.rec.status != Status::Active || self.rec.accepted.is_empty() {
-            return None;
-        }
-        let all_failed = self.live_files().next().is_none();
-        let open = match self.rec.role {
-            Role::Receiver => {
-                let unfinished = |f: u32| {
-                    self.rec
-                        .finished
-                        .get(f as usize)
-                        .is_none_or(|p| p.is_none())
-                };
-                let wanted_open = self
-                    .live_files()
-                    .any(|f| unfinished(f) && self.priority(f) != FilePriority::Skip);
-                let any_finished = self.live_files().any(|f| !unfinished(f));
-                // Skipped files don't hold the transfer open, but one where
-                // every file is skipped waits rather than "completing".
-                wanted_open || (!any_finished && !all_failed)
-            }
-            Role::Sender => !all_failed,
-        };
-        if open {
-            return None;
-        }
-        if self.rec.role == Role::Receiver {
-            let skipped: Vec<u32> = self
-                .live_files()
-                .filter(|&f| {
-                    self.priority(f) == FilePriority::Skip
-                        && self
-                            .rec
-                            .finished
-                            .get(f as usize)
-                            .is_none_or(|p| p.is_none())
-                })
-                .collect();
-            for f in skipped {
-                self.rec
-                    .failed
-                    .insert(f, "Skipped: you chose not to download this file".into());
-            }
-        }
-        self.inflight.clear();
-        self.hash_inflight.clear();
-        if all_failed {
-            // Partial data stays so that a retry can pick up where it left off.
-            let reason = match self.rec.failed.values().next() {
-                Some(r) if self.rec.failed.len() == 1 => r.clone(),
-                _ => "none of the files could be sent".to_string(),
-            };
-            self.rec.status = Status::Failed { reason };
-            return Some(false);
-        }
-        self.rec.status = Status::Completed;
-        self.rec.notify_pending = true;
-        if let Some(s) = self.staging_dir() {
-            let _ = std::fs::remove_dir_all(s);
-        }
-        Some(true)
-    }
-
-    /// Delete the files that modules made for it: it's over.
-    fn forget_made(&mut self) {
-        if let Some(made) = self.rec.made.take() {
-            let _ = std::fs::remove_dir_all(made);
-        }
-    }
-
-    fn retry(&mut self) {
-        self.rec.status = if self.rec.accepted.is_empty() {
-            Status::Offered
-        } else {
-            Status::Active
-        };
-        self.rec.failed.clear();
-        self.bad = 0;
-        self.hashes.iter_mut().for_each(|h| *h = None);
-    }
-
-    /// Whether this goes on now that the peer does. If it only failed because
-    /// none of the files could be read there, they can be again.
-    fn goes_on(&mut self) -> bool {
-        if !matches!(self.rec.status, Status::Failed { .. }) {
-            return true;
-        }
-        let gone = self.rec.role == Role::Receiver && self.live_files().next().is_none();
-        if gone {
-            self.retry();
-        }
-        gone
-    }
-
-    /// The user has had enough, and the peer has to know.
-    fn cancel(&mut self, reason: String, keep_partial: bool, store: &dyn StateStore) {
-        self.rec.status = Status::Cancelled {
-            by_local: true,
-            reason,
-        };
-        self.rec.notify_pending = true;
-        self.touch(store);
-        self.cleanup(keep_partial);
-    }
-
-    fn cleanup(&mut self, keep_partial: bool) {
-        self.forget_made();
-        self.inflight.clear();
-        self.hash_inflight.clear();
-        for rf in self.files.iter_mut().flatten() {
-            rf.handle = None;
-        }
-        if self.rec.role == Role::Receiver && !keep_partial {
-            if let Some(s) = self.staging_dir() {
-                let _ = std::fs::remove_dir_all(s);
-            }
-        }
-    }
-
-    fn file_complete(&self, i: usize) -> bool {
-        match self.rec.role {
-            Role::Receiver => self.rec.finished.get(i).is_some_and(|f| f.is_some()),
-            Role::Sender => {
-                self.rec.status == Status::Completed
-                    && self.rec.wants(i as u32)
-                    && !self.rec.failed.contains_key(&(i as u32))
-            }
-        }
-    }
-
-    /// Fill chunks found identical to ones already stored, by copying them
-    /// from disk. A copy that can't be read back (or no longer matches) is
-    /// forgotten, and the chunk is fetched from the sender instead.
-    fn copy_duplicates(&mut self, cfg: &NodeConfig, store: &dyn StateStore) -> Vec<ChunkOutcome> {
-        if !cfg.dedup {
-            self.copies.clear();
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for (f, idx, sf, si) in std::mem::take(&mut self.copies) {
-            let Some(h) = self
-                .files
-                .get(f as usize)
-                .and_then(|r| r.as_ref()?.hashes.as_ref().map(|h| h[idx as usize]))
-            else {
-                continue;
-            };
-            let data = self
-                .read_stored(sf, si)
-                .filter(|d| manifest::chunk_hash(d) == h);
-            let Some(data) = data else {
-                self.have_at.remove(&h);
-                continue;
-            };
-            match self.on_chunk(f, idx, &data, cfg, store) {
-                Ok(o) => {
-                    self.copied(f, idx, data.len());
-                    out.push(o);
-                }
-                Err(_) => {
-                    self.have_at.remove(&h);
-                }
-            }
-        }
-        out
-    }
-
-    /// This chunk didn't have to be sent.
-    fn copied(&mut self, f: u32, idx: u64, len: usize) {
-        let count = self.file_chunk_count(f as usize).unwrap_or(0);
-        self.deduped[f as usize]
-            .get_or_insert_with(|| Bitmap::new(count))
-            .set(idx);
-        self.dedup_bytes += len as u64;
-    }
-
-    /// A verified chunk we stored earlier, read back from its staging file
-    /// (or its final place, if that file is finished).
-    fn read_stored(&self, f: u32, i: u64) -> Option<Vec<u8>> {
-        let fi = f as usize;
-        let path = self
-            .rec
-            .finished
-            .get(fi)
-            .cloned()
-            .flatten()
-            .or_else(|| self.part_path(f))?;
-        let (off, len) = self.chunk_span(fi, i)?;
-        let mut buf = vec![0u8; len as usize];
-        let file = File::open(path).ok()?;
-        fsio::read_at(&file, &mut buf, off).ok()?;
-        meter().add(Io::DiskRead, buf.len());
-        Some(buf)
-    }
-
-    fn map(&self) -> TransferMap {
-        let files: Vec<u32> = if self.rec.accepted.is_empty() {
-            (0..self.manifest.files.len() as u32).collect()
-        } else {
-            self.rec.accepted.clone()
-        };
-        let total: u64 = files
-            .iter()
-            .map(|&f| self.manifest.files[f as usize].size)
-            .sum();
-        let chunks: u64 = files
-            .iter()
-            .map(|&f| self.file_chunk_count(f as usize).unwrap_or(0))
-            .sum();
-        let mut m = TransferMap {
-            total_bytes: total,
-            chunk_size: self.manifest.chunk_size,
-            chunks,
-            wire_bytes: self.wire_bytes,
-            raw_bytes: self.raw_bytes,
-            dedup_bytes: self.dedup_bytes,
-            ..Default::default()
-        };
-        let n = chunks.min(512) as usize;
-        let mut have = vec![0u64; n];
-        let mut weight = vec![0u64; n];
-        m.flags = vec![0; n];
-        let mut off = 0u64;
-        for &f in &files {
-            let fi = f as usize;
-            let size = self.manifest.files[fi].size;
-            m.files.push(FileSpan {
-                index: f,
-                offset: off,
-                size,
-            });
-            if n == 0 || total == 0 {
-                continue;
-            }
-            let complete = self.file_complete(fi);
-            let failed = self.rec.failed.contains_key(&f);
-            let bm = self.progress_bitmap(fi);
-            let sent = self.sent.get(fi).and_then(|b| b.as_ref());
-            let dedup = self.deduped.get(fi).and_then(|b| b.as_ref());
-            let fc = self.file_chunk_count(fi).unwrap_or(0);
-            for i in 0..fc {
-                let Some((rel_off, chunk_len)) = self.chunk_span(fi, i) else {
-                    continue;
-                };
-                let start = off + rel_off;
-                let len = chunk_len as u64;
-                let done = complete || bm.is_some_and(|b| b.get(i));
-                let mut flag = 0;
-                if failed {
-                    flag |= MAP_FAILED;
-                }
-                if !done {
-                    match self.rec.role {
-                        Role::Receiver if self.inflight.contains_key(&(f, i)) => {
-                            flag |= MAP_IN_FLIGHT
-                        }
-                        Role::Sender if self.peer_acks && sent.is_some_and(|b| b.get(i)) => {
-                            flag |= MAP_SENT
-                        }
-                        _ => {}
-                    }
-                }
-                if dedup.is_some_and(|b| b.get(i)) {
-                    flag |= MAP_DEDUP;
-                }
-                let c0 = (start as u128 * n as u128 / total as u128) as usize;
-                let c1 = (((start + len.max(1) - 1) as u128 * n as u128 / total as u128) as usize)
-                    .min(n - 1);
-                for c in c0..=c1 {
-                    weight[c] += 1;
-                    if done {
-                        have[c] += 1;
-                    }
-                    m.flags[c] |= flag;
-                }
-            }
-            off += size;
-        }
-        m.done = have
-            .iter()
-            .zip(&weight)
-            .map(|(&h, &w)| (h * 255).checked_div(w).unwrap_or(0) as u8)
-            .collect();
-        m
-    }
-
-    fn worth_compressing(&self, f: usize) -> bool {
-        match self.zstats.get(f) {
-            Some(z) if z.misses >= 4 => z.tries % 32 == 0,
-            Some(_) => true,
-            None => false,
-        }
-    }
-
-    /// Chunks we hold (receiver) or have sent (sender) for file `i`.
-    fn progress_bitmap(&self, i: usize) -> Option<&Bitmap> {
-        match self.rec.role {
-            Role::Receiver => self
-                .files
-                .get(i)
-                .and_then(|f| f.as_ref())
-                .map(|rf| &rf.bitmap),
-            Role::Sender if self.peer_acks => self.acked.get(i).and_then(|b| b.as_ref()),
-            Role::Sender => self.sent.get(i).and_then(|b| b.as_ref()),
-        }
-    }
-
-    fn file_bytes_done(&self, i: usize) -> u64 {
-        if self.file_complete(i) {
-            return self.manifest.files[i].size;
-        }
-        let Some(bm) = self.progress_bitmap(i) else {
-            return 0;
-        };
-        if bm.is_empty() {
-            return 0;
-        }
-        let size = self.manifest.files[i].size;
-        if self.is_cdc() {
-            let mut n = 0u64;
-            for idx in 0..bm.len() {
-                if bm.get(idx) {
-                    if let Some((_, len)) = self.chunk_span(i, idx) {
-                        n += len as u64;
-                    }
-                }
-            }
-            return n.min(size);
-        }
-        let cs = self.manifest.chunk_size as u64;
-        let mut n = bm.count() * cs;
-        if size > 0 && bm.get(bm.len() - 1) {
-            n = n - cs + (size - (bm.len() - 1) * cs);
-        }
-        n.min(size)
-    }
-
-    fn bytes_total(&self) -> u64 {
-        if self.rec.accepted.is_empty() {
-            return self.manifest.total_size();
-        }
-        self.counted_files()
-            .map(|f| self.manifest.files[f as usize].size)
-            .sum()
-    }
-
-    /// Files that count towards progress: live ones the receiver hasn't
-    /// chosen to skip.
-    fn counted_files(&self) -> impl Iterator<Item = u32> + '_ {
-        self.live_files().filter(|&f| {
-            self.rec.role == Role::Sender
-                || self.priority(f) != FilePriority::Skip
-                || self
-                    .rec
-                    .finished
-                    .get(f as usize)
-                    .is_some_and(|p| p.is_some())
-        })
-    }
-
-    /// Accepted files that have not been given up on.
-    fn live_files(&self) -> impl Iterator<Item = u32> + '_ {
-        self.rec
-            .accepted
-            .iter()
-            .copied()
-            .filter(|f| !self.rec.failed.contains_key(f))
-    }
-
-    fn bytes_done(&self) -> u64 {
-        if self.rec.status == Status::Completed {
-            return self.bytes_total();
-        }
-        self.counted_files()
-            .map(|f| self.file_bytes_done(f as usize))
-            .sum()
     }
 }
 
-/// Convenience: the default state/download dirs for this OS.
-/// Plaintext of a sealed (mailbox) transfer.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SealedPayload {
-    manifest: SignedManifest,
-    files: Vec<serde_bytes::ByteBuf>,
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.over();
+    }
+}
+
+/// Ask a disk that may take its time, without holding up others.
+fn waiting<R>(what: impl FnOnce() -> R) -> R {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(what),
+        _ => what(),
+    }
 }
 
 pub fn default_dirs(app: &str) -> (PathBuf, PathBuf) {
@@ -6543,6 +3749,3 @@ pub fn default_dirs(app: &str) -> (PathBuf, PathBuf) {
         });
     (state.join(app), home.join("Downloads"))
 }
-
-#[allow(dead_code)]
-fn _assert_send(_: &Path) {}

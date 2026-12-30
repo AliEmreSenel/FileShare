@@ -3,21 +3,23 @@
 
 use crate::pass::{SignedRelayPass, MAX_PASSES_PER_AUTH};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use fileshare_core::id::PeerId;
+use fileshare_core::id::{PeerId, Purpose};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::str::FromStr;
-
-/// Starts the signature of a login at a server known by its name.
-pub const AUTH_CONTEXT: &[u8] = b"fileshare v2 rendezvous auth\0";
-
-/// Starts the signature of a login at a server known by its key.
-pub const KEY_LOGIN_CONTEXT: &[u8] = b"fileshare v2 rendezvous login\0";
 
 /// What a server's challenge says if it takes logins by key.
 pub const LOGIN_BY_KEY: u8 = 2;
 
-/// Maximum JSON text frame accepted by client or server (covers 1 MiB base64 mailbox put + JSON framing).
+/// To read into, for each connection. It's all written to each time, so it isn't
+/// as large as it may be. What's larger still fits.
+#[cfg(not(target_os = "wasi"))]
+pub(crate) const READ_BUFFER: usize = 16 << 10;
+
+/// Maximum JSON text frame accepted by client or server.
 pub const MAX_TEXT_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+/// Bytes a second that are expected of any connection.
+pub const SLOWEST: u64 = 8 * 1024;
 
 /// Maximum payload carried in a single binary relay frame.
 pub const MAX_RELAY_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -30,9 +32,6 @@ pub const MAX_SIGNED_RECORD_WIRE_BYTES: usize = 16 * 1024;
 
 /// Maximum length of a nameplate string.
 pub const MAX_NAMEPLATE_LEN: usize = 32;
-
-/// Maximum length of a mailbox item id (`mid`).
-pub const MAX_MAILBOX_ID_LEN: usize = 64;
 
 /// Maximum records returned in a single `records` response.
 pub const MAX_RECORDS_PER_RESPONSE: usize = 64;
@@ -114,8 +113,6 @@ pub struct Limits {
     pub max_signal_bytes: usize,
     pub relay_bytes_per_sec: u64,
     pub relay_max_channels: usize,
-    pub mailbox_max_bytes: usize,
-    pub mailbox_max_items: usize,
     pub nameplate_ttl_secs: u64,
     pub record_ttl_secs: u64,
     #[serde(default)]
@@ -129,9 +126,6 @@ pub struct Limits {
     /// presents only passes from these issuers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pass_issuers: Vec<PeerId>,
-    /// Optional operator group tags advertised by this relay.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub groups: Vec<String>,
 }
 
 /// Relay access policy, as advertised to clients.
@@ -178,6 +172,9 @@ pub struct TurnCredential {
     pub password: String,
     /// Unix seconds after which the TURN server refuses the login.
     pub expires: u64,
+    /// How many seconds that is from now on, for those with another clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lasts: Option<u64>,
 }
 
 impl std::fmt::Debug for TurnCredential {
@@ -200,15 +197,12 @@ impl Default for Limits {
             max_signal_bytes: 16_384,
             relay_bytes_per_sec: 5_242_880,
             relay_max_channels: 8,
-            mailbox_max_bytes: 1_048_576,
-            mailbox_max_items: 32,
             nameplate_ttl_secs: 600,
             record_ttl_secs: 3600,
             stun: Vec::new(),
             turn: Vec::new(),
             relay_access: RelayAccess::Open,
             pass_issuers: Vec::new(),
-            groups: Vec::new(),
         }
     }
 }
@@ -263,16 +257,6 @@ mod serde_peer_id {
     }
 }
 
-/// Summary metadata for a stored mailbox item.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MailboxEntry {
-    pub mid: String,
-    #[serde(with = "serde_peer_id")]
-    pub from: PeerId,
-    pub size: usize,
-    pub expires: u64,
-}
-
 /// Messages sent from Client -> Server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -321,24 +305,6 @@ pub enum ClientMsg {
     },
     RelayClose {
         chan: u32,
-    },
-    MailboxPut {
-        id: u64,
-        #[serde(with = "serde_peer_id")]
-        to: PeerId,
-        blob: B64Bytes,
-        ttl: u64,
-    },
-    MailboxList {
-        id: u64,
-    },
-    MailboxGet {
-        id: u64,
-        mid: String,
-    },
-    MailboxDelete {
-        id: u64,
-        mid: String,
     },
     RelayUsage {
         id: u64,
@@ -415,17 +381,12 @@ pub enum ServerMsg {
     },
     RelayClose {
         chan: u32,
-    },
-    Mailbox {
-        id: u64,
-        items: Vec<MailboxEntry>,
-    },
-    MailboxItem {
-        id: u64,
-        mid: String,
-        #[serde(with = "serde_peer_id")]
-        from: PeerId,
-        blob: B64Bytes,
+        /// Why, if it wasn't the other device that closed it. Older servers
+        /// said so in an [`ServerMsg::Error`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     RelayUsage {
         id: u64,
@@ -508,9 +469,6 @@ impl ClientMsg {
             }
             | ClientMsg::LookupNameplate { nameplate: np, .. }
             | ClientMsg::ReleaseNameplate { nameplate: np } => validate_nameplate(np),
-            ClientMsg::MailboxGet { mid, .. } | ClientMsg::MailboxDelete { mid, .. } => {
-                validate_mid(mid)
-            }
             _ => Ok(()),
         }
     }
@@ -579,7 +537,6 @@ impl ServerMsg {
                 Ok(())
             }
             ServerMsg::Nameplate { nameplate, .. } => validate_nameplate(nameplate),
-            ServerMsg::MailboxItem { mid, .. } => validate_mid(mid),
             _ => Ok(()),
         }
     }
@@ -603,40 +560,21 @@ pub fn validate_nameplate(np: &str) -> Result<(), ProtoError> {
     Ok(())
 }
 
-/// Validate a mailbox item identifier.
-pub fn validate_mid(mid: &str) -> Result<(), ProtoError> {
-    if mid.is_empty() || mid.len() > MAX_MAILBOX_ID_LEN {
-        return Err(ProtoError::InvalidField(
-            "mailbox id length out of range".into(),
-        ));
-    }
-    if !mid
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err(ProtoError::InvalidField(
-            "mailbox id contains invalid characters".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// What a device signs to log in at a server that it knows by its key.
-///
-/// This and [`auth_signing_input`] say which server is meant, so that a login
-/// is worth nothing at any other. The one it's for could pass it on.
-pub fn key_login_signing_input(nonce: &[u8; 32], server: &PeerId) -> Vec<u8> {
-    [KEY_LOGIN_CONTEXT, nonce, &server.0].concat()
-}
-
-/// What a device signs to log in at a server that it only knows by its name:
-/// `'fileshare v2 rendezvous auth\0' || nonce || host`.
-pub fn auth_signing_input(nonce: &[u8; 32], host: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(AUTH_CONTEXT.len() + 32 + host.len());
-    out.extend_from_slice(AUTH_CONTEXT);
-    out.extend_from_slice(nonce);
-    out.extend_from_slice(host.as_bytes());
-    out
+/// What `peer` signed to log in, if it did: for the server with this key, or for one that it only
+/// knows as `host`. So a login is worth nothing at any other. The one it's for could pass it on.
+pub fn signed_login(
+    nonce: &[u8; 32],
+    (server, host): (&PeerId, &str),
+    peer: &PeerId,
+    sig: &[u8; 64],
+) -> Option<Purpose> {
+    let by_key = (Purpose::LoginByKey, &server.0[..]);
+    let by_name = (Purpose::LoginByName, host.as_bytes());
+    let signed = |(what, server): &(_, &[u8])| peer.verify(*what, &[nonce, server], sig).is_ok();
+    [by_key, by_name]
+        .into_iter()
+        .find(signed)
+        .map(|(what, _)| what)
 }
 
 /// Encode a binary relay frame (`u32be channel | payload`).
@@ -743,5 +681,27 @@ mod tests {
 
         let bad_np = r#"{"t":"lookup_nameplate","id":1,"nameplate":"../evil"}"#;
         assert!(ClientMsg::decode_json(bad_np, MAX_TEXT_FRAME_BYTES).is_err());
+    }
+
+    #[test]
+    fn a_login_is_for_one_server_and_one_time() {
+        let (me, server, other) = (
+            Identity::generate(),
+            Identity::generate().peer_id(),
+            Identity::generate().peer_id(),
+        );
+        for (what, says) in [
+            (Purpose::LoginByKey, &server.0[..]),
+            (Purpose::LoginByName, b"here"),
+        ] {
+            let sig = me.sign(what, &[&[1; 32], says]);
+            let at =
+                |nonce, server, host, who| signed_login(&[nonce; 32], (server, host), who, &sig);
+            let by = &me.peer_id();
+            assert_eq!(at(1, &server, "here", by), Some(what));
+            assert_eq!(at(2, &server, "here", by), None);
+            assert_eq!(at(1, &other, "there", by), None);
+            assert_eq!(at(1, &server, "here", &other), None);
+        }
     }
 }

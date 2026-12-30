@@ -48,12 +48,16 @@ mod built {
                 &[Capability::Discover],
             )
         }
-        fn on(&self, cfg: &DaemonConfig) -> bool {
-            cfg.discovery.lan
+        fn setting(&self) -> Option<&'static str> {
+            Some("discovery.lan")
         }
         async fn register(&self, setup: &mut Setup) -> Result<()> {
-            let tuning = discovery_backend_config(&setup.config()).lan;
-            match fileshare_discovery::LanDiscovery::new(tuning, &setup.identity) {
+            let tuning = settings(&setup.config()).lan;
+            match fileshare_discovery::LanDiscovery::new(
+                tuning,
+                &setup.identity,
+                setup.circle.clone(),
+            ) {
                 Ok(lan) => {
                     let lan = std::sync::Arc::new(lan);
                     setup.discovery(lan.clone());
@@ -98,20 +102,20 @@ mod built {
             let can = [Capability::Discover];
             Manifest::built_in(self.0, Kind::Discovery, name, description, &can)
         }
-        fn on(&self, cfg: &DaemonConfig) -> bool {
-            match self.0 {
-                "mainline" => cfg.discovery.mainline,
-                "kad" => cfg.discovery.kad,
-                _ => cfg.discovery.nostr,
-            }
+        fn setting(&self) -> Option<&'static str> {
+            Some(match self.0 {
+                "mainline" => "discovery.mainline",
+                "kad" => "discovery.kad",
+                _ => "discovery.nostr",
+            })
         }
         async fn register(&self, setup: &mut Setup) -> Result<()> {
-            let mut dc = discovery_backend_config(&setup.config());
+            let mut dc = settings(&setup.config());
             dc.lan.enabled = false;
             dc.mainline.enabled &= self.0 == "mainline";
             dc.kad.enabled &= self.0 == "kad";
             dc.nostr.enabled &= self.0 == "nostr";
-            for d in fileshare_discovery::build(&dc, &setup.identity) {
+            for d in fileshare_discovery::build(&dc, &setup.identity, setup.circle.clone()) {
                 setup.discovery(d);
             }
             Ok(())
@@ -121,7 +125,7 @@ mod built {
     /// Backend tuning for the decentralised discovery crate: `[discovery.backends.*]`
     /// tables in the daemon config, with the simple `discovery.<name>` booleans
     /// (and `discovery.nostr_relays`) taking precedence.
-    fn discovery_backend_config(cfg: &DaemonConfig) -> DiscoveryConfig {
+    pub(crate) fn settings(cfg: &DaemonConfig) -> DiscoveryConfig {
         let mut dc: DiscoveryConfig =
             match toml::Value::Table(cfg.discovery.backends.clone()).try_into() {
                 Ok(dc) => dc,
@@ -132,11 +136,23 @@ mod built {
             };
         dc.lan.enabled = cfg.discovery.lan;
         dc.mainline.enabled = cfg.discovery.mainline;
+        dc.mainline.known_nodes = Some(cfg.resolve_dirs().0.join("dht-nodes"));
         dc.kad.enabled = cfg.discovery.kad;
         dc.nostr.enabled = cfg.discovery.nostr;
         if !cfg.discovery.nostr_relays.is_empty() {
             dc.nostr.relays = cfg.discovery.nostr_relays.clone();
         }
         dc
+    }
+
+    /// The Nostr relays where peer relays are looked for and announced: the
+    /// ones devices are found through, or those that were named.
+    #[cfg(feature = "discovery-nostr")]
+    pub(crate) fn nostr_relays(cfg: &DaemonConfig) -> Vec<String> {
+        let used = cfg.discovery.nostr || !cfg.discovery.nostr_relays.is_empty();
+        match used {
+            true => settings(cfg).nostr.relays,
+            false => Vec::new(),
+        }
     }
 }

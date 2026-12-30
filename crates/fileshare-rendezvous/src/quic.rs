@@ -2,12 +2,12 @@
 
 use crate::open::{Opened, To};
 use crate::proto::{
-    HubFrame, HubTransportError, Pulse, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES,
+    HubFrame, HubTransportError, Pulse, MAX_RELAY_FRAME_BYTES, MAX_TEXT_FRAME_BYTES, READ_BUFFER,
 };
 use crate::server::Hub;
 use fileshare_core::{
     id::PeerId,
-    interface::{name_of, route_to},
+    interface::{first_of, name_of, route_to},
     Error, Identity, Result,
 };
 use futures::{channel::mpsc as fmpsc, Sink, Stream, StreamExt};
@@ -23,10 +23,11 @@ use rustls::{
     CertificateError, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
 use std::{
+    future::Future,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex},
-    task::{Context, Poll},
+    task::{ready, Context, Poll},
     time::Duration,
 };
 use tokio::{
@@ -443,6 +444,7 @@ pub async fn serve_tls_ws_listener(
     mut shut: watch::Receiver<bool>,
 ) {
     let acceptor = TlsAcceptor::from(tls);
+    let mut begun = hub.config().begun();
     loop {
         let accepted = tokio::select! {
             _ = shut.changed() => break,
@@ -456,9 +458,10 @@ pub async fn serve_tls_ws_listener(
                 continue;
             }
         };
+        let _ = tcp.set_nodelay(true);
         let acceptor = acceptor.clone();
         let hub = hub.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let Ok(Ok(tls_stream)) =
                 tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await
             else {
@@ -470,6 +473,7 @@ pub async fn serve_tls_ws_listener(
             let max_frame = MAX_TEXT_FRAME_BYTES.max(MAX_RELAY_FRAME_BYTES);
             ws_cfg.max_message_size = Some(max_frame);
             ws_cfg.max_frame_size = Some(max_frame);
+            ws_cfg.read_buffer_size = READ_BUFFER;
             let upgraded = tokio::time::timeout(
                 Duration::from_secs(10),
                 accept_hdr_async_with_config(
@@ -499,9 +503,13 @@ pub async fn serve_tls_ws_listener(
                 return;
             };
             let host = captured_host.lock().unwrap().clone();
-            hub.serve_stream(TungsteniteHubAdapter::new(ws), peer_addr, host)
-                .await;
+            // It's counted there from now on.
+            tokio::spawn(async move {
+                hub.serve_stream(TungsteniteHubAdapter::new(ws), peer_addr, host)
+                    .await
+            });
         });
+        begun.add(Some(peer_addr.ip()), task.abort_handle());
     }
 }
 
@@ -511,7 +519,7 @@ pub struct HubQuicStream {
     out_tx: fmpsc::Sender<HubFrame>,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
-    _conn: Option<Connection>,
+    _conn: Connection,
     _endpoint: Option<Endpoint>,
 }
 
@@ -526,11 +534,12 @@ impl HubQuicStream {
     pub fn new(
         mut send: SendStream,
         mut recv: RecvStream,
-        conn: Option<Connection>,
+        conn: Connection,
         endpoint: Option<Endpoint>,
     ) -> Self {
-        let (in_tx, in_rx) = mpsc::channel(128);
-        let (out_tx, mut out_rx) = fmpsc::channel::<HubFrame>(128);
+        // QUIC itself holds what's on its way.
+        let (in_tx, in_rx) = mpsc::channel(1);
+        let (out_tx, mut out_rx) = fmpsc::channel::<HubFrame>(1);
 
         let reader = tokio::spawn(async move {
             loop {
@@ -588,8 +597,12 @@ impl HubQuicStream {
             }
         });
 
+        let to = conn.clone();
         let writer = tokio::spawn(async move {
             while let Some(frame) = out_rx.next().await {
+                let path = to.stats().path;
+                let room = fileshare_core::quic::room(path.cwnd, path.rtt, WINDOW.into());
+                to.set_send_window(room);
                 let (kind, bytes): (u8, &[u8]) = match &frame {
                     HubFrame::Text(s) => (FRAME_TEXT, s.as_bytes()),
                     HubFrame::Binary(b) => (FRAME_BINARY, b.as_slice()),
@@ -603,6 +616,7 @@ impl HubQuicStream {
                 }
             }
             let _ = send.finish();
+            let _ = send.stopped().await;
         });
 
         Self {
@@ -658,16 +672,26 @@ impl Sink<HubFrame> for HubQuicStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::result::Result<(), Self::Error>> {
-        Pin::new(&mut self.out_tx)
-            .poll_close(cx)
-            .map_err(|e| HubTransportError(e.to_string()))
+        let closed = ready!(Pin::new(&mut self.out_tx).poll_close(cx));
+        // What hasn't arrived by the time this is dropped goes with the connection.
+        if !self.writer.is_finished() {
+            let _ = ready!(Pin::new(&mut self.writer).poll(cx));
+        }
+        Poll::Ready(closed.map_err(|e| HubTransportError(e.to_string())))
     }
 }
+
+/// What's on its way is at most this: by default just enough for 100 Mbit/s when
+/// an answer takes 100 ms. A server keeps as much for each device.
+const WINDOW: u32 = 4 << 20;
 
 fn quic_transport_config() -> Arc<quinn::TransportConfig> {
     let mut cfg = quinn::TransportConfig::default();
     cfg.max_concurrent_bidi_streams(2u8.into());
     cfg.max_concurrent_uni_streams(0u8.into());
+    cfg.stream_receive_window(WINDOW.into());
+    cfg.send_window(WINDOW.into());
+    cfg.congestion_controller_factory(fileshare_core::quic::pace());
     cfg.keep_alive_interval(Some(Duration::from_secs(10)));
     if let Ok(idle) = Duration::from_secs(30).try_into() {
         cfg.max_idle_timeout(Some(idle));
@@ -692,6 +716,7 @@ pub fn bind_quic_server(
 
 /// Accept QUIC relay sessions on `endpoint` and drive each through [`Hub::serve_stream`].
 pub async fn serve_quic(endpoint: Endpoint, hub: Arc<Hub>, mut shut: watch::Receiver<bool>) {
+    let mut begun = hub.config().begun();
     loop {
         let incoming = tokio::select! {
             _ = shut.changed() => break,
@@ -700,8 +725,14 @@ pub async fn serve_quic(endpoint: Endpoint, hub: Arc<Hub>, mut shut: watch::Rece
                 None => break,
             },
         };
+        // Anyone can write any address on a datagram.
+        if begun.is_busy() && !incoming.remote_address_validated() {
+            let _ = incoming.retry();
+            continue;
+        }
+        let from = incoming.remote_address().ip();
         let hub = hub.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(10), incoming).await else {
                 return;
             };
@@ -716,9 +747,10 @@ pub async fn serve_quic(endpoint: Endpoint, hub: Arc<Hub>, mut shut: watch::Rece
             else {
                 return;
             };
-            let stream = HubQuicStream::new(send, recv, Some(conn), None);
-            hub.serve_stream(stream, remote, host).await;
+            let stream = HubQuicStream::new(send, recv, conn, None);
+            tokio::spawn(async move { hub.serve_stream(stream, remote, host).await });
         });
+        begun.add(Some(from), task.abort_handle());
     }
     endpoint.close(0u32.into(), b"shutdown");
 }
@@ -747,31 +779,6 @@ pub(crate) async fn connect_quic(to: To<'_>) -> Result<Opened> {
         .host_str()
         .ok_or_else(|| Error::malformed("quic URL missing host"))?;
     let host_clean = host_str.trim_start_matches('[').trim_end_matches(']');
-    let target = tokio::net::lookup_host((host_clean, port))
-        .await?
-        .next()
-        .ok_or_else(|| Error::NotFound(format!("cannot resolve {host_clean}:{port}")))?;
-
-    let mut endpoint = match to.from {
-        Some(from) => Endpoint::new(
-            quinn::EndpointConfig::default(),
-            None,
-            from.socket(target, socket2::Type::DGRAM)?.into(),
-            Arc::new(quinn::TokioRuntime),
-        )?,
-        None if target.is_ipv6() => Endpoint::client((Ipv6Addr::UNSPECIFIED, 0).into())?,
-        None => Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into())?,
-    };
-
-    let key = Arc::new(Mutex::new(None));
-    let tls = client_tls_config(to.expected, Some(key.clone()), Some(QUIC_ALPN))?;
-    let mut quic_cfg = quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from((*tls).clone())
-            .map_err(|e| Error::Other(format!("quinn client config: {e}")))?,
-    ));
-    quic_cfg.transport_config(quic_transport_config());
-    endpoint.set_default_client_config(quic_cfg);
-
     let server_name = ServerName::try_from(host_clean.to_string())
         .or_else(|_| ServerName::try_from("fileshare.invalid".to_string()))
         .map_err(|_| Error::malformed("invalid QUIC server name"))?;
@@ -781,18 +788,42 @@ pub(crate) async fn connect_quic(to: To<'_>) -> Result<Opened> {
         _ => "fileshare.invalid".to_string(),
     };
 
-    let connecting = endpoint
-        .connect(target, &sni)
-        .map_err(|e| Error::Io(std::io::Error::other(e)))?;
-    let conn = tokio::time::timeout(to.timeout, connecting)
-        .await
-        .map_err(|_| Error::Timeout)?
-        .map_err(|e| {
-            Error::Io(std::io::Error::new(
-                std::io::ErrorKind::ConnectionRefused,
-                e,
-            ))
-        })?;
+    let connect = |target: SocketAddr, _| {
+        let sni = &sni;
+        async move {
+            let mut endpoint = match to.from {
+                Some(from) => Endpoint::new(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    from.socket(target, socket2::Type::DGRAM)?.into(),
+                    Arc::new(quinn::TokioRuntime),
+                )?,
+                None if target.is_ipv6() => Endpoint::client((Ipv6Addr::UNSPECIFIED, 0).into())?,
+                None => Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into())?,
+            };
+            let key = Arc::new(Mutex::new(None));
+            let tls = client_tls_config(to.expected, Some(key.clone()), Some(QUIC_ALPN))?;
+            let mut quic_cfg = quinn::ClientConfig::new(Arc::new(
+                QuicClientConfig::try_from((*tls).clone())
+                    .map_err(|e| Error::Other(format!("quinn client config: {e}")))?,
+            ));
+            quic_cfg.transport_config(quic_transport_config());
+            endpoint.set_default_client_config(quic_cfg);
+            let connecting = endpoint
+                .connect(target, sni)
+                .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+            let refused = |e| std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e);
+            let conn = connecting.await.map_err(refused)?;
+            let key = *key.lock().unwrap();
+            Ok::<_, Error>((endpoint, conn, key, target))
+        }
+    };
+    let connected = async {
+        let all = tokio::net::lookup_host((host_clean, port)).await?;
+        first_of(all, connect).await
+    };
+    let connected = tokio::time::timeout(to.timeout, connected).await;
+    let (endpoint, conn, key, target) = connected.map_err(|_| Error::Timeout)??;
 
     let (mut send, recv) = tokio::time::timeout(to.timeout, conn.open_bi())
         .await
@@ -810,9 +841,8 @@ pub(crate) async fn connect_quic(to: To<'_>) -> Result<Opened> {
         .await
         .map_err(|e| Error::Io(std::io::Error::other(e)))?;
 
-    let key = *key.lock().unwrap();
     Ok(Opened {
-        stream: Box::pin(HubQuicStream::new(send, recv, Some(conn), Some(endpoint))),
+        stream: Box::pin(HubQuicStream::new(send, recv, conn, Some(endpoint))),
         key,
         via: match to.from {
             Some(from) => Some(from.name.clone()),

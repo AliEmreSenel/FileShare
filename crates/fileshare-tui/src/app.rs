@@ -1,15 +1,15 @@
 //! TUI application state, key handling, speed/ETA tracking, and backend actions.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use fileshare_cli::format::{human_bytes, render_qr_unicode};
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{Event, TransferSummary},
+    engine::{Event, FileSummary, Ranges, Status, TransferSummary},
     id::PeerId,
     manifest::{safe_join, TransferId},
-    store::{PeerEntry, Status},
+    store::PeerEntry,
 };
-use fileshare_ipc::{PeersUpdateParams, StatusResult};
-use qrcode::{render::unicode, QrCode};
+use fileshare_ipc::{Group, GroupPerson, StatusResult};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -67,8 +67,11 @@ impl SpeedStats {
 
 #[derive(Clone, Debug)]
 pub struct OfferModalState {
+    /// With those of its files that were asked for so far.
     pub transfer: TransferSummary,
-    pub selected: Vec<bool>,
+    /// Files that aren't wanted, and how much they are.
+    skip: Ranges,
+    skipped: u64,
     pub cursor: usize,
     pub dest_dir: String,
     pub editing_dest: bool,
@@ -82,32 +85,54 @@ impl OfferModalState {
             .unwrap_or_else(|| default_dir.to_path_buf())
             .display()
             .to_string();
-        let selected = t.files.iter().map(|f| f.accepted).collect();
         Self {
             transfer: t,
-            selected,
+            skip: Ranges::default(),
+            skipped: 0,
             cursor: 0,
             dest_dir: dest,
             editing_dest: false,
         }
     }
 
-    pub fn selected_indices(&self) -> Vec<u32> {
-        self.transfer
-            .files
-            .iter()
-            .zip(self.selected.iter())
-            .filter_map(|(f, &on)| on.then_some(f.index))
-            .collect()
+    pub fn is_selected(&self, f: &FileSummary) -> bool {
+        !self.skip.has(f.index)
     }
 
-    pub fn selected_bytes(&self) -> u64 {
-        self.transfer
-            .files
-            .iter()
-            .zip(self.selected.iter())
-            .filter_map(|(f, &on)| on.then_some(f.size))
-            .sum()
+    /// How many files, and how much.
+    pub fn selected(&self) -> (u64, u64) {
+        let t = &self.transfer;
+        let files = t.counts.files - self.skip.count();
+        (files, t.bytes_total.saturating_sub(self.skipped))
+    }
+
+    fn toggle(&mut self) {
+        let Some(f) = self.transfer.files.get(self.cursor) else {
+            return;
+        };
+        let one = f.index..f.index + 1;
+        if self.is_selected(f) {
+            self.skipped += f.size;
+            self.skip.insert(one);
+        } else {
+            self.skipped = self.skipped.saturating_sub(f.size);
+            self.skip.remove(one);
+        }
+    }
+
+    fn select_all(&mut self, on: bool) {
+        (self.skip, self.skipped) = (Ranges::default(), 0);
+        if !on {
+            self.skip.insert(0..self.transfer.counts.files);
+            self.skipped = self.transfer.bytes_total;
+        }
+    }
+
+    /// Files from this one on are to be asked for, as the cursor is at the last one.
+    fn needs_more(&self) -> Option<u64> {
+        let there = self.transfer.files.len();
+        let more = self.cursor + 1 >= there && (there as u64) < self.transfer.counts.files;
+        more.then_some(there as u64)
     }
 
     pub fn resolved_dest_for(&self, rel: &str) -> String {
@@ -242,19 +267,8 @@ pub struct CodePairState {
 #[derive(Clone, Debug, Default)]
 pub struct RelaysModalState {
     pub relays: Vec<serde_json::Value>,
-    pub groups: Vec<String>,
     pub cursor: usize,
     pub loading: bool,
-    pub status_line: Option<String>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct IdentitiesModalState {
-    pub identities: Vec<serde_json::Value>,
-    pub default_slug: String,
-    pub cursor: usize,
-    pub creating: bool,
-    pub input: String,
     pub status_line: Option<String>,
 }
 
@@ -264,7 +278,6 @@ pub enum Modal {
     Send(SendFlowState),
     CodePair(CodePairState),
     Relays(RelaysModalState),
-    Identities(IdentitiesModalState),
     Help,
 }
 
@@ -272,11 +285,18 @@ pub enum Modal {
 pub enum DeviceRowKind {
     Contact,
     Nearby,
+    /// `asks`: the user hasn't said yet whether to be in it.
+    Group {
+        asks: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub struct DeviceRow {
-    pub peer: PeerId,
+    /// What `send` takes, and the device, if it's one.
+    pub to: String,
+    pub peer: Option<PeerId>,
+    pub blocked: bool,
     pub name: Option<String>,
     pub handle: Option<String>,
     pub fingerprint: String,
@@ -292,9 +312,16 @@ pub enum Action {
     None,
     Quit,
     Refresh,
+    /// Show this offer.
+    Look(TransferId),
+    /// Show more of its files: from this one on.
+    MoreFiles {
+        id: TransferId,
+        from: u64,
+    },
     Accept {
         id: TransferId,
-        files: Option<Vec<u32>>,
+        files: Option<Ranges>,
         dest_dir: Option<PathBuf>,
     },
     Reject {
@@ -307,6 +334,11 @@ pub enum Action {
         id: TransferId,
     },
     Cancel {
+        id: TransferId,
+        /// What's complete already, too.
+        delete: bool,
+    },
+    FinishWithout {
         id: TransferId,
     },
     Retry {
@@ -332,23 +364,13 @@ pub enum Action {
     PairCode {
         code: String,
     },
+    AnswerGroup {
+        group: String,
+        yes: bool,
+    },
     LoadMyQr,
     LoadRelays,
     DiscoverRelays,
-    StarRelay {
-        url: String,
-        starred: bool,
-    },
-    LoadIdentities,
-    CreateIdentity {
-        label: String,
-    },
-    SetDefaultIdentity {
-        slug: String,
-    },
-    DeleteIdentity {
-        slug: String,
-    },
 }
 
 pub struct App {
@@ -358,13 +380,13 @@ pub struct App {
     pub focus: Pane,
     pub peers: Vec<PeerEntry>,
     pub nearby: Vec<PeerRecord>,
+    pub groups: Vec<Group>,
     pub transfers: Vec<TransferSummary>,
     pub speeds: HashMap<TransferId, SpeedStats>,
     pub device_idx: usize,
     pub transfer_idx: usize,
     pub modal: Option<Modal>,
     pub toast: Option<(String, bool)>, // (message, is_error)
-    prompted_offers: HashSet<TransferId>,
 }
 
 impl App {
@@ -376,48 +398,102 @@ impl App {
             focus: Pane::Transfers,
             peers: Vec::new(),
             nearby: Vec::new(),
+            groups: Vec::new(),
             transfers: Vec::new(),
             speeds: HashMap::new(),
             device_idx: 0,
             transfer_idx: 0,
             modal: None,
             toast: None,
-            prompted_offers: HashSet::new(),
         }
     }
 
     pub fn devices(&self) -> Vec<DeviceRow> {
         let mut rows = Vec::new();
         let mut seen = HashSet::new();
+        let near: HashSet<_> = self.nearby.iter().map(|r| r.peer).collect();
         for p in &self.peers {
             let Some(peer) = p.peer else { continue };
+            if p.is_stranger() && !near.contains(&peer) {
+                continue;
+            }
             seen.insert(peer);
             rows.push(DeviceRow {
-                peer,
+                to: peer.to_string(),
+                peer: Some(peer),
                 name: p.name.clone(),
                 handle: p.handle.clone(),
                 fingerprint: peer.fingerprint(),
                 verified: p.verified,
+                blocked: p.blocked,
                 auto_accept: p.auto_accept,
                 addresses: p.addresses.iter().map(|a| a.to_string()).collect(),
-                kind: DeviceRowKind::Contact,
+                kind: match p.is_stranger() {
+                    true => DeviceRowKind::Nearby,
+                    false => DeviceRowKind::Contact,
+                },
             });
         }
         for r in &self.nearby {
             if seen.insert(r.peer) {
                 rows.push(DeviceRow {
-                    peer: r.peer,
+                    to: r.peer.to_string(),
+                    peer: Some(r.peer),
                     name: r.name.clone(),
                     handle: r.handle.clone(),
                     fingerprint: r.peer.fingerprint(),
                     verified: false,
+                    blocked: false,
                     auto_accept: false,
                     addresses: r.addresses.iter().map(|a| a.to_string()).collect(),
                     kind: DeviceRowKind::Nearby,
                 });
             }
         }
+        rows.extend(self.groups.iter().map(|g| {
+            let named = |p: &GroupPerson| p.name.clone().unwrap_or_else(|| "?".into());
+            let people: Vec<_> = g.owner.iter().chain(&g.people).map(named).collect();
+            DeviceRow {
+                to: g.to.clone(),
+                peer: None,
+                name: Some(g.name.clone()),
+                handle: None,
+                fingerprint: people.join(", "),
+                verified: false,
+                blocked: false,
+                auto_accept: false,
+                addresses: Vec::new(),
+                kind: DeviceRowKind::Group { asks: g.asks },
+            }
+        }));
         rows
+    }
+
+    /// Those who can be sent something.
+    pub fn targets(&self) -> Vec<DeviceRow> {
+        let mut all = self.devices();
+        all.retain(|d| !d.blocked && d.kind != DeviceRowKind::Group { asks: true });
+        all
+    }
+
+    /// The latest first.
+    pub fn offers(&self) -> impl Iterator<Item = &TransferSummary> {
+        let asks = |t: &&TransferSummary| t.status == Status::AwaitingDecision;
+        self.transfers.iter().filter(asks)
+    }
+
+    pub fn look_at(&mut self, offer: TransferSummary) {
+        let offer = OfferModalState::from_transfer(offer, &self.default_download_dir);
+        self.modal = Some(Modal::Offer(offer));
+    }
+
+    /// More files of the offer that's looked at.
+    pub fn more_files(&mut self, id: TransferId, from: u64, files: Vec<FileSummary>) {
+        if let Some(Modal::Offer(m)) = &mut self.modal {
+            if m.transfer.id == id && m.transfer.files.len() as u64 == from {
+                m.transfer.files.extend(files);
+            }
+        }
     }
 
     pub fn update_transfers(&mut self, list: Vec<TransferSummary>) {
@@ -427,19 +503,33 @@ impl App {
                 .entry(t.id)
                 .or_default()
                 .update(t.bytes_done, now);
-            if t.status == Status::AwaitingDecision
-                && self.modal.is_none()
-                && self.prompted_offers.insert(t.id)
-            {
-                self.modal = Some(Modal::Offer(OfferModalState::from_transfer(
-                    t.clone(),
-                    &self.default_download_dir,
-                )));
-            }
         }
-        self.transfers = list;
-        if self.transfer_idx >= self.transfers.len() && !self.transfers.is_empty() {
-            self.transfer_idx = self.transfers.len() - 1;
+        self.change(|all| *all = list);
+    }
+
+    /// Whatever comes and goes, the same one stays selected.
+    fn change(&mut self, how: impl FnOnce(&mut Vec<TransferSummary>)) {
+        let selected = self.selected_transfer().map(|t| t.id);
+        how(&mut self.transfers);
+        let at = self.transfers.iter().position(|t| Some(t.id) == selected);
+        let last = self.transfers.len().saturating_sub(1);
+        self.transfer_idx = at.unwrap_or(self.transfer_idx.min(last));
+    }
+
+    /// The latest is on top.
+    fn put(&mut self, transfer: TransferSummary) {
+        match self.transfers.iter_mut().find(|t| t.id == transfer.id) {
+            Some(known) => *known = transfer,
+            None => self.change(|all| all.insert(0, transfer)),
+        }
+    }
+
+    /// Time passes: what stands still gets slower.
+    pub fn tick(&mut self) {
+        let now = Instant::now();
+        for t in &self.transfers {
+            let speed = self.speeds.entry(t.id).or_default();
+            speed.update(t.bytes_done, now);
         }
     }
 
@@ -447,32 +537,19 @@ impl App {
         let now = Instant::now();
         match ev {
             Event::OfferReceived { transfer } => {
-                self.prompted_offers.insert(transfer.id);
-                let id = transfer.id;
-                if let Some(existing) = self.transfers.iter_mut().find(|t| t.id == id) {
-                    *existing = transfer.clone();
-                } else {
-                    self.transfers.insert(0, transfer.clone());
-                }
-                if self.modal.is_none() {
-                    self.modal = Some(Modal::Offer(OfferModalState::from_transfer(
-                        transfer,
-                        &self.default_download_dir,
-                    )));
-                } else {
-                    self.set_toast(format!("New offer received: {id}"), false);
-                }
+                // It doesn't open by itself: a key that's just being pressed
+                // would answer it.
+                let who = transfer.peer_name.as_deref();
+                let who = who.unwrap_or(&transfer.peer_fingerprint);
+                self.set_toast(format!("{who} offers you files: [o] to look"), false);
+                self.put(transfer);
             }
             Event::TransferUpdated { transfer } => {
                 self.speeds
                     .entry(transfer.id)
                     .or_default()
                     .update(transfer.bytes_done, now);
-                if let Some(existing) = self.transfers.iter_mut().find(|t| t.id == transfer.id) {
-                    *existing = transfer;
-                } else {
-                    self.transfers.insert(0, transfer);
-                }
+                self.put(transfer);
             }
             Event::Progress {
                 id,
@@ -506,13 +583,20 @@ impl App {
             Event::CodeUsed { peer, .. } => {
                 self.set_toast(format!("Paired with {}", peer.fingerprint()), false);
             }
-            Event::TransferRemoved { id } => self.transfers.retain(|t| t.id != id),
-            Event::PeerUpdated { .. } | Event::CodeBurned { .. } => {}
+            Event::TransferRemoved { id, .. } => self.change(|all| all.retain(|t| t.id != id)),
+            // Who runs this asks for all of it then.
+            Event::Missed
+            | Event::PeerUpdated { .. }
+            | Event::CodeBurned { .. }
+            | Event::GroupsChanged => {}
         }
     }
 
+    /// What went wrong stays until a key is pressed.
     pub fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
-        self.toast = Some((msg.into(), is_error));
+        if is_error || !self.toast.as_ref().is_some_and(|(_, wrong)| *wrong) {
+            self.toast = Some((msg.into(), is_error));
+        }
     }
 
     pub fn selected_transfer(&self) -> Option<&TransferSummary> {
@@ -524,9 +608,14 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
+        // Windows tells of letting go as well.
+        if key.kind == KeyEventKind::Release {
+            return Action::None;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Action::Quit;
         }
+        self.toast.take_if(|(_, wrong)| *wrong);
         if self.modal.is_some() {
             return self.handle_modal_key(key);
         }
@@ -548,8 +637,8 @@ impl App {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let mut flow = SendFlowState::new(cwd);
                 if self.focus == Pane::Devices {
-                    if let Some(d) = self.selected_device() {
-                        flow.manual_target = d.peer.to_string();
+                    if let Some(d) = self.selected_device().filter(|d| !d.blocked) {
+                        flow.manual_target = d.to;
                     }
                 }
                 self.modal = Some(Modal::Send(flow));
@@ -565,13 +654,6 @@ impl App {
                     ..Default::default()
                 }));
                 Action::LoadRelays
-            }
-            KeyCode::Char('I') => {
-                self.modal = Some(Modal::Identities(IdentitiesModalState {
-                    status_line: Some("Loading identities...".into()),
-                    ..Default::default()
-                }));
-                Action::LoadIdentities
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 match self.focus {
@@ -599,34 +681,50 @@ impl App {
             }
             // Device actions
             KeyCode::Char('v') if self.focus == Pane::Devices => {
-                if let Some(d) = self.selected_device() {
-                    return Action::ToggleVerify {
-                        peer: d.peer,
+                let Some(d) = self.selected_device() else {
+                    return Action::None;
+                };
+                match (d.peer, d.kind) {
+                    (Some(peer), _) => Action::ToggleVerify {
+                        peer,
                         verified: !d.verified,
-                    };
+                    },
+                    (_, DeviceRowKind::Group { asks: true }) => Action::AnswerGroup {
+                        group: d.to,
+                        yes: true,
+                    },
+                    _ => Action::None,
                 }
-                Action::None
             }
             KeyCode::Char('A') if self.focus == Pane::Devices => {
-                if let Some(d) = self.selected_device() {
-                    return Action::ToggleAutoAccept {
-                        peer: d.peer,
-                        auto_accept: !d.auto_accept,
-                    };
+                let d = self.selected_device();
+                match d.and_then(|d| Some((d.peer?, !d.auto_accept))) {
+                    Some((peer, auto_accept)) => Action::ToggleAutoAccept { peer, auto_accept },
+                    None => Action::None,
                 }
-                Action::None
+            }
+            KeyCode::Char('x') if self.focus == Pane::Devices => {
+                let asks = |d: &DeviceRow| d.kind == DeviceRowKind::Group { asks: true };
+                match self.selected_device().filter(asks) {
+                    Some(d) => Action::AnswerGroup {
+                        group: d.to,
+                        yes: false,
+                    },
+                    None => Action::None,
+                }
             }
             // Transfer actions
             KeyCode::Char('a') | KeyCode::Enter if self.focus == Pane::Transfers => {
-                if let Some(t) = self.selected_transfer().cloned() {
+                if let Some(t) = self.selected_transfer() {
                     if t.status == Status::AwaitingDecision {
-                        self.modal = Some(Modal::Offer(OfferModalState::from_transfer(
-                            t,
-                            &self.default_download_dir,
-                        )));
+                        return Action::Look(t.id);
                     }
                 }
                 Action::None
+            }
+            KeyCode::Char('o') => {
+                let newest = self.offers().next().map(|t| t.id);
+                newest.map_or(Action::None, Action::Look)
             }
             KeyCode::Char('x') if self.focus == Pane::Transfers => {
                 if let Some(t) = self.selected_transfer() {
@@ -648,10 +746,16 @@ impl App {
                 .selected_transfer()
                 .map(|t| Action::Retry { id: t.id })
                 .unwrap_or(Action::None),
-            KeyCode::Char('K') | KeyCode::Delete if self.focus == Pane::Transfers => self
+            KeyCode::Char('f') if self.focus == Pane::Transfers => self
                 .selected_transfer()
-                .map(|t| Action::Cancel { id: t.id })
+                .map(|t| Action::FinishWithout { id: t.id })
                 .unwrap_or(Action::None),
+            KeyCode::Char('K' | 'D') | KeyCode::Delete if self.focus == Pane::Transfers => {
+                let delete = key.code == KeyCode::Char('D');
+                self.selected_transfer()
+                    .map(|t| Action::Cancel { id: t.id, delete })
+                    .unwrap_or(Action::None)
+            }
             KeyCode::Char('d') if self.focus == Pane::Transfers => self
                 .selected_transfer()
                 .map(|t| Action::Remove { id: t.id })
@@ -695,29 +799,28 @@ impl App {
                         m.cursor = m.cursor.saturating_sub(1);
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if !m.transfer.files.is_empty() {
-                            m.cursor = (m.cursor + 1).min(m.transfer.files.len() - 1);
-                        }
+                        let last = m.transfer.files.len().saturating_sub(1);
+                        m.cursor = (m.cursor + 1).min(last);
+                        let (id, more) = (m.transfer.id, m.needs_more());
+                        self.modal = Some(Modal::Offer(m));
+                        return more.map_or(Action::None, |from| Action::MoreFiles { id, from });
                     }
-                    KeyCode::Char(' ') => {
-                        if let Some(flag) = m.selected.get_mut(m.cursor) {
-                            *flag = !*flag;
-                        }
-                    }
-                    KeyCode::Char('A') => m.selected.fill(true),
-                    KeyCode::Char('N') => m.selected.fill(false),
+                    KeyCode::Char(' ') => m.toggle(),
+                    KeyCode::Char('A') => m.select_all(true),
+                    KeyCode::Char('N') => m.select_all(false),
                     KeyCode::Char('d') => m.editing_dest = true,
                     KeyCode::Enter | KeyCode::Char('y') => {
-                        let files = m.selected_indices();
-                        if files.is_empty() {
+                        if m.selected().0 == 0 {
                             self.set_toast("Select at least one file to accept", true);
                             self.modal = Some(Modal::Offer(m));
                             return Action::None;
                         }
                         let dest_dir = PathBuf::from(m.dest_dir.trim());
+                        let mut files = Ranges::from(0..m.transfer.counts.files);
+                        m.skip.iter().for_each(|r| files.remove(r));
                         return Action::Accept {
                             id: m.transfer.id,
-                            files: Some(files),
+                            files: (!m.skip.is_empty()).then_some(files),
                             dest_dir: Some(dest_dir),
                         };
                     }
@@ -775,7 +878,7 @@ impl App {
                             }
                         }
                         SendStep::PickPeer => {
-                            let len = self.devices().len();
+                            let len = self.targets().len();
                             if len > 0 {
                                 s.peer_cursor = (s.peer_cursor + 1).min(len - 1);
                             }
@@ -815,8 +918,8 @@ impl App {
                         }
                         let target = if !s.manual_target.trim().is_empty() {
                             s.manual_target.trim().to_string()
-                        } else if let Some(d) = self.devices().get(s.peer_cursor) {
-                            d.peer.to_string()
+                        } else if let Some(d) = self.targets().get(s.peer_cursor) {
+                            d.to.clone()
                         } else {
                             self.set_toast("Select a peer or press 'i' to enter a target", true);
                             self.modal = Some(Modal::Send(s));
@@ -886,20 +989,6 @@ impl App {
                             r.cursor = (r.cursor + 1).min(r.relays.len() - 1);
                         }
                     }
-                    KeyCode::Char('s') => {
-                        if let Some(item) = r.relays.get(r.cursor) {
-                            if let Some(url) = item["url"].as_str() {
-                                let url = url.to_string();
-                                let starred = item["starred"].as_bool().unwrap_or(false);
-                                r.loading = true;
-                                self.modal = Some(Modal::Relays(r));
-                                return Action::StarRelay {
-                                    url,
-                                    starred: !starred,
-                                };
-                            }
-                        }
-                    }
                     KeyCode::Char('d') => {
                         r.loading = true;
                         r.status_line = Some("Discovering relays...".into());
@@ -916,118 +1005,42 @@ impl App {
                 self.modal = Some(Modal::Relays(r));
                 Action::None
             }
-            Modal::Identities(mut id_state) => {
-                if id_state.creating {
-                    match key.code {
-                        KeyCode::Esc => {
-                            id_state.creating = false;
-                            id_state.input.clear();
-                        }
-                        KeyCode::Backspace => {
-                            id_state.input.pop();
-                        }
-                        KeyCode::Enter => {
-                            let label = id_state.input.trim().to_string();
-                            id_state.creating = false;
-                            id_state.input.clear();
-                            if !label.is_empty() {
-                                self.modal = Some(Modal::Identities(id_state));
-                                return Action::CreateIdentity { label };
-                            }
-                        }
-                        KeyCode::Char(ch) => id_state.input.push(ch),
-                        _ => {}
-                    }
-                    self.modal = Some(Modal::Identities(id_state));
-                    return Action::None;
-                }
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => return Action::None,
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        id_state.cursor = id_state.cursor.saturating_sub(1);
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if !id_state.identities.is_empty() {
-                            id_state.cursor =
-                                (id_state.cursor + 1).min(id_state.identities.len() - 1);
-                        }
-                    }
-                    KeyCode::Char('c') => {
-                        id_state.creating = true;
-                        id_state.input.clear();
-                    }
-                    KeyCode::Char('d') => {
-                        if let Some(item) = id_state.identities.get(id_state.cursor) {
-                            if let Some(slug) = item["slug"].as_str() {
-                                let slug = slug.to_string();
-                                self.modal = Some(Modal::Identities(id_state));
-                                return Action::SetDefaultIdentity { slug };
-                            }
-                        }
-                    }
-                    KeyCode::Char('x') => {
-                        if let Some(item) = id_state.identities.get(id_state.cursor) {
-                            if let Some(slug) = item["slug"].as_str() {
-                                let slug = slug.to_string();
-                                self.modal = Some(Modal::Identities(id_state));
-                                return Action::DeleteIdentity { slug };
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                self.modal = Some(Modal::Identities(id_state));
-                Action::None
-            }
         }
     }
 
-    pub fn update_peers(&mut self, peers: Vec<PeerEntry>, nearby: Vec<PeerRecord>) {
+    pub fn update_peers(
+        &mut self,
+        peers: Vec<PeerEntry>,
+        nearby: Vec<PeerRecord>,
+        groups: Vec<Group>,
+    ) {
+        let at = |rows: Vec<DeviceRow>, nth: usize| rows.into_iter().nth(nth).map(|d| d.to);
+        let device = at(self.devices(), self.device_idx);
+        let target = match &self.modal {
+            Some(Modal::Send(s)) => at(self.targets(), s.peer_cursor),
+            _ => None,
+        };
+        self.groups = groups;
         self.peers = peers;
         self.nearby = nearby;
-        let len = self.devices().len();
-        if self.device_idx >= len && len > 0 {
-            self.device_idx = len - 1;
+        // Whoever comes and goes, the same one stays marked, or nobody.
+        let find = |rows: Vec<DeviceRow>, was: Option<String>, nth: usize| match was {
+            Some(to) => rows.iter().position(|d| d.to == to).unwrap_or(rows.len()),
+            None => nth.min(rows.len().saturating_sub(1)),
+        };
+        self.device_idx = find(self.devices(), device, self.device_idx);
+        let targets = self.targets();
+        if let Some(Modal::Send(s)) = &mut self.modal {
+            s.peer_cursor = find(targets, target, s.peer_cursor);
         }
     }
-
-    pub fn apply_update_params(
-        &self,
-        peer: PeerId,
-        verified: Option<bool>,
-        auto_accept: Option<bool>,
-    ) -> PeersUpdateParams {
-        PeersUpdateParams {
-            peer,
-            name: None,
-            verified,
-            auto_accept,
-            dest_dir: None,
-            preferred_identity: None,
-            limits: None,
-        }
-    }
-}
-
-pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut v = bytes as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i + 1 < UNITS.len() {
-        v /= 1024.0;
-        i += 1;
-    }
-    format!("{v:.1} {}", UNITS[i])
 }
 
 pub fn format_speed(bps: f64) -> String {
     if bps < 1.0 {
         "—".to_string()
     } else {
-        format!("{}/s", format_bytes(bps as u64))
+        format!("{}/s", human_bytes(bps as u64))
     }
 }
 
@@ -1042,15 +1055,8 @@ pub fn format_eta(secs: Option<u64>) -> String {
 }
 
 pub fn qr_lines(uri: &str) -> Vec<String> {
-    let Ok(code) = QrCode::new(uri.as_bytes()) else {
-        return vec!["<QR unavailable>".to_string()];
-    };
-    code.render::<unicode::Dense1x2>()
-        .dark_color(unicode::Dense1x2::Light)
-        .light_color(unicode::Dense1x2::Dark)
-        .quiet_zone(true)
-        .build()
-        .lines()
-        .map(str::to_string)
-        .collect()
+    match render_qr_unicode(uri) {
+        Ok(code) => code.lines().map(str::to_string).collect(),
+        Err(_) => vec!["<QR unavailable>".to_string()],
+    }
 }

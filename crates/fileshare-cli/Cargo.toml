@@ -16,6 +16,7 @@ path = "src/bin/fsh.rs"
 [dependencies]
 fileshare-core.workspace = true
 fileshare-ipc.workspace = true
+futures.workspace = true
 tokio.workspace = true
 clap.workspace = true
 serde.workspace = true
@@ -23,6 +24,9 @@ serde_json.workspace = true
 indicatif.workspace = true
 qrcode.workspace = true
 tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true

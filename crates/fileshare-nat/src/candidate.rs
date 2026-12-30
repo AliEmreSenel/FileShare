@@ -1,10 +1,7 @@
 //! Candidate gathering for the UDP socket used by QUIC and ICE.
 
-use std::{
-    collections::HashSet,
-    io,
-    net::{IpAddr, SocketAddr},
-};
+pub(crate) use fileshare_core::interface::public_ip;
+use std::{collections::HashSet, io, net::SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
@@ -13,8 +10,6 @@ use crate::{datagram::canonical, quic::QuicTransport, stun::NatBehaviour};
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    /// `tunnel` is what older versions say for a VPN's.
-    #[serde(alias = "tunnel")]
     Host,
     ServerReflexive,
     PortMapped,
@@ -148,31 +143,5 @@ pub(crate) fn ordinary_address(addr: SocketAddr) -> bool {
             first != 0 && first < 224 && !addr.ip().is_link_local() && !addr.ip().is_broadcast()
         }
         SocketAddr::V6(addr) => addr.scope_id() == 0 && !addr.ip().is_unicast_link_local(),
-    }
-}
-
-pub(crate) fn public_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => {
-            let [a, b, _, _] = ip.octets();
-            a != 0
-                && a < 224
-                && !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_documentation()
-                && (a != 100 || !(64..=127).contains(&b))
-                && (a != 198 || !(18..=19).contains(&b))
-                && (a != 192 || b != 0 || ip.octets()[2] != 0)
-        }
-        IpAddr::V6(ip) => {
-            let bytes = ip.octets();
-            // The currently assigned IPv6 global-unicast block. Exclude
-            // documentation and transition prefixes from relay targets.
-            bytes[0] & 0xe0 == 0x20
-                && bytes[..4] != [0x20, 1, 0x0d, 0xb8]
-                && bytes[..4] != [0x20, 1, 0, 0]
-                && bytes[..2] != [0x20, 2]
-        }
     }
 }

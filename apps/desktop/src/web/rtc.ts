@@ -76,6 +76,10 @@ export function makePeer(id: number, data: ArrayBuffer, tell: (m: Message) => vo
       if (asked.describe !== null) await pc.setRemoteDescription({ type: 'offer', sdp: asked.describe });
       await pc.setLocalDescription();
       await gathered(pc, gather);
+      // It has all that was found so far. The rest is told when it's found.
+      pc.onicecandidate = ({ candidate }) => {
+        if (candidate?.candidate && !over) tell({ kind: In.Text, id, data: encode(JSON.stringify(candidate)) });
+      };
       return pc.localDescription!.sdp;
     }
     return null;

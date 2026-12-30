@@ -11,13 +11,12 @@
 )]
 
 use fileshare_core::{
-    discovery::{PeerRecord, SignedPeerRecord, MAX_RECORD_BYTES},
+    discovery::{PeerRecord, SignedPeerRecord, CLOCK_SLACK_SECS, MAX_RECORD_BYTES},
     store::now_secs,
-    Error, Identity, PeerId, Result,
+    Error, Identity, PeerId, Purpose, Result,
 };
 use serde::{Deserialize, Serialize};
 
-pub const RELAY_ANNOUNCE_CONTEXT: &[u8] = b"fileshare relay announcement v1\0";
 /// An announcement says no more addresses than this.
 pub const MAX_RELAY_URLS: usize = 8;
 pub const RELAY_ANNOUNCE_TTL_SECS: u64 = 7200;
@@ -29,7 +28,6 @@ const MAX_RELAY_ANNOUNCE_BYTES: usize = 2048;
 pub struct RelayAnnouncement {
     pub peer: PeerId,
     pub urls: Vec<String>,
-    pub groups: Vec<String>,
     pub access: String,
     pub ts: u64,
     pub expires_at: u64,
@@ -43,7 +41,7 @@ pub struct SignedRelayAnnouncement {
 
 impl RelayAnnouncement {
     pub fn validate(&self, now: u64) -> Result<()> {
-        if self.expires_at <= now {
+        if self.expires_at.saturating_add(CLOCK_SLACK_SECS) <= now {
             return Err(Error::malformed("relay announcement expired"));
         }
         if self.urls.is_empty() || self.urls.len() > MAX_RELAY_URLS {
@@ -56,14 +54,6 @@ impl RelayAnnouncement {
                 || !(u.starts_with("ws://") || u.starts_with("wss://") || u.starts_with("quic://"))
             {
                 return Err(Error::malformed("invalid relay announcement url"));
-            }
-        }
-        if self.groups.len() > 16 {
-            return Err(Error::malformed("too many relay announcement groups"));
-        }
-        for g in &self.groups {
-            if g.trim().is_empty() || g.len() > 64 {
-                return Err(Error::malformed("invalid relay announcement group"));
             }
         }
         if !matches!(self.access.as_str(), "open" | "allowlist" | "pass") {
@@ -81,10 +71,7 @@ impl RelayAnnouncement {
         if bytes.len() > MAX_RELAY_ANNOUNCE_BYTES {
             return Err(Error::malformed("relay announcement too large"));
         }
-        let mut msg = Vec::with_capacity(RELAY_ANNOUNCE_CONTEXT.len() + bytes.len());
-        msg.extend_from_slice(RELAY_ANNOUNCE_CONTEXT);
-        msg.extend_from_slice(&bytes);
-        let sig = identity.sign(&msg).to_vec();
+        let sig = identity.sign(Purpose::Relays, &[&bytes]).to_vec();
         Ok(SignedRelayAnnouncement { bytes, sig })
     }
 }
@@ -100,10 +87,7 @@ impl SignedRelayAnnouncement {
             .try_into()
             .map_err(|_| Error::malformed("relay announcement signature must be 64 bytes"))?;
         let ann: RelayAnnouncement = postcard::from_bytes(&self.bytes)?;
-        let mut msg = Vec::with_capacity(RELAY_ANNOUNCE_CONTEXT.len() + self.bytes.len());
-        msg.extend_from_slice(RELAY_ANNOUNCE_CONTEXT);
-        msg.extend_from_slice(&self.bytes);
-        ann.peer.verify(&msg, &sig)?;
+        ann.peer.verify(Purpose::Relays, &[&self.bytes], &sig)?;
         ann.validate(now)?;
         Ok(ann)
     }
@@ -196,14 +180,15 @@ mod tests {
         let ann = RelayAnnouncement {
             peer: id.peer_id(),
             urls: vec!["wss://relay.example:7480/v2/ws".into()],
-            groups: vec!["friends".into()],
             access: "pass".into(),
             ts: now,
             expires_at: now + 3600,
         };
         let signed = ann.sign(&id).unwrap();
         assert_eq!(signed.verify(now).unwrap(), ann);
-        assert!(signed.verify(now + 4000).is_err());
+        // A clock may be wrong.
+        assert!(signed.verify(now + 4000).is_ok());
+        assert!(signed.verify(now + 3600 + CLOCK_SLACK_SECS).is_err());
 
         let mut forged = signed.clone();
         forged.bytes[0] ^= 1;

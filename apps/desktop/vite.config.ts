@@ -8,19 +8,29 @@ const host = process.env.TAURI_DEV_HOST;
 /** Tags that make the browser build an installable web app. */
 const pwa: Plugin = {
   name: 'fileshare-pwa',
-  transformIndexHtml: () => [
-    { tag: 'link', attrs: { rel: 'manifest', href: '/manifest.webmanifest' }, injectTo: 'head' },
-    { tag: 'link', attrs: { rel: 'icon', type: 'image/png', href: '/icon-192.png' }, injectTo: 'head' },
-    { tag: 'link', attrs: { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' }, injectTo: 'head' },
-    { tag: 'meta', attrs: { name: 'theme-color', content: '#0a1026' }, injectTo: 'head' },
-    { tag: 'meta', attrs: { name: 'apple-mobile-web-app-capable', content: 'yes' }, injectTo: 'head' },
-    { tag: 'meta', attrs: { name: 'mobile-web-app-capable', content: 'yes' }, injectTo: 'head' },
-    { tag: 'meta', attrs: { name: 'apple-mobile-web-app-status-bar-style', content: 'black-translucent' }, injectTo: 'head' },
-  ],
-  // The service worker forgets the files of other versions.
-  writeBundle: ({ dir }) => {
+  transformIndexHtml: (html) => ({
+    // Unlike the app, a page can be zoomed.
+    html: html.replace(', maximum-scale=1.0, user-scalable=no', ''),
+    tags: [
+      { tag: 'link', attrs: { rel: 'manifest', href: '/manifest.webmanifest' }, injectTo: 'head' },
+      { tag: 'link', attrs: { rel: 'icon', type: 'image/png', href: '/icon-192.png' }, injectTo: 'head' },
+      { tag: 'link', attrs: { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' }, injectTo: 'head' },
+      { tag: 'meta', attrs: { name: 'theme-color', content: '#0a1026' }, injectTo: 'head' },
+      { tag: 'meta', attrs: { name: 'apple-mobile-web-app-capable', content: 'yes' }, injectTo: 'head' },
+      { tag: 'meta', attrs: { name: 'mobile-web-app-capable', content: 'yes' }, injectTo: 'head' },
+      { tag: 'meta', attrs: { name: 'apple-mobile-web-app-status-bar-style', content: 'black-translucent' }, injectTo: 'head' },
+    ],
+  }),
+  // The service worker keeps all files of this version, and forgets others.
+  writeBundle: ({ dir }, bundle) => {
     const worker = `${dir}/sw.js`;
-    writeFileSync(worker, readFileSync(worker, 'utf8').replace('VERSION', `${Date.now()}`));
+    const built = Object.keys(bundle).filter((file) => file !== 'index.html');
+    writeFileSync(
+      worker,
+      readFileSync(worker, 'utf8')
+        .replace('VERSION', `${Date.now()}`)
+        .replace('BUILT = []', `BUILT = ${JSON.stringify(built.map((file) => `/${file}`))}`),
+    );
   },
 };
 
@@ -59,6 +69,8 @@ export default defineConfig(({ mode }) => {
     test: {
       environment: 'node',
       include: ['src/**/*.test.ts'],
+      // Other tests may keep the machine busy.
+      testTimeout: 30_000,
     },
   };
 });

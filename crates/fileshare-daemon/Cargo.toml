@@ -37,10 +37,12 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+toml_edit.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 blake3.workspace = true
 bytes.workspace = true
+url.workspace = true
 
 # What a browser has no use for: sockets, running modules (src/module_host),
 # and being a program of its own.
@@ -50,7 +52,6 @@ tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 axum = { workspace = true, optional = true }
 flate2 = "1"
-fs2.workspace = true
 ring = "0.17"
 rustls = { workspace = true }
 socket2.workspace = true
@@ -64,25 +65,31 @@ libc.workspace = true
 
 [dev-dependencies]
 fileshare-module = { path = "../fileshare-module" }
+mainline.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 # Getting and unpacking modules (src/module_host/package.rs); phones run none.
 # The device key in the system keychain (see src/identity.rs).
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
+# Whether the network is metered (src/metered.rs).
+block2 = "0.6"
+dispatch2 = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 windows = { version = "0.62", features = ["Networking_Connectivity", "Win32_System_Com"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }
 # NetworkManager's metered verdict (src/metered.rs) and notifications
-# (src/notify.rs); same zbus as keyring.
+# (src/notify.rs).
 zbus = { version = "4", default-features = false, features = ["async-io"] }
-url.workspace = true
 
 # The device key is sealed by the Android Keystore (KeystoreBridge.kt in the app).
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 ndk-context = "0.1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

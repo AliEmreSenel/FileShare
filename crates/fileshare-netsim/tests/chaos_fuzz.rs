@@ -13,14 +13,20 @@ use common::{
     assert_received_tree_exact, assert_terminal_completed, send_and_accept, spawn_peer_with_config,
     wait_status, write_compact_tree, DEFAULT_CHUNK_SIZE,
 };
-use fileshare_core::{discovery::MemDiscovery, store::Status, transport::Address};
+use fileshare_core::{
+    discovery::MemDiscovery,
+    engine::{Node, Status},
+    store::RateLimits,
+    transport::Address,
+};
 use fileshare_netsim::{
     v4, FirewallPolicy, LinkProfile, LossModel, NatConfig, NatKind, SimNet, SimQuicConfig,
     SimRelayServer, SimRng,
 };
 use std::{net::SocketAddr, time::Duration};
 
-async fn run_fuzz_schedule(seed: u64) {
+/// How much happened while it ran, and in all.
+async fn run_fuzz_schedule(seed: u64) -> [usize; 2] {
     if std::env::var_os("RUST_LOG").is_some() {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -95,14 +101,19 @@ async fn run_fuzz_schedule(seed: u64) {
     let (src_path, expected) = write_compact_tree(&a.src_dir(), DEFAULT_CHUNK_SIZE as usize, &rng);
     let id = send_and_accept(&a, &b, &src_path, Duration::from_secs(60)).await;
 
+    // So slow that it isn't over before most of this.
+    let slowly = |node: &Node| {
+        node.set_rate_limits(RateLimits {
+            upload: Some(5_000),
+            ..Default::default()
+        })
+    };
+    slowly(&a.node);
     let steps = rng.gen_range_usize(6, 11);
+    let mut running = 0;
     for _step in 0..steps {
-        if b.node
-            .transfer(&id)
-            .is_some_and(|t| t.status == Status::Completed)
-        {
-            break;
-        }
+        let t = b.node.transfer(&id);
+        running += usize::from(t.is_some_and(|t| t.status == Status::Active));
         let action = rng.gen_range_usize(0, 10);
         match action {
             0 => {
@@ -165,6 +176,7 @@ async fn run_fuzz_schedule(seed: u64) {
                         Some(&srv),
                     )
                     .await;
+                    slowly(&a.node);
                 } else {
                     b.restart_node(&net, bind_b, SimQuicConfig::default(), Some(&srv))
                         .await;
@@ -220,6 +232,7 @@ async fn run_fuzz_schedule(seed: u64) {
     }
 
     // Heal transient network outages & faults so transfer can finish cleanly.
+    a.node.set_rate_limits(RateLimits::default());
     net.heal_all();
     net.set_interface_up(ha, "eth0", true);
     net.set_interface_up(hb, "eth0", true);
@@ -248,6 +261,7 @@ async fn run_fuzz_schedule(seed: u64) {
     assert_received_tree_exact(&b.download_dir(), &expected);
     a.assert_outside_untouched();
     b.assert_outside_untouched();
+    [running, steps]
 }
 
 struct SeedGuard(u64);
@@ -274,7 +288,7 @@ async fn chaos_schedule_fuzz_suite() {
         return;
     }
 
-    let seeds: [u64; 10] = [
+    let known = [
         0x1111_2222_3333_4444,
         0xABCD_EF01_2345_6789,
         0xCAFE_BABE_0000_0001,
@@ -285,23 +299,19 @@ async fn chaos_schedule_fuzz_suite() {
         0xFEED_FACE_B00C_0007,
         0x3141_5926_5358_9793,
         0x2718_2818_2845_9045,
+        // This one failed once.
+        0xE04D_3F09_37D4_A8DD,
     ];
-    for seed in seeds {
+    let new = std::iter::repeat_with(rand::random::<u64>).take(5);
+    let mut all = [0; 2];
+    for seed in known.into_iter().chain(new) {
         let _guard = SeedGuard(seed);
-        run_fuzz_schedule(seed).await;
+        let [running, steps] = run_fuzz_schedule(seed).await;
+        eprintln!("{running} of {steps}");
+        all = [all[0] + running, all[1] + steps];
     }
-}
-
-proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(5))]
-    #[test]
-    fn proptest_random_chaos_seed(seed in proptest::prelude::any::<u64>()) {
-        let _guard = SeedGuard(seed);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .expect("build paused runtime");
-        rt.block_on(run_fuzz_schedule(seed));
-    }
+    assert!(
+        all[0] * 2 > all[1],
+        "too much happened when it was over: {all:?}"
+    );
 }

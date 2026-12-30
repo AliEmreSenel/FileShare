@@ -21,16 +21,5 @@
 
     <key>ProcessType</key>
     <string>Background</string>
-
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>RUST_LOG</key>
-        <string>info</string>
-    </dict>
-
-    <key>StandardOutPath</key>
-    <string>/tmp/fileshared.out.log</string>
-    <key>StandardErrorPath</key>
-    <string>/tmp/fileshared.err.log</string>
 </dict>
 </plist>

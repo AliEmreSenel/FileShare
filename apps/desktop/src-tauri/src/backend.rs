@@ -6,11 +6,17 @@
 #![cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused))]
 
 use fileshare_app::BackendMode;
+use fileshare_core::engine::Status;
+use fileshare_daemon::EmbeddedDaemon;
 use fileshare_ipc::{
-    endpoint::default_endpoint_with_state, Backend, Endpoint, IpcBackend, IpcClientConfig,
+    lock::{self, endpoint_of, state_dir, InstanceLock},
+    module::older,
+    Backend, IpcBackend, IpcClientConfig,
 };
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::Arc,
     time::Duration,
 };
@@ -25,14 +31,19 @@ fn app_ipc_config() -> IpcClientConfig {
 }
 
 /// Connect to `fileshared` the way the app stays connected to it.
-async fn connect_daemon(endpoint: &Endpoint) -> fileshare_ipc::Result<IpcBackend> {
-    IpcBackend::connect_with_config(endpoint.clone(), app_ipc_config()).await
+/// Where it is can change with each start.
+async fn connect_daemon() -> fileshare_ipc::Result<IpcBackend> {
+    // Without readable settings none runs.
+    let at = endpoint_of(&state_dir(None)?);
+    IpcBackend::connect_with_config(at, app_ipc_config()).await
 }
 
 pub struct ConnectedBackend {
     pub backend: Arc<dyn Backend>,
     pub mode: BackendMode,
     pub download_dir: PathBuf,
+    /// If it runs in here: it's to save everything before the app ends.
+    pub daemon: Option<EmbeddedDaemon>,
 }
 
 /// On a computer: connect to `fileshared`, starting it if it isn't running,
@@ -44,16 +55,17 @@ pub async fn connect_backend(
 ) -> Result<ConnectedBackend, String> {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
-        let endpoint = default_endpoint_with_state(&state_dir);
-        if let Some(client) = connect_or_autostart(&endpoint).await {
+        let _ = state_dir;
+        if let Some(client) = connect_or_autostart().await {
             let resolved_dl = resolve_backend_download_dir(&client, &download_dir).await;
             return Ok(ConnectedBackend {
                 backend: Arc::new(client),
                 mode: BackendMode::Daemon,
                 download_dir: resolved_dl,
+                daemon: None,
             });
         }
-        start_in_app(&endpoint, download_dir).await
+        start_in_app(download_dir).await
     }
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
@@ -66,10 +78,7 @@ pub async fn connect_backend(
 /// config, relays and discovery, runs in the app and serves the usual IPC
 /// endpoint, so it behaves as if `fileshared` were running.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-async fn start_in_app(
-    endpoint: &Endpoint,
-    download_dir: PathBuf,
-) -> Result<ConnectedBackend, String> {
+async fn start_in_app(download_dir: PathBuf) -> Result<ConnectedBackend, String> {
     let opts = fileshare_daemon::DaemonOptions {
         config_path: fileshare_daemon::config::default_config_path(),
         state_dir: None,
@@ -88,30 +97,32 @@ async fn start_in_app(
             let backend: Arc<dyn Backend> = daemon.backend.clone();
             let resolved_dl = resolve_backend_download_dir(backend.as_ref(), &download_dir).await;
             tracing::info!("running FileShare inside the app");
-            // The app owns the daemon for its whole life.
-            std::mem::forget(daemon);
             Ok(ConnectedBackend {
                 backend,
                 mode: BackendMode::Embedded,
                 download_dir: resolved_dl,
+                daemon: Some(daemon),
             })
         }
         Err(e) => {
-            // Most likely a `fileshared` holds the state directory and is
-            // still starting: wait for its endpoint.
+            // If a `fileshared` holds the state directory it's still starting:
+            // wait for its endpoint.
             tracing::warn!("could not start FileShare in the app: {e}");
-            for _ in 0..50 {
+            let folder = state_dir(None).unwrap_or_default();
+            let taken = InstanceLock::acquire(&folder).is_err_and(|e| lock::is_taken(&e));
+            for _ in 0..if taken { 50 } else { 0 } {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                if let Ok(client) = connect_daemon(endpoint).await {
+                if let Ok(client) = connect_daemon().await {
                     let resolved_dl = resolve_backend_download_dir(&client, &download_dir).await;
                     return Ok(ConnectedBackend {
                         backend: Arc::new(client),
                         mode: BackendMode::Daemon,
                         download_dir: resolved_dl,
+                        daemon: None,
                     });
                 }
             }
-            Err(format!("failed to start FileShare: {e}"))
+            Err(e.to_string())
         }
     }
 }
@@ -144,12 +155,11 @@ pub async fn start_embedded_backend(
         .await
         .map_err(|e| format!("failed to start FileShare: {e}"))?;
     let backend: Arc<dyn Backend> = daemon.backend.clone();
-    // The app owns the daemon for its whole life.
-    std::mem::forget(daemon);
     Ok(ConnectedBackend {
         backend,
         mode: BackendMode::Embedded,
         download_dir,
+        daemon: Some(daemon),
     })
 }
 
@@ -167,39 +177,114 @@ async fn resolve_backend_download_dir(backend: &dyn Backend, fallback: &Path) ->
 /// How long a `fileshared` we started may take to open its endpoint. The
 /// first start creates the device key and opens every listener.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-const AUTOSTART_WAIT: Duration = Duration::from_secs(20);
+pub const AUTOSTART_WAIT: Duration = Duration::from_secs(60);
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-async fn connect_or_autostart(endpoint: &Endpoint) -> Option<IpcBackend> {
-    match connect_daemon(endpoint).await {
-        Ok(client) => return Some(client),
+async fn connect_or_autostart() -> Option<IpcBackend> {
+    let mut started = match connect_daemon().await {
+        Ok(client) => {
+            let new = find_fileshared_binary();
+            let gone = match new {
+                Some(new) if makes_way(&client, &new).await => end(&client).await,
+                _ => None,
+            };
+            match gone {
+                Some(unit) => start_fileshared(unit)?,
+                None => return Some(client),
+            }
+        }
         Err(e) if e.is_not_running() => {
-            tracing::info!("fileshared not running at {endpoint}; attempting auto-start");
+            tracing::info!("fileshared isn't running; attempting auto-start");
+            start_fileshared(false)?
         }
         Err(e) => {
             tracing::warn!("IPC connect error ({e}); running FileShare in the app");
             return None;
         }
-    }
+    };
 
-    let mut child = spawn_fileshared_detached()?;
     let step = Duration::from_millis(200);
     let mut waited = Duration::ZERO;
     while waited < AUTOSTART_WAIT {
         tokio::time::sleep(step).await;
         waited += step;
-        if let Ok(client) = connect_daemon(endpoint).await {
-            tracing::info!("connected to auto-started fileshared at {endpoint}");
+        if let Ok(client) = connect_daemon().await {
+            tracing::info!("connected to auto-started fileshared");
             return Some(client);
         }
-        if let Ok(Some(status)) = child.try_wait() {
-            tracing::warn!(%status, "fileshared exited while starting; running FileShare in the app");
+        if started.ended() {
+            tracing::warn!("fileshared exited while starting; running FileShare in the app");
             return None;
         }
     }
 
     tracing::warn!("timed out waiting for auto-started fileshared; running FileShare in the app");
     None
+}
+
+/// FileShare may have been updated while its service ran on: that ends if the
+/// `new` one is newer. Not while files are on their way: then the next time the
+/// app starts. What's with someone who's away may wait for days.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn makes_way(runs: &dyn Backend, new: &Path) -> bool {
+    let Ok(status) = runs.status().await else {
+        return false;
+    };
+    let mut says = tokio::process::Command::new(new);
+    #[cfg(windows)]
+    says.creation_flags(CREATE_NO_WINDOW);
+    let says = says.arg("--version").output();
+    let says = tokio::time::timeout(Duration::from_secs(5), says).await;
+    let Ok(Ok(says)) = says else { return false };
+    let says = String::from_utf8_lossy(&says.stdout);
+    if !older(&status.version, &says) {
+        return false;
+    }
+    let far = async || {
+        let all = runs.transfers_list().await.ok()?;
+        let going = all.into_iter().filter(|t| t.status == Status::Active);
+        Some(HashMap::<_, _>::from_iter(
+            going.map(|t| (t.id, t.bytes_done)),
+        ))
+    };
+    let Some(before) = far().await else {
+        return false;
+    };
+    if !before.is_empty() {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if far().await != Some(before) {
+            return false;
+        }
+    }
+    tracing::info!(
+        "fileshared {} makes way for {}",
+        status.version,
+        says.trim()
+    );
+    true
+}
+
+/// End the one that runs, for another to take its place. Whether that was the
+/// user's service of systemd; nothing if it's still there.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub async fn end(runs: &dyn Backend) -> Option<bool> {
+    let service = systemctl("is-active");
+    let ended = lock::stop(runs, &state_dir(None).unwrap_or_default()).await;
+    if let Err(e) = ended {
+        tracing::warn!("fileshared doesn't end: {e}");
+        return None;
+    }
+    // Another one, with a folder of its own, goes on.
+    for _ in 0..20 {
+        if !service || !systemctl("is-active") {
+            return Some(service);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Some(false)
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -263,8 +348,46 @@ fn find_fileshared_binary() -> Option<PathBuf> {
 /// Start `fileshared` again after it stopped while the app was connected.
 /// `false` when there is no `fileshared` to start.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub fn restart_daemon() -> bool {
-    spawn_fileshared_detached().is_some()
+pub fn restart_daemon(unit: bool) -> bool {
+    start_fileshared(unit).is_some()
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+enum Started {
+    Own(std::process::Child),
+    /// The user's service of systemd, which goes on looking after it.
+    Unit,
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+impl Started {
+    fn ended(&mut self) -> bool {
+        match self {
+            Self::Own(child) => matches!(child.try_wait(), Ok(Some(_))),
+            Self::Unit => !systemctl("is-active"),
+        }
+    }
+}
+
+/// Whether it says yes about `fileshared`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn systemctl(what: &str) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let mut ask = std::process::Command::new("systemctl");
+    ask.args(["--user", "--quiet", what, "fileshared.service"]);
+    ask.stdin(Stdio::null()).stdout(Stdio::null());
+    let says = ask.stderr(Stdio::null()).status();
+    says.is_ok_and(|s| s.success())
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn start_fileshared(unit: bool) -> Option<Started> {
+    if unit && systemctl("start") {
+        return Some(Started::Unit);
+    }
+    spawn_fileshared_detached().map(Started::Own)
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -275,9 +398,9 @@ fn spawn_fileshared_detached() -> Option<std::process::Child> {
     };
 
     let mut cmd = std::process::Command::new(&bin);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
 
     #[cfg(unix)]
     {
@@ -289,7 +412,6 @@ fn spawn_fileshared_detached() -> Option<std::process::Child> {
     {
         use std::os::windows::process::CommandExt;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
     }
 
@@ -302,5 +424,51 @@ fn spawn_fileshared_detached() -> Option<std::process::Child> {
             tracing::warn!(path = %bin.display(), "failed to spawn fileshared: {e}");
             None
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use fileshare_core::{
+        engine::{NodeBuilder, NodeConfig},
+        Identity,
+    };
+    use fileshare_ipc::EmbeddedBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn a_service_from_before_an_update_makes_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = |says: &str| {
+            let at = dir.path().join(says);
+            std::fs::write(&at, format!("#!/bin/sh\necho fileshared {says}")).unwrap();
+            std::fs::set_permissions(&at, PermissionsExt::from_mode(0o755)).unwrap();
+            at
+        };
+        let config = NodeConfig::new(dir.path().join("state"), dir.path().join("in"));
+        let node = NodeBuilder::new(Identity::generate(), config).start();
+        let node = node.await.unwrap();
+        // It ends a moment after it was told to.
+        let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let runs = EmbeddedBackend::new(node)
+            .with_version("0.2.0")
+            .with_folder(dir.path().to_path_buf())
+            .with_shutdown_hook(move || {
+                let _ = tell.send(());
+            });
+        let its = InstanceLock::acquire(dir.path()).unwrap();
+        let ends = tokio::spawn(async move {
+            told.recv().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(its);
+        });
+        for not_newer in [new("0.1.9"), new("0.2.0"), dir.path().join("none")] {
+            assert!(!makes_way(&runs, &not_newer).await);
+        }
+        assert!(makes_way(&runs, &new("0.3.0")).await);
+        assert!(!ends.is_finished());
+        assert_eq!(end(&runs).await, Some(false));
+        assert!(InstanceLock::acquire(dir.path()).is_ok());
     }
 }

@@ -1,58 +1,45 @@
 <script lang="ts">
   import Sheet from './Sheet.svelte';
   import Icon from './Icon.svelte';
+  import Files from './Files.svelte';
   import TransferDetails from './TransferDetails.svelte';
-  import { baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
-  import { api } from '../lib/api';
-  import { formatBytes, splitSasWords, transferStatus } from '../lib/format';
-  import type { FilePriority, TransferSummary } from '../lib/types';
-  import { isForeign, peerLabel, modules, transferVia } from '../lib/via';
+  import { api, baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
+  import { files, formatBytes, splitSasWords, transferStatus } from '../lib/format';
+  import { people, viaOf } from '../lib/people';
+  import { count, without } from '../lib/ranges';
+  import type { Ranges, TransferSummary } from '../lib/types';
+  import { isForeign, peerLabel, modules } from '../lib/via';
 
   export let offer: TransferSummary;
   export let defaultDownloadDir: string;
-  export let onAccept: (id: string, files: number[], destDir: string) => void;
+  export let onAccept: (id: string, files: Ranges | null, destDir: string) => void;
   export let onReject: (id: string) => void;
   export let onVerifyPeer: (peerId: string) => void;
+  export let onBlock: (peerId: string, name: string) => void;
   export let onClose: () => void;
   export let speed = 0;
 
-  let selected: Record<number, boolean> = Object.fromEntries(offer.files.map((f) => [f.index, true]));
+  /** What isn't wanted, while that's asked. */
+  let left: Ranges = [];
+  let leftBytes: Ranges = [];
+  $: all = offer.counts.files;
+  $: wanted = all - count(left);
+  $: size = offer.bytes_total - count(leftBytes);
   let destDir = offer.dest_dir || defaultDownloadDir;
+  /** In that folder. */
+  let free: number | null = null;
+  $: if (deciding) void api.freeSpace(destDir).then((bytes) => (free = bytes), () => (free = null));
+  $: tight = deciding && free !== null && free < size;
   let showWords = false;
 
   $: name = peerLabel(offer, $modules);
-  $: deciding = offer.status === 'AwaitingDecision';
-  $: chosen = offer.files.filter((f) => selected[f.index]);
-  $: chosenBytes = chosen.reduce((a, f) => a + f.size, 0);
+  $: deciding = offer.status.state === 'awaiting_decision';
   $: info = transferStatus(offer);
-  $: via = transferVia(offer, $modules);
-  $: foreign = isForeign(offer);
-  // Torrent-style ordering of what's still to come, for incoming transfers.
-  $: canPrioritise = offer.role === 'Receiver' && offer.status === 'Active' && offer.files.length > 1;
-  let priorityError = '';
-  async function setPriority(index: number, p: FilePriority) {
-    priorityError = '';
-    try {
-      await api.setFilePriority(offer.id, [index], p);
-    } catch (e) {
-      priorityError = String(e);
-    }
-  }
+  $: via = viaOf(offer, $people, $modules);
   $: words = splitSasWords(offer.sas);
 
-  // Received files: open them, or show them in the file manager. A browser
-  // saves them once more, in case it didn't.
-  $: canOpen = (isWeb || !isMobile) && offer.role === 'Receiver';
-  $: firstSaved = offer.files.find((f) => f.complete && f.destination)?.destination ?? null;
-  let openError = '';
-  async function openFile(path: string, reveal = false) {
-    openError = '';
-    try {
-      await (reveal ? api.revealPath(path) : api.openPath(path));
-    } catch (e) {
-      openError = String(e);
-    }
-  }
+  const accept = () =>
+    onAccept(offer.id, left.length === 0 ? null : left.reduce<Ranges>(without, [[0, all]]), destDir);
 
   async function changeDest() {
     const picked = await pickDestinationFolder(destDir);
@@ -60,17 +47,35 @@
   }
 </script>
 
-<Sheet title={deciding ? `From ${name}` : offer.role === 'Receiver' ? `From ${name}` : `To ${name}`} {onClose}>
-  <!-- Only worth asking before accepting something from someone we haven't
-       verified; once files are moving it's too late to matter. -->
-  {#if deciding && !offer.peer_verified && !foreign}
+{#snippet answer()}
+  <div class="footer">
+    <button type="button" class="btn" onclick={() => onReject(offer.id)}>Decline</button>
+    <button type="button" class="btn primary" disabled={wanted === 0} onclick={accept}>
+      {left.length === 0 ? 'Accept' : `Accept ${files(wanted)} · ${formatBytes(size)}`}
+    </button>
+  </div>
+{/snippet}
+
+<Sheet title="{offer.role === 'Receiver' ? 'From' : 'To'} {name}" {onClose} footer={deciding ? answer : null}>
+  {#if deciding && offer.stranger}
+    <div class="group stranger">
+      <p>Not one of your contacts: anyone can call themselves {name}. Accepting adds them.</p>
+      <button type="button" class="btn plain" onclick={() => onBlock(offer.peer, name)}>Decline and block</button>
+    </div>
+  {/if}
+
+  <!-- Only worth asking before anything goes to or comes from someone we
+       haven't verified; once files are moving it's too late to matter. -->
+  {#if (deciding || offer.status.state === 'offered') && !offer.peer_verified && !isForeign(offer)}
     <div class="group sas">
       <button type="button" class="sas-head" onclick={() => (showWords = !showWords)} aria-expanded={showWords}>
         <Icon name="shield" size={18} />
         <span>Not verified yet · {showWords ? 'hide' : 'check safety words'}</span>
       </button>
       {#if showWords}
-        <p class="sas-hint">Ask {name} if they see the same words.</p>
+        <p class="sas-hint">
+          Ask {name} if they see the same words: {deciding ? 'on this transfer, or on' : 'in the question, or on'} your page in their list of people.
+        </p>
         <div class="words">
           {#each words as w}<span>{w}</span>{/each}
         </div>
@@ -79,115 +84,50 @@
     </div>
   {/if}
 
-  <p class="via">Via {via}</p>
+  {#if via}<p class="via">Via {via}</p>{/if}
 
   {#if offer.message}
     <p class="message">“{offer.message}”</p>
   {/if}
 
-  {#if !deciding && offer.status !== 'Offered'}
+  {#if !deciding}
     <TransferDetails t={offer} {speed} />
   {/if}
 
-  <h3 class="group-title">
-    {offer.files.length} {offer.files.length === 1 ? 'file' : 'files'} · {formatBytes(offer.bytes_total)}
-    {#if !deciding}· {info.label}{/if}
-  </h3>
-  <div class="group files">
-    {#each offer.files as f (f.index)}
-      <label class="cell">
-        <Icon name="file" size={18} />
-        <span class="cell-main">
-          <span class="cell-title">{baseName(f.path)}</span>
-          {#if f.failed}
-            <span class="cell-sub bad">{f.failed}</span>
-          {:else if f.path.includes('/')}
-            <span class="cell-sub">in {f.path.split('/').slice(0, -1).join('/')}</span>
-          {/if}
-          {#if offer.status === 'Active' && f.accepted && !f.complete && !f.failed && f.size > 0}
-            <span class="fbar"><span style="width:{Math.min(100, (f.bytes_done / f.size) * 100)}%"></span></span>
-          {/if}
-        </span>
-        <span class="muted size">{formatBytes(f.size)}</span>
-        {#if deciding && offer.files.length > 1 && !foreign}
-          <input type="checkbox" bind:checked={selected[f.index]} />
-        {:else if canPrioritise && f.accepted && !f.complete && !f.failed}
-          <select
-            class="prio"
-            aria-label="Priority of {baseName(f.path)}"
-            value={f.priority ?? 'normal'}
-            onchange={(e) => setPriority(f.index, (e.currentTarget as HTMLSelectElement).value as FilePriority)}
-          >
-            <option value="high">First</option>
-            <option value="normal">Normal</option>
-            <option value="low">Last</option>
-            <option value="skip">Skip</option>
-          </select>
-        {:else if f.failed}
-          <Icon name="alert" size={18} />
-        {:else if canOpen && f.complete && f.destination}
-          <button type="button" class="btn plain open" onclick={(e) => { e.preventDefault(); void openFile(f.destination!); }}>{isWeb ? 'Save' : 'Open'}</button>
-        {:else if f.complete}
-          <Icon name="check" size={18} />
-        {/if}
-      </label>
-    {/each}
-  </div>
-  {#if canOpen && !isWeb && firstSaved}
-    <button type="button" class="btn plain reveal" onclick={() => openFile(firstSaved!, true)}>
-      <Icon name="folder" size={16} /> Show in folder
-    </button>
+  {#if !offer.listing}
+    <h3 class="group-title">
+      {files(all)} · {formatBytes(offer.bytes_total)}
+      {#if !deciding && !info.isPaused}· {info.label}{/if}
+    </h3>
+    <!-- Why it waits is said above. -->
+    {#if info.reason && !info.isPaused}
+      <p class="hint" class:bad={info.tone === 'danger'}>{info.reason}</p>
+    {/if}
+    {#if offer.counts.without > 0}
+      <p class="hint bad">Without {files(offer.counts.without)} that couldn't be sent.</p>
+    {/if}
+    <Files t={offer} bind:left bind:leftBytes />
   {/if}
-  {#if openError}<p class="hint bad">{openError}</p>{/if}
-
-  {#if canPrioritise}
-    <p class="hint">Files marked First finish before the rest, so you can open them sooner. Skipped files aren't downloaded.</p>
-  {/if}
-  {#if priorityError}<p class="hint bad">{priorityError}</p>{/if}
 
   {#if deciding && !isMobile && !isWeb}
     <h3 class="group-title">Save to</h3>
     <div class="group">
       <button type="button" class="cell" onclick={changeDest}>
         <Icon name="folder" size={18} />
-        <span class="cell-main"><span class="cell-title">{baseName(destDir) || destDir}</span></span>
+        <span class="cell-main" title={destDir}>
+          <span class="cell-title">{baseName(destDir) || destDir}</span>
+          <span class="cell-sub">{destDir}</span>
+        </span>
         <span class="btn plain">Change</span>
       </button>
     </div>
   {/if}
-
-  <svelte:fragment slot="footer">
-    {#if deciding}
-      <div class="footer">
-        <button type="button" class="btn" onclick={() => onReject(offer.id)}>Decline</button>
-        <button
-          type="button"
-          class="btn primary"
-          disabled={chosen.length === 0}
-          onclick={() => onAccept(offer.id, chosen.map((f) => f.index), destDir)}
-        >
-          {chosen.length === offer.files.length
-            ? 'Accept'
-            : `Accept ${chosen.length} · ${formatBytes(chosenBytes)}`}
-        </button>
-      </div>
-    {:else}
-      <button type="button" class="btn block" onclick={onClose}>Done</button>
-    {/if}
-  </svelte:fragment>
+  {#if tight}
+    <p class="hint bad">Only {formatBytes(free!)} free {isWeb || isMobile ? 'on this device' : 'there'}, so it may not fit.</p>
+  {/if}
 </Sheet>
 
 <style>
-  .open {
-    min-height: 30px;
-    padding: 0 8px;
-  }
-
-  .reveal {
-    margin: 6px 0 0;
-    gap: 6px;
-  }
-
   .via {
     margin: 0 0 10px;
     font-size: 13px;
@@ -212,6 +152,16 @@
     color: var(--text-2);
     text-align: left;
     cursor: pointer;
+  }
+
+  .stranger {
+    padding: 12px 16px 6px;
+    margin-bottom: 12px;
+    font-size: 14px;
+  }
+
+  .stranger p {
+    margin: 0 0 4px;
   }
 
   .sas-hint {
@@ -239,54 +189,14 @@
     font-size: 16px;
   }
 
-  .files {
-    max-height: 46vh;
-    overflow-y: auto;
-  }
-
-  .size {
-    font-size: 13px;
-  }
-
-  .bad {
-    color: var(--danger);
-  }
-
-  .prio {
-    font: inherit;
-    font-size: 13px;
-    padding: 3px 4px;
-    border-radius: 6px;
-    border: 1px solid var(--border, var(--surface-2));
-    background: var(--surface);
-    color: var(--text);
-  }
-
   .hint {
     margin: 6px 4px 0;
     font-size: 12px;
     color: var(--text-3);
   }
 
-  .fbar {
-    display: block;
-    height: 3px;
-    margin-top: 5px;
-    border-radius: 99px;
-    background: var(--surface-2);
-    overflow: hidden;
-  }
-
-  .fbar span {
-    display: block;
-    height: 100%;
-    background: var(--accent);
-  }
-
-  input[type='checkbox'] {
-    width: 20px;
-    height: 20px;
-    accent-color: var(--accent);
+  .bad {
+    color: var(--danger);
   }
 
   .footer {

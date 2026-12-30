@@ -297,21 +297,7 @@ impl Builder {
     }
 
     pub fn address(&mut self, kind: u16, address: SocketAddr) -> Result<&mut Self> {
-        let mut value = [0; 20];
-        let len = match address.ip() {
-            IpAddr::V4(ip) => {
-                value[1] = 1;
-                value[4..8].copy_from_slice(&ip.octets());
-                8
-            }
-            IpAddr::V6(ip) => {
-                value[1] = 2;
-                value[4..20].copy_from_slice(&ip.octets());
-                20
-            }
-        };
-        value[2..4].copy_from_slice(&address.port().to_be_bytes());
-        apply_xor(kind, &mut value[..len], self.transaction);
+        let (value, len) = encode_address(kind, address, self.transaction);
         self.field(kind, &value[..len])
     }
 
@@ -374,6 +360,26 @@ impl Builder {
     }
 }
 
+/// Of the 20 bytes, only as many are used.
+fn encode_address(kind: u16, address: SocketAddr, transaction: TransactionId) -> ([u8; 20], usize) {
+    let mut value = [0; 20];
+    let len = match address.ip() {
+        IpAddr::V4(ip) => {
+            value[1] = 1;
+            value[4..8].copy_from_slice(&ip.octets());
+            8
+        }
+        IpAddr::V6(ip) => {
+            value[1] = 2;
+            value[4..20].copy_from_slice(&ip.octets());
+            20
+        }
+    };
+    value[2..4].copy_from_slice(&address.port().to_be_bytes());
+    apply_xor(kind, &mut value[..len], transaction);
+    (value, len)
+}
+
 pub(crate) fn decode_address(
     kind: u16,
     value: &[u8],
@@ -408,5 +414,51 @@ fn apply_xor(kind: u16, value: &mut [u8], transaction: TransactionId) {
         .zip(cookie.into_iter().chain(transaction))
     {
         *byte ^= key;
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_sum(_: &[u8]) -> u32 {
+        kani::any()
+    }
+
+    /// Whatever anyone sends: it's read without a crash, and nothing in it is more than it is.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    #[kani::stub(crc32fast::hash, any_sum)]
+    fn anything_can_be_read() {
+        let all: [u8; HEADER + 28] = kani::any();
+        let some = &all[..kani::any_where(|n| *n <= all.len())];
+        let Ok(message) = Message::parse(some) else {
+            return;
+        };
+        assert!(message.attributes().all(|a| a.value.len() <= some.len()));
+        let kind = kani::any();
+        _ = (message.number(kind), message.error_code());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(22)]
+    fn any_address_can_be_read() {
+        let all: [u8; 24] = kani::any();
+        let some = &all[..kani::any_where(|n| *n <= all.len())];
+        _ = decode_address(kani::any(), some, kani::any());
+    }
+
+    /// The address that one side writes is the one that the other one reads.
+    #[kani::proof]
+    #[kani::unwind(22)]
+    fn an_address_is_understood() {
+        let ip = match kani::any() {
+            true => IpAddr::from(kani::any::<[u8; 4]>()),
+            false => IpAddr::from(kani::any::<[u8; 16]>()),
+        };
+        let (kind, id) = kani::any();
+        let address = SocketAddr::new(ip, kani::any());
+        let (value, len) = encode_address(kind, address, id);
+        assert!(decode_address(kind, &value[..len], id) == Some(address));
     }
 }

@@ -28,7 +28,6 @@ can do, its version, and the version of the interface it was made for.
 | `send` | Send files |
 | `receive` | Receive files |
 | `pause` | Pause transfers and go on later |
-| `retry` | Send again what failed |
 | `connect` | Connect FileShare devices |
 | `discover` | Find FileShare devices |
 | `prepare` | Change files before they're sent |
@@ -51,26 +50,26 @@ The built-in ones are in `crates/fileshare-daemon/src/modules/`, listed in
 
 | Id | Name | Type | Can | Switch in the configuration | On |
 | --- | --- | --- | --- | --- | --- |
-| `bluetooth` | Bluetooth | transfer | send, receive, retry, connect, discover | `bluetooth.receive`, `discovery.bluetooth` | yes, but receiving |
+| `bluetooth` | Bluetooth | transfer | send, receive, connect, discover | `bluetooth.receive`, `discovery.bluetooth` | yes, but receiving |
 | `tcp` | TCP | transport | connect | `transports.tcp` | yes |
-| `quic` | QUIC | transport | connect | `transports.quic` | no |
-| `ice` | ICE, through home routers; needs QUIC | transport | connect | `transports.ice` | no |
+| `quic` | QUIC | transport | connect | `transports.quic` | yes |
+| `ice` | ICE, through home routers; needs QUIC | transport | connect | `transports.ice` | yes |
 | `webrtc` | WebRTC, for browsers | transport | connect | `transports.webrtc` | yes |
-| `rendezvous` | Rendezvous servers, and relays | discovery | discover, connect | `discovery.rendezvous`, `transports.relay` | yes |
+| `rendezvous` | Rendezvous servers | discovery | discover, connect | `discovery.rendezvous` | yes |
 | `lan` | Local network | discovery | discover | `discovery.lan` | yes |
-| `mainline` | BitTorrent DHT | discovery | discover | `discovery.mainline` | no |
-| `kad` | IPFS DHT | discovery | discover | `discovery.kad` | no |
-| `nostr` | Nostr | discovery | discover | `discovery.nostr` | no |
+| `mainline` | BitTorrent DHT | discovery | discover | `discovery.mainline` | yes |
+| `kad` | IPFS DHT | discovery | discover | `discovery.kad` | yes |
+| `nostr` | Nostr | discovery | discover | `discovery.nostr` | yes |
 | `zstd` | Compression | change | pack | `node.compress` | yes |
-| `dedup` | Parts you have, copied instead of sent again | change | keep | `node.dedup` | yes |
-| `mailbox` | Mailbox | service | send, receive | `mailbox.enabled` | no |
-| `relay` | Peer relay | service | connect | `relay.serve`, `relay.find_relays` | no |
+| `dedup` | Parts you have, also of what the same device sent before, copied instead of sent again | change | keep | `node.dedup` | yes |
+| `relay` | Relays: through a server or another device, and for others if they're asked to (`relay.serve`) | service | connect | `transports.relay` | yes |
+| `groups` | Groups: send to several people at once | service | methods | `node.groups` | yes |
 
 These can be added:
 
 | Id | Name | Type | Can | From |
 | --- | --- | --- | --- | --- |
-| `airdrop` | AirDrop | transfer | send, receive, retry | `AliEmreSenel/FileShare-airdrop` |
+| `airdrop` | AirDrop | transfer | send, receive | `AliEmreSenel/FileShare-airdrop` |
 
 ## Using modules
 
@@ -87,7 +86,8 @@ fsh module folders ID [FOLDER...]  # which it may use
 fsh module trust ID on|off         # let it do anything
 fsh module always ID on|off        # change all files, or only when picked
 fsh module helper ID on|off        # set up or remove its part outside FileShare
-fsh module update [ID]             # look for a newer version now
+fsh module update [ID]             # look for a newer version now, and install it
+fsh module update-by-itself ID on  # from now on without being asked
 fsh module remove ID
 fsh send FILE --to ID://...
 fsh send FILE --to SOMEONE --with ID --without ID
@@ -101,9 +101,10 @@ you trust as you'd trust any program you install. What newer versions want is
 allowed then too.
 
 **Newer versions** of modules that came from the internet are looked for once
-a day, unless the network is metered or `modules.update` is off. One that
-wants no more than the one that's here is installed; else the module's
-settings say so. A module that's transferring files isn't replaced.
+a day, unless the network is metered or `modules.update` is off. The
+module's settings say when there's one. It's only installed without asking if
+you let that module update by itself, and it wants no more than the one that's
+here. A module that's transferring files isn't replaced.
 
 **What you allowed counts for that maker's module.** Permissions, trust and
 folders belong to a module from one place. If one with the same id comes from
@@ -115,8 +116,8 @@ removed, all of that is done when it starts again, or none of it.
 
 **A module's transfers are encrypted only as well as the other side
 allows.** Something that isn't FileShare has none of FileShare's own
-guarantees (`PROTOCOL.md`). That's why such transfers have no safety words
-and are never accepted automatically.
+guarantees (`PROTOCOL.md`). That's why such transfers have no safety words,
+and are only accepted automatically from contacts the user chose for it.
 
 ## A package
 
@@ -125,7 +126,7 @@ with the program `module.wasm` and `module.json` at the top:
 
 ```json
 {
-  "interface": "1.0",
+  "interface": "2.0",
   "id": "example",
   "type": "transfer",
   "name": "Example",
@@ -194,9 +195,9 @@ why. A module that could use something newer than its `interface` looks for it
 in `Guest::hello`, and does without if it isn't there. So either side can be
 updated first.
 
-`crates/fileshare-daemon/tests/modules/echo-1.wasm` is a module from version
-1.0. The tests run it for as long as FileShare runs version 1: never rebuild
-it. Version 2 gets one of its own.
+`crates/fileshare-daemon/tests/modules/echo-2.wasm` is a module from version
+2.0. The tests run it for as long as FileShare runs version 2: never rebuild
+it. Version 3 gets one of its own.
 
 A module's own `version` works the same way for modules that
 [use it](#working-together): a new first number says that they have to be
@@ -212,7 +213,7 @@ can be a service that comes with the module:
 "service": {
   "says": "Runs a service that talks to your Wi-Fi card.",
   "setup": "setup.sh",
-  "socket": "/run/example.sock"
+  "socket": "/run/fileshare-example.sock"
 }
 ```
 
@@ -223,7 +224,8 @@ older one, `setup.sh --remove` undoes all of that. FileShare runs it as root
 when the user says so, or when they use something in the module that asks for it
 (`Open::Setup`), and the system asks for the password each time. A line it
 prints that starts with `NOTE:` is shown to the user. Removing the module
-removes its helper first. The module reaches the socket with `Open::Service`.
+removes its helper first. The module reaches the socket with `Open::Service`; its name
+has to be like this one, `/run/fileshare-NAME.sock`. (FileShare 0.2 took any.)
 Linux with systemd only.
 
 ### Working together
@@ -240,7 +242,8 @@ version that will do:
 
 They're added with it, all in one question to the user, and can't be removed
 while it needs them. A later version than `version` does as well, if its first
-number is the same: for `1.2`, any later `1.x`. A `2.0` is only installed once
+number is the same: for `1.2`, any later `1.x`. Two that need each other are refused, as
+neither could ever be removed; one of them can be `optional`. A `2.0` is only installed once
 no module needs `1.x`. `optional` ones are used if they're there. `from` is what
 one would type for `fsh module install`; next to a package that's a file, one
 named `<id>.tar.gz` is taken first. The built-in ones can be named too,
@@ -305,7 +308,6 @@ FileShare calls the module:
 | `reject` | `{id}` | `true` | `receive` | Turn down what's offered |
 | `pause` | `{id}` | `true` | `pause` | Pause a transfer |
 | `resume` | `{id}` | `true` | `pause` | Go on with a paused transfer |
-| `retry` | `{id}` | `true` | `retry` | Send again what failed |
 | `module.dial` | `{to, door}` | `{relayed}` | `connect` | Connect to the FileShare device at `module://<id>/<to>`, and bring the connection to `door` |
 | `discovery.publish` | `{record}` | `true` | `discover` | Let others find this device: its signed ID and addresses. Again every so often, and when they change |
 | `discovery.lookup` | `{peer}` | `[record]` | `discover` | Find a device by its ID |
@@ -330,7 +332,7 @@ With a chunk, on the stream from `chunks.open`:
 | `chunk.unpack` | Piece; the changed chunk | the chunk | `pack` | Undo it. FileShare checks the result |
 | `chunk.find` | hashes of chunks | a byte for each, 1 or 0 | `keep` | Which of these it has |
 | `chunk.read` | a chunk's hash | the chunk, or none | `keep` | Instead of having it sent |
-| `chunk.stored` | `{path}`; for each chunk its place, length and hash | none | `keep` | A file arrived |
+| `chunk.stored` | `{path}`; for each chunk its place, length and hash | none | `keep` | A file arrived. Its chunks come up to 16,384 at a time, so for a large one this is called several times |
 
 The module ends when the stream `calls` does. If it ends before, it's started again
 after a second, then after up to 5 minutes. What it writes to stderr goes to
@@ -369,11 +371,12 @@ On the one called `fileshare` it calls FileShare:
 | `peers.list` | – | `[PeerEntry]` | `fileshare` | The devices FileShare knows |
 | `peers.add` | `{peer, addresses, name?}` | `true` | `fileshare` | Add a device the module found |
 | `send` | `{to, paths}` | `TransferSummary` | `fileshare` | Send files with FileShare |
-| `transfers.list` | – | `[TransferSummary]` | `fileshare` | FileShare's transfers |
+| `transfers.list` | – | `[TransferSummary]` | `fileshare` | FileShare's transfers. Of many files, `files` has the first 100, here and in events, and `counts` says how many there are |
 | `transfers.get` | `{id}` | `TransferSummary` | `fileshare` | One of them |
-| `cancel` | `{id}` | `true` | `fileshare` | Stop one |
+| `transfers.files` | `{id, from?, most?}` | `[FileSummary]` | `fileshare` | Its files, from this one on |
+| `cancel` | `{id, delete?}` | `true` | `fileshare` | Stop one, and `delete` what's complete of it already |
 | `remove` | `{id}` | `true` | `fileshare` | Forget one that's over |
-| `retry` | `{id}` | `true` | `fileshare` | Send one again |
+| `retry` | `{id}` | `{id}` | `fileshare` | Send one again: the new transfer |
 | `module.sign` | `{id, data}` | `signature` | `fileshare` | Sign `"fileshare module\0" id "\0" data` with this device's key |
 | `module.link` | `{id, from, relayed}` | `door` | (if it can `connect`) | Where to hand over a connection from another FileShare device |
 | `module.reachable` | `{id, at}` | `true` | (if it can `connect`) | This device can be reached at `module://<id>/<at>`, for each of the list `at`: tell others. Replaces what was said before |
@@ -397,7 +400,7 @@ app:
   "people": [{
     "to": "example://desk",   // whom `send` is for
     "name": "Desk", "detail": "Computer", "online": true,
-    "contact": false,         // true: listed with FileShare's own contacts
+    "contact": false,         // true: the user knows them, not just the module
     "peers": [],              // their devices that run FileShare
     "actions": []             // what can be done about them
   }],
@@ -410,6 +413,14 @@ app:
 }
 ```
 
+A `contact` is listed with FileShare's own, as one person with the devices in
+`peers`; the user may see it differently ([IPC.md](IPC.md#people)). `to` has to begin
+with `<id>://`. What a contact or one of these devices sends is taken without asking
+if the user wants that, and lets the module `receive`. It's from the contact if its address
+(`peer_fingerprint`) is their `to`, or begins with that and a `/`. So say `contact`
+only of whom the user has chosen, and only what's sure of whose a transfer or a
+device is.
+
 ### Connecting FileShare devices
 
 A module that can `connect` is one more way for two FileShares to reach each
@@ -420,7 +431,7 @@ means something to the module only.
   FileShare tells others, as it does with its own addresses, until the module
   stops.
 - FileShare dials such an address with `module.dial`, when nothing better
-  connects. With `"direct": true` in `module.json` (since 1.1), which says that
+  connects. With `"direct": true` in `module.json`, which says that
   the module's connections go straight to the other device and not through
   someone's server, it does so along with its own. `{"door": door}` opens the module's end of the connection.
 - The other side hands its end over with `module.link`.
@@ -451,7 +462,7 @@ In Rust that's one trait, `core::engine::change::Changer`, returned by
   ones after the transfer.
 - **On the way** (`pack`): it gets each chunk before it's sent, and the same
   module on the other device undoes it. FileShare checks what comes out
-  against the signed list of files, so a mistake ends the transfer rather
+  against what the sender said of it, so a mistake makes the transfer wait rather
   than damaging a file. Modules take turns by their `order`: FileShare's
   compression is 0, and what encrypts comes after it.
 - **After receiving** (`finish`): it may change the files that arrived, or
@@ -460,14 +471,20 @@ In Rust that's one trait, `core::engine::change::Changer`, returned by
 And with `keep` it can hold on to chunks of files, and be asked for them
 instead of the other device.
 
+A module that isn't there when files arrive, or isn't done with them when
+FileShare ends, gets them the next time both are there. So it can get the same
+ones twice, as they are by then.
+
 *Before sending* and *after receiving* also work for what other modules send
 and receive. The other two are between FileShare devices.
 
 Before the first chunk the module is asked whether it changes this transfer's
 (`chunks.begin`), and told what the same module says on the other device, or
 that it isn't there. **What happens then is the module's decision**: leave
-the files alone, or end the transfer with a reason. Whether it's used at all
-is the user's: for everything, or only when picked for a transfer.
+the files alone, or end the transfer with a reason. It's asked again for the
+same transfer if one of the devices or the module was started again, so its
+answer may only depend on what it's told, and its settings. Whether it's used
+at all is the user's: for everything, or only when picked for a transfer.
 
 The calls for chunks don't fit JSON. The module opens the `door` it's given
 with `chunks.open`, and FileShare writes there: four bytes (big-endian) with

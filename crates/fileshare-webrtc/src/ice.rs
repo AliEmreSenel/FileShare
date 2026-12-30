@@ -85,7 +85,7 @@ pub(crate) fn servers(
     servers
 }
 
-fn add(servers: &mut Vec<IceServer>, server: IceServer) {
+pub(crate) fn add(servers: &mut Vec<IceServer>, server: IceServer) {
     if server.urls.iter().all(|url| url.len() <= 1024)
         && server.username.len() <= 256
         && server.credential.len() <= 256

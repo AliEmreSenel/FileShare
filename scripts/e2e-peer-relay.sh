@@ -24,15 +24,18 @@ T
 common() { cat <<T
 [discovery]
 lan = false
+mainline = false
+kad = false
+nostr = false
 bluetooth = false
 rendezvous = true
 rendezvous_servers = ["$WS"]
 T
 }
-{ echo '[transports]'; echo 'tcp = false'; echo 'relay = false'; common
+{ echo '[transports]'; echo 'tcp = false'; echo 'quic = false'; echo 'ice = false'; echo 'webrtc = false'; echo 'relay = false'; common
   echo '[relay]'; echo 'serve = "auto"'; echo "listen = \"127.0.0.1:$RPORT\""; echo 'advertise = false'; } > r/config.toml
-{ echo '[transports]'; echo 'tcp = false'; echo 'relay = false'; common; } > b/config.toml
-{ echo '[transports]'; echo 'tcp = false'; echo 'relay = true'; common; } > c/config.toml
+{ echo '[transports]'; echo 'tcp = false'; echo 'quic = false'; echo 'ice = false'; echo 'webrtc = false'; echo 'relay = false'; common; } > b/config.toml
+{ echo '[transports]'; echo 'tcp = false'; echo 'quic = false'; echo 'ice = false'; echo 'webrtc = false'; echo 'relay = true'; common; } > c/config.toml
 "$BIN/fileshare-server" --config srv/config.toml >> srv/log 2>&1 & pids+=($!)
 daemon() { "$BIN/fileshared" --config $1/config.toml --state-dir "$S/$1/state" --download-dir "$S/$1/dl" --socket "$S/$1/sock" --name node-$1 >> $1/log 2>&1 & eval "D_$1=$!"; pids+=($!); }
 fsh() { local n=$1; shift; "$BIN/fsh" --socket "$S/$n/sock" "$@"; }
@@ -49,7 +52,7 @@ SHARE=$(grep -oE 'wss?://[^"]+#[a-z0-9]+' r/status.out)
 echo "== R issues B a pass; B uses R"
 fsh b relay pass add "$(fsh r relay pass issue "$BID" --days 1 2>/dev/null)" > /dev/null
 kill $D_b; sleep 1
-{ echo '[transports]'; echo 'tcp = false'; echo 'relay = false'; common
+{ echo '[transports]'; echo 'tcp = false'; echo 'quic = false'; echo 'ice = false'; echo 'webrtc = false'; echo 'relay = false'; common
   echo '[relay]'; echo "passes = $(python3 -c 'import tomllib,json,sys;print(json.dumps(tomllib.load(open(sys.argv[1],"rb"))["relay"]["passes"]))' b/config.toml)"
   echo "use_relays = [\"$SHARE\"]"; } > b/config.new && mv b/config.new b/config.toml
 daemon b; sleep 5

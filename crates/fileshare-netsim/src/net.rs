@@ -83,33 +83,6 @@ impl SimInterface {
     }
 }
 
-/// Packet-level man-in-the-middle fault configuration for a host pair.
-#[derive(Clone, Debug, Default)]
-pub struct PacketMitmConfig {
-    pub drop_prob: f64,
-    pub replay_prob: f64,
-    pub flip_prob: f64,
-    pub inject_prob: f64,
-    pub reorder_prob: f64,
-    pub reorder_delay: Duration,
-    pub max_captured: usize,
-}
-
-#[derive(Clone, Debug)]
-struct CapturedPacket {
-    dst_host: HostId,
-    proto: PacketProto,
-    src_addr: SocketAddr,
-    dst_addr: SocketAddr,
-    payload: Bytes,
-}
-
-#[derive(Clone, Debug, Default)]
-struct PacketMitmState {
-    cfg: PacketMitmConfig,
-    captured: VecDeque<CapturedPacket>,
-}
-
 /// A received datagram / segment delivered to a socket mailbox.
 #[derive(Clone, Debug)]
 pub struct InboundPacket {
@@ -130,13 +103,10 @@ pub struct NetStats {
     pub packets_dropped_firewall: u64,
     pub packets_dropped_nat: u64,
     pub packets_dropped_queue: u64,
-    pub packets_dropped_mitm: u64,
     pub packets_corrupted: u64,
     pub packets_truncated: u64,
     pub packets_duplicated: u64,
     pub packets_reordered: u64,
-    pub packets_replayed: u64,
-    pub packets_injected: u64,
     pub bytes_sent: u64,
     pub bytes_delivered: u64,
 }
@@ -211,7 +181,6 @@ struct SimNetInner {
     /// Directed partitions `(src, dst)` — usually added symmetrically.
     partitions: HashSet<(HostId, HostId)>,
     /// Packet MITM states keyed by `(src, dst)`.
-    mitm_links: HashMap<(HostId, HostId), PacketMitmState>,
     /// Global event heap for scheduled packet deliveries.
     heap: BinaryHeap<ScheduledEvent>,
     next_seq: u64,
@@ -250,7 +219,6 @@ impl SimNet {
             links: HashMap::new(),
             default_profile: LinkProfile::default(),
             partitions: HashSet::new(),
-            mitm_links: HashMap::new(),
             heap: BinaryHeap::new(),
             next_seq: 1,
             driver_started: false,
@@ -319,24 +287,6 @@ impl SimNet {
         id
     }
 
-    /// Inspect live mapping count of a NAT router.
-    pub fn nat_mapping_count(&self, nat: NatId) -> usize {
-        let g = self.inner.lock().unwrap();
-        g.nats[nat.0].mapping_count(Instant::now())
-    }
-
-    /// Look up the mapped public address for an existing NAT mapping.
-    pub fn nat_mapped_addr(
-        &self,
-        nat: NatId,
-        proto: PacketProto,
-        priv_addr: SocketAddr,
-        remote: Option<SocketAddr>,
-    ) -> Option<SocketAddr> {
-        let mut g = self.inner.lock().unwrap();
-        g.nats[nat.0].mapped_addr(proto, priv_addr, remote, Instant::now())
-    }
-
     /// Add a host with a single interface `eth0` bound to `ip`.
     pub fn add_host(&self, name: impl Into<String>, ip: IpAddr) -> HostId {
         self.add_host_with_interfaces(name, vec![SimInterface::new("eth0", vec![ip])])
@@ -380,28 +330,6 @@ impl SimNet {
         self.inner.lock().unwrap().hosts[host.0].firewall = policy;
     }
 
-    /// Crash or power off/on an entire host (drops all traffic to/from host).
-    pub fn set_host_down(&self, host: HostId, down: bool) {
-        self.inner.lock().unwrap().hosts[host.0].down = down;
-    }
-
-    /// Add or update an interface on an existing host.
-    pub fn add_interface(&self, host: HostId, iface: SimInterface) {
-        let mut g = self.inner.lock().unwrap();
-        for &ip in &iface.ips {
-            let list = g.hosts_by_ip.entry(ip).or_default();
-            if !list.contains(&host) {
-                list.push(host);
-            }
-        }
-        let h = &mut g.hosts[host.0];
-        if let Some(existing) = h.interfaces.iter_mut().find(|i| i.name == iface.name) {
-            *existing = iface;
-        } else {
-            h.interfaces.push(iface);
-        }
-    }
-
     /// Bring a named interface up or down.
     pub fn set_interface_up(&self, host: HostId, iface_name: &str, up: bool) {
         let mut g = self.inner.lock().unwrap();
@@ -411,30 +339,6 @@ impl SimNet {
             .find(|i| i.name == iface_name)
         {
             iface.up = up;
-        }
-    }
-
-    /// Set MTU on a named interface.
-    pub fn set_interface_mtu(&self, host: HostId, iface_name: &str, mtu: usize) {
-        let mut g = self.inner.lock().unwrap();
-        if let Some(iface) = g.hosts[host.0]
-            .interfaces
-            .iter_mut()
-            .find(|i| i.name == iface_name)
-        {
-            iface.mtu = mtu;
-        }
-    }
-
-    /// Attach or remove a VPN tunnel on a named interface.
-    pub fn set_interface_vpn(&self, host: HostId, iface_name: &str, vpn: Option<VpnTunnel>) {
-        let mut g = self.inner.lock().unwrap();
-        if let Some(iface) = g.hosts[host.0]
-            .interfaces
-            .iter_mut()
-            .find(|i| i.name == iface_name)
-        {
-            iface.vpn = vpn;
         }
     }
 
@@ -495,34 +399,6 @@ impl SimNet {
         }
     }
 
-    /// Set a unidirectional link profile from `src` to `dst`.
-    pub fn set_link_profile(&self, src: HostId, dst: HostId, profile: LinkProfile) {
-        let mut g = self.inner.lock().unwrap();
-        let now = Instant::now();
-        g.links
-            .entry((src, dst))
-            .and_modify(|s| s.set_profile(profile.clone()))
-            .or_insert_with(|| DirectionalState::new(profile, now));
-    }
-
-    /// Set symmetric link profiles between `a` and `b`.
-    pub fn set_symmetric_link(&self, a: HostId, b: HostId, profile: LinkProfile) {
-        self.set_link_profile(a, b, profile.clone());
-        self.set_link_profile(b, a, profile);
-    }
-
-    /// Set asymmetric link profiles (`a -> b` and `b -> a`).
-    pub fn set_asymmetric_link(
-        &self,
-        a: HostId,
-        b: HostId,
-        a_to_b: LinkProfile,
-        b_to_a: LinkProfile,
-    ) {
-        self.set_link_profile(a, b, a_to_b);
-        self.set_link_profile(b, a, b_to_a);
-    }
-
     /// Partition `a` and `b` symmetrically (drops all traffic between them).
     pub fn partition(&self, a: HostId, b: HostId) {
         let mut g = self.inner.lock().unwrap();
@@ -530,46 +406,9 @@ impl SimNet {
         g.partitions.insert((b, a));
     }
 
-    /// Partition two groups of hosts from each other symmetrically.
-    pub fn partition_groups(&self, group_a: &[HostId], group_b: &[HostId]) {
-        let mut g = self.inner.lock().unwrap();
-        for &a in group_a {
-            for &b in group_b {
-                g.partitions.insert((a, b));
-                g.partitions.insert((b, a));
-            }
-        }
-    }
-
-    /// Heal partition between `a` and `b`.
-    pub fn heal(&self, a: HostId, b: HostId) {
-        let mut g = self.inner.lock().unwrap();
-        g.partitions.remove(&(a, b));
-        g.partitions.remove(&(b, a));
-    }
-
     /// Heal all active partitions across the network.
     pub fn heal_all(&self) {
         self.inner.lock().unwrap().partitions.clear();
-    }
-
-    /// Install or update a packet-level MITM policy on `src -> dst` (or symmetric).
-    pub fn set_packet_mitm(&self, src: HostId, dst: HostId, cfg: Option<PacketMitmConfig>) {
-        let mut g = self.inner.lock().unwrap();
-        match cfg {
-            Some(c) => {
-                g.mitm_links.insert(
-                    (src, dst),
-                    PacketMitmState {
-                        cfg: c,
-                        captured: VecDeque::new(),
-                    },
-                );
-            }
-            None => {
-                g.mitm_links.remove(&(src, dst));
-            }
-        }
     }
 
     /// Bind a socket mailbox on `host` for `proto` at `bind_addr` (port 0 allocates ephemeral).
@@ -658,27 +497,6 @@ impl SimNet {
         }
         mb.waker = Some(waker.clone());
         std::task::Poll::Pending
-    }
-
-    /// Perform a simulated STUN binding probe from `host` via `src_addr` to `server`
-    /// to discover the host's external NAT-mapped address.
-    pub fn stun_probe(
-        &self,
-        host: HostId,
-        proto: PacketProto,
-        src_addr: SocketAddr,
-        server: SocketAddr,
-    ) -> Option<SocketAddr> {
-        let mut g = self.inner.lock().unwrap();
-        let now = Instant::now();
-        let resolved_src = resolve_egress_src(&g.hosts[host.0], src_addr, server.ip())?;
-        let nat_chain = g.hosts[host.0].nat_chain.clone();
-        let rng = g.rng.clone();
-        let mut addr = resolved_src;
-        for nat_id in nat_chain {
-            addr = g.nats[nat_id.0].translate_outbound(proto, addr, server, now, &rng);
-        }
-        Some(addr)
     }
 
     /// Send a packet from `socket_id` towards `dst_addr`.
@@ -959,103 +777,20 @@ fn route_and_schedule(
         g.stats.packets_reordered += 1;
     }
 
-    // 6. Optional packet-level MITM hook + enqueue onto event heap.
+    // 6. Onto the event heap.
     let prev_top = g.heap.peek().map(|e| e.deliver_at);
-    for (mut deliver_at, mut data) in outcome.deliveries {
-        deliver_at += extra_delay;
-
-        let mut drop_mitm = false;
-        let mut replay_pkt: Option<CapturedPacket> = None;
-        let mut inject_pkt: Option<Bytes> = None;
-
-        if let Some(mitm) = g.mitm_links.get_mut(&(src_host, dst_host)) {
-            if mitm.cfg.drop_prob > 0.0 && rng.chance(mitm.cfg.drop_prob) {
-                drop_mitm = true;
-            }
-            if !drop_mitm
-                && mitm.cfg.flip_prob > 0.0
-                && !data.is_empty()
-                && rng.chance(mitm.cfg.flip_prob)
-            {
-                let mut buf = data.to_vec();
-                rng.flip_bits(&mut buf, 2);
-                data = Bytes::from(buf);
-                g.stats.packets_corrupted += 1;
-            }
-            if !drop_mitm && mitm.cfg.reorder_prob > 0.0 && rng.chance(mitm.cfg.reorder_prob) {
-                deliver_at += mitm.cfg.reorder_delay;
-                g.stats.packets_reordered += 1;
-            }
-            if mitm.cfg.max_captured > 0 {
-                if mitm.captured.len() >= mitm.cfg.max_captured {
-                    mitm.captured.pop_front();
-                }
-                mitm.captured.push_back(CapturedPacket {
-                    dst_host,
-                    proto,
-                    src_addr: wire_src,
-                    dst_addr: resolved_dst_addr,
-                    payload: data.clone(),
-                });
-            }
-            if mitm.cfg.replay_prob > 0.0
-                && !mitm.captured.is_empty()
-                && rng.chance(mitm.cfg.replay_prob)
-            {
-                let idx = rng.choose_index(mitm.captured.len());
-                replay_pkt = mitm.captured.get(idx).cloned();
-            }
-            if mitm.cfg.inject_prob > 0.0 && rng.chance(mitm.cfg.inject_prob) {
-                let len = rng.gen_range_usize(16, 256);
-                inject_pkt = Some(Bytes::from(rng.random_bytes(len)));
-            }
-        }
-
-        if drop_mitm {
-            g.stats.packets_dropped_mitm += 1;
-        } else {
-            let seq = g.next_seq;
-            g.next_seq += 1;
-            g.heap.push(ScheduledEvent {
-                deliver_at,
-                seq,
-                dst_host,
-                proto,
-                src_addr: wire_src,
-                dst_addr: resolved_dst_addr,
-                payload: data,
-            });
-        }
-
-        if let Some(rp) = replay_pkt {
-            let seq = g.next_seq;
-            g.next_seq += 1;
-            g.stats.packets_replayed += 1;
-            g.heap.push(ScheduledEvent {
-                deliver_at: deliver_at + Duration::from_millis(5),
-                seq,
-                dst_host: rp.dst_host,
-                proto: rp.proto,
-                src_addr: rp.src_addr,
-                dst_addr: rp.dst_addr,
-                payload: rp.payload,
-            });
-        }
-
-        if let Some(inj) = inject_pkt {
-            let seq = g.next_seq;
-            g.next_seq += 1;
-            g.stats.packets_injected += 1;
-            g.heap.push(ScheduledEvent {
-                deliver_at: deliver_at + Duration::from_millis(2),
-                seq,
-                dst_host,
-                proto,
-                src_addr: wire_src,
-                dst_addr: resolved_dst_addr,
-                payload: inj,
-            });
-        }
+    for (deliver_at, payload) in outcome.deliveries {
+        let seq = g.next_seq;
+        g.next_seq += 1;
+        g.heap.push(ScheduledEvent {
+            deliver_at: deliver_at + extra_delay,
+            seq,
+            dst_host,
+            proto,
+            src_addr: wire_src,
+            dst_addr: resolved_dst_addr,
+            payload,
+        });
     }
 
     let new_top = g.heap.peek().map(|e| e.deliver_at);

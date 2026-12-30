@@ -6,13 +6,17 @@
 //! challenge (key, access mode, trusted pass issuers, limits), so a client
 //! probes candidates before using them and then pins the key it saw.
 
+use crate::{
+    config::MainlineConfig,
+    mainline::{node, Node},
+};
 use fileshare_core::{Error, Result};
 use futures::StreamExt;
-use mainline::{async_dht::AsyncDht, Dht, Id};
-use sha1::{Digest, Sha1};
+use mainline::Id;
 use std::{
     collections::HashSet,
     net::{SocketAddr, SocketAddrV4},
+    sync::Arc,
     time::Duration,
 };
 
@@ -22,72 +26,37 @@ pub const DIRECTORY_INFOHASH: [u8; 20] = [
     0xb1, 0x32, 0x03, 0xcf,
 ];
 
-/// Compute deterministic BEP-5 DHT infohash for an operator relay group.
-pub fn group_infohash(group: &str) -> [u8; 20] {
-    let mut h = Sha1::new();
-    h.update(b"fileshare-relay-group/1:");
-    h.update(group.trim().as_bytes());
-    h.finalize().into()
-}
-
 fn directory_id() -> Id {
     Id::from_bytes(DIRECTORY_INFOHASH).expect("20-byte id")
 }
 
-fn group_id(group: &str) -> Id {
-    Id::from_bytes(group_infohash(group)).expect("20-byte id")
-}
-
 #[derive(Clone)]
 pub struct RelayDirectory {
-    dht: AsyncDht,
+    dht: Arc<Node>,
 }
 
 impl RelayDirectory {
-    /// A DHT client of its own (not a routing node).
-    pub fn new() -> Result<Self> {
-        let dht = Dht::client().map_err(|e| Error::Other(format!("mainline DHT: {e}")))?;
-        Ok(Self {
-            dht: dht.as_async(),
-        })
-    }
-
-    pub fn with_dht(dht: AsyncDht) -> Self {
-        Self { dht }
+    pub fn new(config: &MainlineConfig) -> Self {
+        Self { dht: node(config) }
     }
 
     /// Announce a relay listening on `port` at our public IPv4 address.
     /// Announcements expire after about 30 minutes; repeat them.
     pub async fn announce(&self, port: u16) -> Result<()> {
-        self.dht
-            .announce_peer(directory_id(), Some(port))
+        let dht = self.dht.joined().await?;
+        dht.announce_peer(directory_id(), Some(port))
             .await
             .map(|_| ())
             .map_err(|e| Error::Other(format!("relay directory announce: {e}")))
     }
 
-    /// Up to `limit` relay endpoints in the global directory, waiting at most `wait`.
+    /// Up to `limit` relay endpoints in the directory, waiting at most `wait`.
     pub async fn find(&self, limit: usize, wait: Duration) -> Vec<SocketAddr> {
-        self.find_by_id(directory_id(), limit, wait).await
-    }
-
-    /// Announce a relay port under a specific operator `group` infohash.
-    pub async fn announce_group(&self, group: &str, port: u16) -> Result<()> {
-        self.dht
-            .announce_peer(group_id(group), Some(port))
-            .await
-            .map(|_| ())
-            .map_err(|e| Error::Other(format!("relay group announce: {e}")))
-    }
-
-    /// Up to `limit` relay endpoints for `group`, waiting at most `wait`.
-    pub async fn find_group(&self, group: &str, limit: usize, wait: Duration) -> Vec<SocketAddr> {
-        self.find_by_id(group_id(group), limit, wait).await
-    }
-
-    async fn find_by_id(&self, id: Id, limit: usize, wait: Duration) -> Vec<SocketAddr> {
+        let Ok(dht) = self.dht.joined().await else {
+            return Vec::new();
+        };
         let mut seen: HashSet<SocketAddrV4> = HashSet::new();
-        let mut stream = self.dht.get_peers(id);
+        let mut stream = dht.get_peers(directory_id());
         let _ = tokio::time::timeout(wait, async {
             while let Some(batch) = stream.next().await {
                 seen.extend(batch);
@@ -112,15 +81,5 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(got, hex);
-    }
-
-    #[test]
-    fn group_infohash_is_deterministic_and_distinct() {
-        let a = super::group_infohash("friends");
-        let b = super::group_infohash("friends");
-        let c = super::group_infohash("work");
-        assert_eq!(a, b);
-        assert_ne!(a, c);
-        assert_ne!(a, super::DIRECTORY_INFOHASH);
     }
 }

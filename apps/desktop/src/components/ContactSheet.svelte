@@ -1,96 +1,126 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  // All there is about a person, whichever ways lead to them.
+  import { onDestroy } from 'svelte';
   import Sheet from './Sheet.svelte';
+  import { follow, whileOpen } from '../lib/page';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import ModuleActions from './ModuleActions.svelte';
-  import { api } from '../lib/api';
-  import { formatLimit, LIMIT_PRESETS, splitSasWords } from '../lib/format';
-  import type { IdentityInfo, Person, RateLimits } from '../lib/types';
+  import SafetyWords from './SafetyWords.svelte';
+  import Toggle from './Toggle.svelte';
+  import { api, baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
+  import { formatLimit, LIMIT_PRESETS, versionText } from '../lib/format';
+  import { hasSeveral, nameOf, networks, wayLabel } from '../lib/people';
+  import type { Person, RateLimits } from '../lib/types';
 
   export let person: Person;
   export let onChanged: () => Promise<void>;
   export let onSend: (p: Person) => void;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
   export let onClose: () => void;
+  const close = whileOpen(() => onClose());
+  /** Say who else they are. */
+  export let onSame: (() => void) | null = null;
 
   let name = person.name;
-  let words: string[] = [];
-  let confirmRemove = false;
-  let identities: IdentityInfo[] = [];
-  let preferredIdentity = person.peer?.preferred_identity ?? '';
 
-  $: peerId = person.peer?.peer ?? null;
-  // A module's people are renamed by the module.
-  $: if (person.module) name = person.name;
+  $: ways = person.ways ?? [person];
+  /** Those that are FileShare, and those that a module has. */
+  $: devices = ways.filter((w) => w.peer?.peer);
+  $: others = ways.filter((w) => w.module);
+  /** Only devices can be given a name. */
+  $: renamed = nameOf(ways);
+  // It may change while this is open, on their device too. What the user writes
+  // here stays.
+  let known = name;
+  $: [name, known] = follow(name, known, person.name);
 
-  onMount(async () => {
-    if (peerId && !person.verified) {
-      words = splitSasWords(await api.peerSas(peerId).catch(() => ''));
+  /** Whether it worked. */
+  async function change(how: () => Promise<unknown>): Promise<boolean> {
+    try {
+      await how();
+      await onChanged();
+      return true;
+    } catch (e) {
+      onNotify('error', String(e));
+      return false;
     }
-    if (peerId) {
-      const idRes = await api.identitiesList().catch(() => null);
-      identities = idRes?.identities ?? [];
-    }
-  });
+  }
+
+  const forDevices = (what: Omit<Parameters<typeof api.updatePeer>[0], 'peer'>) =>
+    change(() => Promise.all(devices.map((d) => api.updatePeer({ peer: d.peer!.peer!, ...what }))));
+
+  // Closed with the keyboard, say: the field doesn't lose the focus first.
+  onDestroy(saveName);
 
   async function saveName() {
     const n = name.trim();
-    if (!n || n === person.name) return;
-    try {
-      if (peerId) await api.updatePeer({ peer: peerId, name: n });
-      await onChanged();
-    } catch (e) {
-      onNotify('error', String(e));
-    }
+    if (n && n !== person.name && renamed) await change(() => api.updatePeer({ peer: renamed!, name: n }));
   }
 
-  async function setFlag(patch: {
-    verified?: boolean;
-    auto_accept?: boolean;
-    preferred_identity?: string | null;
-  }) {
-    if (!peerId) return;
-    try {
-      await api.updatePeer({ peer: peerId, ...patch });
-      await onChanged();
-      if (patch.verified) person = { ...person, verified: true };
-    } catch (e) {
-      onNotify('error', String(e));
-    }
+  /** The one that files go to from now on. */
+  let turned = 0;
+  async function use(way: Person) {
+    const all = [way, ...ways.filter((w) => w !== way)];
+    if (!(await change(() => api.peopleJoin(all.map((w) => w.way))))) turned++;
   }
 
-  // Speed limits for everything exchanged with this device.
-  let limits: RateLimits = { ...(person.peer?.limits ?? {}) };
+  /** From where files aren't taken without asking, whatever is said here. */
+  $: unsure = ways.filter((w) => !w.sure);
+
+  // Speed limits for everything exchanged with them.
+  let limits: RateLimits = { ...(person.ways ?? [person]).find((w) => w.peer)?.peer?.limits };
   const choices = (cur?: number | null) => [...new Set([...LIMIT_PRESETS, ...(cur ? [cur] : [])])].sort((a, b) => a - b);
   async function setLimit(dir: 'upload' | 'download', v: string) {
-    if (!peerId) return;
+    const before = limits;
     limits = { ...limits, [dir]: v ? Number(v) : null };
-    try {
-      await api.updatePeer({ peer: peerId, limits });
-      await onChanged();
-    } catch (e) {
-      onNotify('error', String(e));
-    }
+    if (!(await forDevices({ limits }))) limits = before;
   }
 
-  async function remove(block = false) {
-    try {
-      if (peerId && block) await api.blockPeer(peerId, true);
-      else if (peerId) await api.removePeer(peerId);
-      await onChanged();
-      if (block) onNotify('info', `Blocked ${person.name}. Unblock in Settings.`);
-      onClose();
-    } catch (e) {
-      onNotify('error', String(e));
-    }
+  $: folder = devices[0]?.peer?.dest_dir ?? null;
+  async function changeFolder() {
+    const picked = await pickDestinationFolder(folder ?? undefined);
+    if (picked) await forDevices({ dest_dir: picked });
   }
 
-  $: detail = person.module
-    ? [person.module.of.name, person.module.detail].filter(Boolean).join(' · ')
-    : person.online
-      ? 'Connected now'
-      : 'FileShare device';
+  const ENDS = {
+    split: { ask: 'Who is someone else?', do: 'Show on its own', sub: 'It becomes a person of its own in your list.' },
+    block: { ask: 'Block', do: 'Block', sub: "They can't connect or send, and what's still going on with them ends. You can unblock them in Settings." },
+    remove: { ask: 'Remove', do: 'Remove', sub: 'They can still reach you as a new device.' },
+  };
+  let ending: keyof typeof ENDS | null = null;
+  /** Which way it's about, if not all of them. */
+  let only: string | null = null;
+  $: choice = ending === 'remove' ? devices : ways;
+
+  function ask(what: keyof typeof ENDS) {
+    ending = what;
+    only = what === 'split' ? ways[ways.length - 1].way : null;
+  }
+
+  async function end() {
+    const [what, which] = [ending!, choice.filter((w) => !only || w.way === only)];
+    // Or saving it would bring them back.
+    if (what !== 'split') name = person.name;
+    const done = await change(async () => {
+      for (const w of which) {
+        if (what === 'split') await api.peopleSplit(w.way);
+        else if (what === 'block') await api.peopleBlock(w.way, true);
+        else await api.removePeer(w.peer!.peer!);
+      }
+    });
+    if (!done) return;
+    ending = null;
+    if (what !== 'split' && which.length === ways.length) close();
+  }
+
+  $: detail = person.ways
+    ? hasSeveral(person) ? networks(person) : `${ways.length} devices`
+    : person.module
+      ? [person.module.of.name, person.module.detail].filter(Boolean).join(' · ')
+      : person.online
+        ? 'Connected now'
+        : 'FileShare device';
 </script>
 
 <Sheet title="" {onClose}>
@@ -99,7 +129,7 @@
     <input
       class="name"
       aria-label="Name"
-      readonly={!peerId}
+      readonly={!renamed}
       bind:value={name}
       onblur={saveName}
       onkeydown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()}
@@ -110,75 +140,78 @@
     </button>
   </div>
 
-  {#if peerId}
-    {#if !person.verified && words.length > 0}
-      <h3 class="group-title">Safety check</h3>
-      <div class="group sas">
-        <p class="muted">Compare these words with the ones on their screen. If they match, nobody is in between.</p>
-        <div class="words">{#each words as w}<span>{w}</span>{/each}</div>
-        <button type="button" class="btn plain" onclick={() => setFlag({ verified: true })}>They match</button>
-      </div>
-    {:else if person.verified}
-      <p class="verified"><Icon name="shield" size={16} /> Verified</p>
-    {/if}
+  {#each devices.filter((d) => d.version) as d (d.way)}
+    <p class="small-note">{ways.length > 1 ? `${wayLabel(d, ways)}: ` : ''}{versionText(d.version!)}</p>
+  {/each}
 
-    <div class="group" style="margin-top:16px">
-      <label class="cell">
-        <span class="cell-main">
-          <span class="cell-title">Accept files automatically</span>
-          <span class="cell-sub">
-            {person.verified
-              ? `Skip the question when ${person.name} sends`
-              : 'Only for verified devices: do the safety check first'}
-          </span>
-        </span>
-        <span class="switch">
-          <input
-            type="checkbox"
-            disabled={!person.verified}
-            checked={person.verified && person.peer?.auto_accept}
-            onchange={(e) => setFlag({ auto_accept: e.currentTarget.checked })}
-          />
-          <span></span>
-        </span>
-      </label>
-      {#if identities.length > 1}
+  {#each devices as d (d.way)}
+    <SafetyWords
+      peer={d.peer!.peer!}
+      verified={!!d.verified}
+      of={ways.length > 1 ? wayLabel(d, ways) : null}
+      onSet={(verified) => change(() => api.updatePeer({ peer: d.peer!.peer!, verified }))}
+    />
+  {/each}
+
+  {#if ways.length > 1}
+    <h3 class="group-title">Send to {person.name} with</h3>
+    <div class="group">
+      {#each ways as w, i (w.way)}
         <label class="cell">
+          {#key turned}
+            <input type="radio" name="way" checked={i === 0} onchange={() => use(w)} />
+          {/key}
           <span class="cell-main">
-            <span class="cell-title">Send from identity</span>
-            <span class="cell-sub">Used automatically when sending to {person.name}</span>
+            <span class="cell-title">{wayLabel(w, ways)}</span>
+            {#if w.online}<span class="cell-sub">online</span>{/if}
           </span>
-          <select
-            class="input"
-            style="width:auto"
-            value={preferredIdentity}
-            onchange={(e) => {
-              preferredIdentity = e.currentTarget.value;
-              void setFlag({ preferred_identity: preferredIdentity || '' });
-            }}
-          >
-            <option value="">Default identity</option>
-            {#each identities as id (id.slug)}
-              <option value={id.slug}>{id.label} ({id.fingerprint})</option>
-            {/each}
-          </select>
         </label>
-      {/if}
+      {/each}
     </div>
+  {/if}
 
+  <div class="group apart">
+    <Toggle
+      title="Accept files automatically"
+      disabled={unsure.length === ways.length}
+      on={!!ways[0].accepts && unsure.length < ways.length}
+      onSet={(on) => change(() => api.peopleAccept(person.way, on))}
+    >
+      {#if unsure.length === ways.length}
+        {person.module ? `Not possible through ${networks(person)}` : 'Only for verified devices: do the safety check first'}
+      {:else if unsure.length > 0}
+        Not from {unsure.map((w) => wayLabel(w, ways)).join(', ')}, which isn’t verified
+      {:else}
+        Skip the question when {person.name} sends
+      {/if}
+    </Toggle>
+    {#if devices.length > 0 && !isMobile && !isWeb}
+      <div class="cell">
+        <button type="button" class="way" onclick={changeFolder}>
+          <span class="cell-main">
+            <span class="cell-title">Save their files to</span>
+            <span class="cell-sub">
+              {folder ? baseName(folder) : 'The same folder as everyone’s'}{others.length > 0 ? `, unless they come through ${[...new Set(others.map((o) => o.module!.of.name))].join(' or ')}` : ''}
+            </span>
+          </span>
+          <span class="btn plain">Change</span>
+        </button>
+        {#if folder}
+          <button type="button" class="btn plain" onclick={() => forDevices({ dest_dir: null })}>Reset</button>
+        {/if}
+      </div>
+    {/if}
+  </div>
+
+  {#if devices.length > 0}
     <h3 class="group-title">Speed limits for {person.name}</h3>
     <div class="group">
-      {#each [['upload', 'Sending to them'], ['download', 'Receiving from them']] as [dir, label]}
+      {#each [['upload', 'Sending to them'], ['download', 'Receiving from them']] as const as [dir, label] (dir)}
         <label class="cell">
           <span class="cell-main"><span class="cell-title">{label}</span></span>
-          <select
-            class="input"
-            style="width:auto"
-            value={limits[dir as 'upload' | 'download'] ? String(limits[dir as 'upload' | 'download']) : ''}
-            onchange={(e) => setLimit(dir as 'upload' | 'download', e.currentTarget.value)}
-          >
+          <select class="input" value={limits[dir] ? String(limits[dir]) : ''} onchange={(e) => setLimit(dir, e.currentTarget.value)}>
             <option value="">No limit</option>
-            {#each choices(limits[dir as 'upload' | 'download']) as l}<option value={String(l)}>{formatLimit(l)}</option>{/each}
+            {#each choices(limits[dir]) as l}<option value={String(l)}>{formatLimit(l)}</option>{/each}
           </select>
         </label>
       {/each}
@@ -186,38 +219,66 @@
     <p class="muted small-note">App-wide and per-transfer limits apply too; the lowest one wins.</p>
   {/if}
 
-  {#if person.module}
-    {#if person.module.actions.length > 0}
-      <div class="group" style="margin-top:16px">
-        <ModuleActions module={person.module.of.id} actions={person.module.actions} {onChanged} {onNotify} />
-      </div>
-    {/if}
-  {:else}
-  <div class="group" style="margin-top:16px">
-    {#if confirmRemove}
-      <div class="cell confirm">
+  {#each others.filter((o) => o.module!.actions.length > 0) as o (o.way)}
+    {#if ways.length > 1}<h3 class="group-title">{wayLabel(o, ways)}</h3>{/if}
+    <div class="group" class:apart={ways.length === 1}>
+      <ModuleActions module={o.module!.of.id} actions={o.module!.actions} {onChanged} {onNotify} />
+    </div>
+  {/each}
+
+  <div class="group apart">
+    {#if ending}
+      {@const about = ENDS[ending]}
+      <div class="cell">
         <span class="cell-main">
-          <span class="cell-title">Remove {person.name}?</span>
-          {#if peerId}
-            <span class="cell-sub">Removed, they can still reach you as a new device. Blocked, they can't connect or send.</span>
-          {/if}
+          <span class="cell-title">{ending === 'split' ? about.ask : `${about.ask} ${person.name}?`}</span>
+          <span class="cell-sub">{about.sub}</span>
         </span>
-        <button type="button" class="btn" onclick={() => (confirmRemove = false)}>Keep</button>
-        {#if peerId}
-          <button type="button" class="btn danger" onclick={() => remove(true)}>Block</button>
-        {/if}
-        <button type="button" class="btn danger" onclick={() => remove()}>Remove</button>
+      </div>
+      {#if choice.length > 1}
+        {#each ending === 'split' ? choice : [null, ...choice] as w (w?.way)}
+          <label class="cell">
+            <input type="radio" name="which" value={w?.way ?? null} bind:group={only} />
+            <span class="cell-main">
+              <span class="cell-title">{w ? `${ending === 'split' ? '' : 'Only '}${wayLabel(w, ways)}` : ending === 'remove' ? 'All their FileShare devices' : 'All ways to them'}</span>
+            </span>
+          </label>
+        {/each}
+      {/if}
+      <div class="cell buttons">
+        <button type="button" class="btn" onclick={() => (ending = null)}>Keep</button>
+        <button type="button" class="btn" class:danger={ending !== 'split'} onclick={end}>{about.do}</button>
       </div>
     {:else}
-      <button type="button" class="cell danger-text" onclick={() => (confirmRemove = true)}>
-        Remove contact
-      </button>
+      {#if onSame}
+        <button type="button" class="cell" onclick={onSame}>
+          <span class="cell-main">
+            <span class="cell-title">Same person as…</span>
+            <span class="cell-sub">If you have {person.name} in your list twice</span>
+          </span>
+        </button>
+      {/if}
+      {#if ways.length > 1}
+        <button type="button" class="cell" onclick={() => ask('split')}>
+          <span class="cell-main">
+            <span class="cell-title">Not the same person…</span>
+            <span class="cell-sub">If one of these is someone else</span>
+          </span>
+        </button>
+      {/if}
+      <button type="button" class="cell danger-text" onclick={() => ask('block')}>Block{ways.length > 1 ? '…' : ''}</button>
+      {#if devices.length > 0}
+        <button type="button" class="cell danger-text" onclick={() => ask('remove')}>Remove{devices.length > 1 ? '…' : ' contact'}</button>
+      {/if}
     {/if}
   </div>
-  {/if}
 </Sheet>
 
 <style>
+  .cell-title {
+    white-space: normal;
+  }
+
   .head {
     display: flex;
     flex-direction: column;
@@ -249,36 +310,29 @@
     min-width: 180px;
   }
 
-  .sas {
-    padding: 12px 16px 6px;
+  .apart {
+    margin-top: 16px;
   }
 
-  .sas p {
-    font-size: 14px;
+  .small-note {
+    margin: 6px 16px 0;
+    font-size: 13px;
   }
 
-  .words {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin: 10px 0 4px;
-  }
-
-  .words span {
-    padding: 4px 10px;
-    border-radius: 8px;
-    background: var(--surface-2);
-    font-weight: 600;
-  }
-
-  .verified {
+  .way {
     display: flex;
     align-items: center;
-    justify-content: center;
-    gap: 6px;
-    color: var(--ok);
-    font-weight: 600;
-    margin-top: 6px;
+    gap: 12px;
+    flex: 1;
+    min-width: 0;
+    padding: 0;
+    border: none;
+    background: none;
+    text-align: left;
+  }
+
+  select.input {
+    width: auto;
   }
 
   .danger-text {
@@ -287,11 +341,7 @@
     font-weight: 500;
   }
 
-  .confirm {
-    flex-wrap: wrap;
-  }
-
-  .confirm .btn {
-    min-height: 34px;
+  .buttons {
+    justify-content: flex-end;
   }
 </style>

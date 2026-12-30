@@ -3,16 +3,17 @@
 use crate::{
     ice::IceServer,
     peer::{Peer, LABEL, PACKET},
+    runtime::Roomy,
     signal::Ice,
-    stream::BUFFER,
-    Config, GATHER_TIMEOUT,
+    Config, GATHER,
 };
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use fileshare_core::{Error, Result};
-use std::{sync::Arc, time::Duration};
+use std::{ops::Deref, sync::Arc, time::Duration};
 use tokio::{
-    sync::watch,
+    runtime::Handle,
+    sync::{mpsc, watch, Mutex},
     time::{sleep, timeout},
 };
 use webrtc::{
@@ -20,15 +21,41 @@ use webrtc::{
     peer_connection::{
         PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
         RTCIceCandidateInit, RTCIceCandidateType, RTCIceGatheringState, RTCIceServer,
-        RTCPeerConnectionState, RTCSessionDescription,
+        RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription,
+        SettingEngineBuilder,
     },
-    runtime::TokioRuntime,
 };
 
+/// How much may be on its way that hasn't been acknowledged: at 50 ms there
+/// and back, 80 MB/s.
+const WINDOW: u32 = 4 << 20;
+
+/// Closed once nobody needs it, also if it's given up on before it's connected:
+/// otherwise it goes on by itself, and keeps its place at the TURN server.
+struct Open(Arc<dyn PeerConnection>);
+
+impl Deref for Open {
+    type Target = dyn PeerConnection;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.0
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        let pc = self.0.clone();
+        if let Ok(runtime) = Handle::try_current() {
+            runtime.spawn(async move { pc.close().await });
+        }
+    }
+}
+
 struct Native {
-    pc: Arc<dyn PeerConnection>,
+    pc: Open,
     channel: Arc<dyn DataChannel>,
     gathered: watch::Receiver<bool>,
+    found: Mutex<mpsc::UnboundedReceiver<Ice>>,
     stop: watch::Receiver<bool>,
 }
 
@@ -39,37 +66,44 @@ pub(crate) async fn make(config: &Config, servers: Vec<IceServer>) -> Result<Arc
         credential: s.credential,
     });
     let (gather_tx, gathered) = watch::channel(false);
+    let (found_tx, found) = mpsc::unbounded_channel();
     let (stop_tx, stop) = watch::channel(false);
+    let events = Events {
+        gather_tx,
+        found_tx,
+        stop_tx,
+    };
     let pc = PeerConnectionBuilder::new()
         .with_configuration(
             RTCConfigurationBuilder::new()
                 .with_ice_servers(servers.filter(|s| s.urls().is_ok()).collect())
                 .build(),
         )
-        .with_handler(Arc::new(Events { gather_tx, stop_tx }))
-        .with_runtime(Arc::new(TokioRuntime))
+        .with_handler(Arc::new(events))
+        .with_runtime(Arc::new(Roomy(WINDOW as usize)))
         .with_udp_addrs(config.bind.clone())
-        .with_data_channel_send_buffer_limit(BUFFER)
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_sctp_max_receive_buffer_size(WINDOW)
+                .build(),
+        )
+        .with_data_channel_send_buffer_limit(WINDOW as usize)
         .build()
         .await
         .map_err(rtc_error)?;
-    let pc: Arc<dyn PeerConnection> = Arc::new(pc);
+    let pc = Open(Arc::new(pc));
     let agreed = RTCDataChannelInit {
         negotiated: Some(0),
         ..Default::default()
     };
-    match pc.create_data_channel(LABEL, Some(agreed)).await {
-        Ok(channel) => Ok(Arc::new(Native {
-            pc,
-            channel,
-            gathered,
-            stop,
-        })),
-        Err(e) => {
-            let _ = pc.close().await;
-            Err(rtc_error(e))
-        }
-    }
+    let channel = pc.create_data_channel(LABEL, Some(agreed)).await;
+    Ok(Arc::new(Native {
+        channel: channel.map_err(rtc_error)?,
+        pc,
+        gathered,
+        found: Mutex::new(found),
+        stop,
+    }))
 }
 
 impl Native {
@@ -91,11 +125,21 @@ impl Peer for Native {
         };
         pc.set_local_description(local).await.map_err(rtc_error)?;
         let mut gathered = self.gathered.clone();
-        let _ = timeout(GATHER_TIMEOUT, gathered.wait_for(|done| *done)).await;
+        let _ = timeout(GATHER, gathered.wait_for(|done| *done)).await;
+        // It has all that was found so far.
+        let mut found = self.found.lock().await;
+        while found.try_recv().is_ok() {}
         let local = pc.local_description().await;
         Ok(local
             .ok_or_else(|| Error::protocol("missing local SDP"))?
             .sdp)
+    }
+
+    async fn found(&self) -> Ice {
+        match self.found.lock().await.recv().await {
+            Some(ice) => ice,
+            None => std::future::pending().await,
+        }
     }
 
     async fn answered(&self, answer: String) -> Result<()> {
@@ -194,6 +238,7 @@ impl Peer for Native {
 
 struct Events {
     gather_tx: watch::Sender<bool>,
+    found_tx: mpsc::UnboundedSender<Ice>,
     stop_tx: watch::Sender<bool>,
 }
 
@@ -202,6 +247,17 @@ impl PeerConnectionEventHandler for Events {
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
         if state == RTCIceGatheringState::Complete {
             self.gather_tx.send_replace(true);
+        }
+    }
+
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        if let Ok(ice) = event.candidate.to_json() {
+            let _ = self.found_tx.send(Ice {
+                candidate: ice.candidate,
+                sdp_mid: ice.sdp_mid,
+                sdp_mline_index: ice.sdp_mline_index,
+                username_fragment: ice.username_fragment,
+            });
         }
     }
 

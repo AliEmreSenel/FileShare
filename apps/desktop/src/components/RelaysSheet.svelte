@@ -5,17 +5,16 @@
   import type { RelayInfo, RelayPassInfo } from '../lib/types';
 
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
+  export let onBack: () => void;
   export let onClose: () => void;
 
   let relays: RelayInfo[] = [];
   let passes: RelayPassInfo[] = [];
-  let groupsText = '';
   let addSpec = '';
   let passInput = '';
 
   let issueCommon = false;
   let issueSubject = '';
-  let issueGroup = '';
   let issueDays = 30;
   let issuedToken: string | null = null;
 
@@ -28,7 +27,6 @@
     try {
       const [list, st] = await Promise.all([api.relayList(), api.relayStatus()]);
       relays = list.relays ?? [];
-      groupsText = (list.groups ?? []).join(', ');
       passes = st.passes ?? [];
     } catch (e) {
       onNotify('error', `Could not load relays: ${String(e)}`);
@@ -44,20 +42,12 @@
     try {
       const res = await api.relayDiscover();
       await refresh();
-      onNotify('success', `Discovered ${res.discovered?.length ?? 0} relay(s).`);
+      const found = res.discovered?.length ?? 0;
+      onNotify('info', found ? `Found ${found} ${found === 1 ? 'relay' : 'relays'}.` : 'Found no other relays.');
     } catch (e) {
       onNotify('error', String(e));
     } finally {
       discovering = false;
-    }
-  }
-
-  async function toggleStar(r: RelayInfo) {
-    try {
-      await api.relayStar(r.url, !r.starred);
-      await refresh();
-    } catch (e) {
-      onNotify('error', String(e));
     }
   }
 
@@ -87,24 +77,6 @@
     }
   }
 
-  async function saveGroups(e: SubmitEvent) {
-    e.preventDefault();
-    const groups = groupsText
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    busy = true;
-    try {
-      await api.relaySetGroups(groups);
-      await refresh();
-      onNotify('success', 'Saved subscribed relay groups.');
-    } catch (err) {
-      onNotify('error', String(err));
-    } finally {
-      busy = false;
-    }
-  }
-
   async function addPass(e: SubmitEvent) {
     e.preventDefault();
     const raw = passInput.trim();
@@ -122,9 +94,9 @@
     }
   }
 
-  async function removePass(index: number) {
+  async function removePass(pass: RelayPassInfo) {
     try {
-      await api.relayPassRemove(index);
+      await api.relayPassRemove(pass);
       await refresh();
     } catch (e) {
       onNotify('error', String(e));
@@ -134,7 +106,7 @@
   async function issuePass(e: SubmitEvent) {
     e.preventDefault();
     if (!issueCommon && !issueSubject.trim()) {
-      onNotify('error', 'Enter a recipient Peer ID or check "Common pass".');
+      onNotify('error', 'Enter a recipient Peer ID or choose "For anyone who has it".');
       return;
     }
     busy = true;
@@ -142,7 +114,6 @@
       const res = await api.relayPassIssue({
         subject: issueCommon ? null : issueSubject.trim(),
         common: issueCommon,
-        group: issueGroup.trim() || null,
         days: Number(issueDays) || 30,
       });
       issuedToken = res.pass;
@@ -156,7 +127,7 @@
   }
 </script>
 
-<Sheet title="Relays & Passes" {onClose}>
+<Sheet title="Relays & Passes" {onBack} {onClose}>
   <div class="toolbar">
     <span class="muted">{relays.length} relay{relays.length === 1 ? '' : 's'}</span>
     <button type="button" class="btn" disabled={discovering} onclick={discover}>
@@ -172,14 +143,6 @@
     {:else}
       {#each relays as r (r.url)}
         <div class="cell">
-          <button
-            type="button"
-            class="star-btn"
-            aria-label={r.starred ? 'Unstar relay' : 'Star relay'}
-            onclick={() => toggleStar(r)}
-          >
-            {r.starred ? '★' : '☆'}
-          </button>
           <span class="cell-main">
             <span class="cell-title mono url">{r.url}</span>
             <span class="cell-sub badges">
@@ -191,9 +154,6 @@
               {/if}
               <span class="badge">{r.access}</span>
               <span class="badge">{r.source}</span>
-              {#each r.groups as g}
-                <span class="badge group-badge">#{g}</span>
-              {/each}
             </span>
           </span>
           {#if r.configured && r.source === 'use_relays'}
@@ -214,16 +174,6 @@
     <button type="submit" class="btn primary" disabled={busy || !addSpec.trim()}>Add</button>
   </form>
 
-  <h3 class="group-title">Subscribed operator groups</h3>
-  <form class="group cell form" onsubmit={saveGroups}>
-    <input
-      class="input"
-      placeholder="friends, lab-team"
-      bind:value={groupsText}
-    />
-    <button type="submit" class="btn" disabled={busy}>Save</button>
-  </form>
-
   <h3 class="group-title">Stored relay passes ({passes.length})</h3>
   <div class="group">
     {#if passes.length === 0}
@@ -234,17 +184,16 @@
           <span class="cell-main">
             <span class="cell-title">
               #{p.index} · {p.issuer_fingerprint}
-              {p.common ? ' · Common' : ''}
-              {p.group ? ` · #${p.group}` : ''}
+              {p.common ? ' · For anyone' : ''}
             </span>
-            <span class="cell-sub">{p.expired ? 'Expired' : `v${p.version} active`}{p.label ? ` · ${p.label}` : ''}</span>
+            <span class="cell-sub">{p.expired ? 'Expired' : 'Active'}{p.label ? ` · ${p.label}` : ''}</span>
           </span>
-          <button type="button" class="btn plain" onclick={() => removePass(p.index)}>Remove</button>
+          <button type="button" class="btn plain" onclick={() => removePass(p)}>Remove</button>
         </div>
       {/each}
     {/if}
     <form class="cell form" onsubmit={addPass}>
-      <input class="input mono" placeholder="Paste fsrp1. or fsrp2. pass" bind:value={passInput} />
+      <input class="input mono" placeholder="Paste a pass" bind:value={passInput} />
       <button type="submit" class="btn" disabled={busy || !passInput.trim()}>Add</button>
     </form>
   </div>
@@ -253,8 +202,7 @@
   <form class="group issue-box" onsubmit={issuePass}>
     <label class="cell">
       <span class="cell-main">
-        <span class="cell-title">Common pass (usable by any peer)</span>
-        <span class="cell-sub">Uses fsrp2. without binding a single recipient device</span>
+        <span class="cell-title">For anyone who has it</span>
       </span>
       <span class="switch">
         <input type="checkbox" bind:checked={issueCommon} />
@@ -267,7 +215,7 @@
       </div>
     {/if}
     <div class="cell form">
-      <input class="input" placeholder="Operator group (optional)" bind:value={issueGroup} />
+      <span class="cell-title">Days it’s valid</span>
       <input class="input days" type="number" min="1" max="3650" bind:value={issueDays} aria-label="Days valid" />
       <button type="submit" class="btn primary" disabled={busy}>Issue</button>
     </div>
@@ -292,15 +240,6 @@
     align-items: center;
     justify-content: space-between;
     margin-bottom: 10px;
-  }
-
-  .star-btn {
-    background: none;
-    border: none;
-    font-size: 20px;
-    color: var(--warn);
-    padding: 0 4px;
-    line-height: 1;
   }
 
   .url {
@@ -329,10 +268,6 @@
 
   .badge.warn {
     color: var(--danger);
-  }
-
-  .group-badge {
-    color: var(--accent);
   }
 
   .form {

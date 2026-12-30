@@ -3,26 +3,27 @@
 use crate::{
     backend::Backend,
     error::{IpcError, Result},
-    protocol::{CodeCreateResult, PeersUpdateParams, SendParams, StatusResult},
+    protocol::{CodeCreateResult, PeersUpdateParams, SendParams, Servers, StatusResult},
     qr::{format_code_qr, format_peer_qr, parse_qr_uri, ParsedQr},
 };
 use async_trait::async_trait;
 use fileshare_core::{
     crypto::PakeCode,
-    discovery::{Discovery, DiscoverySet, PeerRecord},
-    engine::{AcceptOptions, Event, Node, SendOptions, TransferMap, TransferSummary},
+    discovery::{DiscoverySet, PeerRecord},
+    engine::{
+        AcceptOptions, Event, FileSummary, Item, Node, Ranges, SendOptions, TransferMap,
+        TransferSummary,
+    },
     id::PeerId,
-    manifest::TransferId,
+    manifest::{without_mark, TransferId},
     store::PeerEntry,
     transport::Address,
+    wire::Role,
     Error as CoreError,
 };
 use std::{
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::{Arc, Once, OnceLock},
     time::Duration,
 };
 use tokio::sync::{broadcast, watch};
@@ -34,6 +35,10 @@ use tokio::sync::{broadcast, watch};
 pub trait ConfigHandler: Send + Sync + 'static {
     fn get(&self, key: Option<&str>) -> Result<serde_json::Value>;
     fn set(&self, key: &str, value: serde_json::Value) -> Result<serde_json::Value>;
+    /// Whether some of it only counts once FileShare was started again.
+    fn outstanding(&self) -> bool {
+        false
+    }
 }
 
 struct DefaultConfigHandler {
@@ -47,9 +52,7 @@ impl ConfigHandler for DefaultConfigHandler {
             "display_name": cfg.display_name,
             "state_dir": cfg.state_dir,
             "download_dir": cfg.download_dir,
-            "chunk_size": cfg.chunk_size,
             "max_inflight": cfg.max_inflight,
-            "keep_partial_on_cancel": cfg.keep_partial_on_cancel,
         });
         match key {
             None => Ok(obj),
@@ -107,8 +110,9 @@ pub trait TransferBridge: Send + Sync + 'static {
     async fn resume(&self, _id: TransferId) -> Result<()> {
         Err(not_for(self.name(), "resuming"))
     }
-    async fn retry(&self, _id: TransferId) -> Result<()> {
-        Err(not_for(self.name(), "retrying"))
+    /// Send the same once more: the new transfer.
+    async fn retry(&self, _id: TransferId) -> Result<TransferId> {
+        Err(not_for(self.name(), "sending again"))
     }
 }
 
@@ -118,21 +122,43 @@ fn not_for(bridge: &str, what: &str) -> IpcError {
     )))
 }
 
-/// Optional multi-identity router handling secondary identity sends, transfers, and events.
+/// Who's who, as the user has it.
 #[async_trait]
-pub trait IdentityBackend: Send + Sync + 'static {
-    fn subscribe(&self) -> broadcast::Receiver<Event>;
-    fn transfers_list(&self) -> Vec<TransferSummary>;
-    async fn send_as(
-        &self,
-        from_identity: Option<&str>,
-        to_peer: PeerId,
-        contact: Option<PeerEntry>,
-        paths: Vec<PathBuf>,
-        opts: SendOptions,
-    ) -> Option<Result<TransferId>>;
-    /// The node holding transfer `id`, if it is one of these identities'.
-    fn owner_node(&self, id: TransferId) -> Option<Node>;
+pub trait Who: Send + Sync + 'static {
+    /// What the user knows them as who are there: at a device's key, or a
+    /// module's address. Or what to show someone as who isn't known, and `calls`
+    /// themselves like someone who is.
+    fn name(&self, at: &str, calls: Option<&str>) -> Option<String>;
+    /// Before names are asked for: something about them may have changed.
+    async fn look_again(&self);
+    /// How to reach the one with this name.
+    async fn way_to(&self, name: &str) -> Result<Option<String>>;
+    /// The user removed this one: it's nobody they know.
+    fn forget(&self, way: &str) -> Result<()>;
+}
+
+/// A slot for that, which is there when everything else is.
+#[derive(Clone, Default)]
+struct Names(Arc<OnceLock<Arc<dyn Who>>>);
+
+impl Names {
+    /// Show a transfer as with whom the user knows.
+    fn put(&self, t: &mut TransferSummary) {
+        let at = match t.peer_fingerprint.contains("://") {
+            true => t.peer_fingerprint.clone(),
+            false => t.peer.to_string(),
+        };
+        let calls = t.peer_name.as_deref();
+        if let Some(name) = self.0.get().and_then(|who| who.name(&at, calls)) {
+            t.peer_name = Some(name);
+        }
+    }
+
+    async fn look_again(&self) {
+        if let Some(who) = self.0.get() {
+            who.look_again().await;
+        }
+    }
 }
 
 /// [`Backend`] backed directly by an in-process [`Node`].
@@ -140,16 +166,15 @@ pub struct EmbeddedBackend {
     node: Node,
     config_handler: Arc<dyn ConfigHandler>,
     bridges: Vec<Arc<dyn TransferBridge>>,
-    identity_backend: Option<Arc<dyn IdentityBackend>>,
     method_handlers: Vec<(String, Arc<dyn MethodHandler>)>,
+    /// Everyone's events, forwarded from when somebody listens.
     merged_events: broadcast::Sender<Event>,
-    node_bridge_started: AtomicBool,
-    /// How many of `bridges` have their events forwarded.
-    bridges_forwarded: AtomicUsize,
-    identity_bridge_started: AtomicBool,
+    forwards: Once,
     bridge_stop_tx: watch::Sender<bool>,
     shutdown_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     version: String,
+    folder: Option<PathBuf>,
+    names: Names,
 }
 
 impl Drop for EmbeddedBackend {
@@ -165,22 +190,34 @@ enum Holder<'a> {
 }
 
 impl EmbeddedBackend {
+    /// Its own code or card, say: a device is no contact of itself.
+    fn not_me(&self, peer: &PeerId) -> Result<()> {
+        if *peer != self.node.peer_id() {
+            return Ok(());
+        }
+        self.node.remove_peer(peer)?;
+        Err(IpcError::InvalidParams(
+            "That's this device itself: use the code on the other one.".into(),
+        ))
+    }
+
     /// Who holds transfer `id`. Its number may have been the sender's choice,
     /// so another transfer elsewhere can have the same. Whose is shown and
     /// whose the user's answer reaches must then be the same one, so
-    /// everything asks in this order: ourselves, our other identities, the
-    /// bridges.
+    /// everything asks in this order: ourselves, then the bridges.
     fn holder(&self, id: TransferId) -> Holder<'_> {
         if self.node.transfer(&id).is_none() {
-            let others = self.identity_backend.as_ref();
-            if let Some(node) = others.and_then(|idb| idb.owner_node(id)) {
-                return Holder::Node(node);
-            }
             if let Some(bridge) = self.bridges.iter().find(|b| b.owns(id)) {
                 return Holder::Bridge(bridge);
             }
         }
         Holder::Node(self.node.clone())
+    }
+
+    /// The user sent them something, or took something: they're a contact. What
+    /// can't be saved now is saved later.
+    fn deals_with(&self, peer: PeerId) {
+        let _ = self.node.set_peer(peer, |_| {});
     }
 
     /// The node holding `id`, for what bridges don't do.
@@ -199,15 +236,14 @@ impl EmbeddedBackend {
             node,
             config_handler,
             bridges: Vec::new(),
-            identity_backend: None,
             method_handlers: Vec::new(),
             merged_events,
-            node_bridge_started: AtomicBool::new(false),
-            bridges_forwarded: AtomicUsize::new(0),
-            identity_bridge_started: AtomicBool::new(false),
+            forwards: Once::new(),
             bridge_stop_tx,
             shutdown_hook: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            folder: None,
+            names: Names::default(),
         }
     }
 
@@ -224,87 +260,48 @@ impl EmbeddedBackend {
     /// Show and control another kind of transfer (see [`TransferBridge`]).
     pub fn with_transfer_bridge(mut self, bridge: Arc<dyn TransferBridge>) -> Self {
         self.bridges.push(bridge);
-        self.ensure_event_bridge();
         self
     }
 
-    pub fn with_identity_backend(mut self, handler: Arc<dyn IdentityBackend>) -> Self {
-        self.identity_backend = Some(handler);
-        self.ensure_event_bridge();
-        self
-    }
-
-    fn spawn_forwarder(
-        handle: &tokio::runtime::Handle,
-        mut rx: broadcast::Receiver<Event>,
-        tx: broadcast::Sender<Event>,
-        mut stop: watch::Receiver<bool>,
-        // Of another transfer, which is the one shown (see `holder`).
+    /// Those of another transfer than the one shown (see [`Self::holder`]) are
+    /// `hidden`.
+    fn forward(
+        &self,
+        mut from: broadcast::Receiver<Event>,
         hidden: impl Fn(TransferId) -> bool + Send + 'static,
     ) {
-        handle.spawn(async move {
+        let (tx, names) = (self.merged_events.clone(), self.names.clone());
+        let mut stop = self.bridge_stop_tx.subscribe();
+        tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
-                    res = rx.recv() => match res {
-                        Ok(ev) if ev.transfer().is_some_and(&hidden) => {}
-                        Ok(ev) => { let _ = tx.send(ev); }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
+                    ev = Event::next(&mut from) => match ev {
+                        Some(ev) if ev.transfer().is_some_and(&hidden) => {}
+                        Some(mut ev) => {
+                            if let Some(t) = ev.summary() {
+                                names.look_again().await;
+                                names.put(t);
+                            }
+                            let _ = tx.send(ev);
+                        }
+                        None => break,
                     }
                 }
             }
         });
     }
 
-    fn ensure_event_bridge(&self) {
-        if self.bridges.is_empty() && self.identity_backend.is_none() {
-            return;
-        }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        if !self.node_bridge_started.swap(true, Ordering::AcqRel) {
-            Self::spawn_forwarder(
-                &handle,
-                self.node.subscribe(),
-                self.merged_events.clone(),
-                self.bridge_stop_tx.subscribe(),
-                |_| false,
-            );
-        }
-        let started = self
-            .bridges_forwarded
-            .swap(self.bridges.len(), Ordering::AcqRel);
-        for (i, bridge) in self.bridges.iter().enumerate().skip(started) {
-            let node = self.node.clone();
-            let others = self.identity_backend.clone();
+    fn forward_events(&self) {
+        self.forward(self.node.subscribe(), |_| false);
+        let node = self.node.clone();
+        let ours = move |id| node.transfer(&id).is_some();
+        for (i, bridge) in self.bridges.iter().enumerate() {
+            let ours = ours.clone();
             let before = self.bridges[..i].to_vec();
-            Self::spawn_forwarder(
-                &handle,
-                bridge.subscribe(),
-                self.merged_events.clone(),
-                self.bridge_stop_tx.subscribe(),
-                move |id| {
-                    node.transfer(&id).is_some()
-                        || others.as_ref().is_some_and(|o| o.owner_node(id).is_some())
-                        || before.iter().any(|b| b.owns(id))
-                },
-            );
-        }
-        if let Some(ref idb) = self.identity_backend {
-            if !self.identity_bridge_started.swap(true, Ordering::AcqRel) {
-                Self::spawn_forwarder(
-                    &handle,
-                    idb.subscribe(),
-                    self.merged_events.clone(),
-                    self.bridge_stop_tx.subscribe(),
-                    {
-                        let node = self.node.clone();
-                        move |id| node.transfer(&id).is_some()
-                    },
-                );
-            }
+            self.forward(bridge.subscribe(), move |id| {
+                ours(id) || before.iter().any(|b| b.owns(id))
+            });
         }
     }
 
@@ -319,10 +316,6 @@ impl EmbeddedBackend {
         self
     }
 
-    pub fn add_discovery(&self, d: Arc<dyn Discovery>) {
-        self.node.add_discovery(d);
-    }
-
     pub fn with_config_handler(mut self, handler: Arc<dyn ConfigHandler>) -> Self {
         self.config_handler = handler;
         self
@@ -330,6 +323,17 @@ impl EmbeddedBackend {
 
     pub fn with_shutdown_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.shutdown_hook = Some(Arc::new(hook));
+        self
+    }
+
+    pub fn with_who(self, who: Arc<dyn Who>) -> Self {
+        let _ = self.names.0.set(who);
+        self
+    }
+
+    /// See [`StatusResult::folder`].
+    pub fn with_folder(mut self, folder: PathBuf) -> Self {
+        self.folder = Some(folder);
         self
     }
 
@@ -355,29 +359,12 @@ impl EmbeddedBackend {
 
         // 2. QR / fileshare URI.
         if trimmed.starts_with("fileshare://") {
-            return self.qr_import(trimmed.to_string()).await;
+            return self.import(trimmed).await;
         }
 
-        // 3. Known peer book by exact handle or unique display name.
-        let peers = self.node.peers();
-        if let Some(p) = peers
-            .iter()
-            .find(|p| p.handle.as_deref() == Some(trimmed))
-            .and_then(|p| p.peer)
-        {
-            return Ok(p);
-        }
-        let name_matches: Vec<PeerId> = peers
-            .iter()
-            .filter(|p| p.name.as_deref() == Some(trimmed))
-            .filter_map(|p| p.peer)
-            .collect();
-        if name_matches.len() == 1 {
-            return Ok(name_matches[0]);
-        } else if name_matches.len() > 1 {
-            return Err(IpcError::InvalidParams(format!(
-                "multiple peers share name {trimmed:?}; specify peer id"
-            )));
+        // 3. Someone the user knows.
+        if let Some(peer) = known_as(&self.shown(), trimmed)? {
+            return Ok(peer);
         }
 
         // 4. Handle resolution via discovery if it looks like a handle (`@` or `:`).
@@ -390,11 +377,7 @@ impl EmbeddedBackend {
 
         // 5. PAKE transfer code (e.g. `4721-violet-otter-tango`).
         if let Ok(code) = PakeCode::parse(trimmed) {
-            return self
-                .node
-                .pair_with_code(&code, &[])
-                .await
-                .map_err(IpcError::from);
+            return self.pair(&code, &[]).await;
         }
 
         // 6. Fallback handle lookup for bare handles.
@@ -409,13 +392,76 @@ impl EmbeddedBackend {
             "cannot resolve peer, handle, or code {trimmed:?}"
         )))
     }
+
+    /// Everyone the user knows, as they're shown.
+    fn shown(&self) -> Vec<PeerEntry> {
+        let mut all = self.node.peers();
+        for p in &mut all {
+            p.added = Some(!p.is_stranger());
+            if let Some(peer) = p.peer.filter(|_| !p.nickname) {
+                p.name = (p.name.take()).and_then(|name| self.node.name_for(&peer, &name));
+            }
+        }
+        all
+    }
+
+    /// Whose link or code this is. People send theirs in a way they trust, or
+    /// show it: it says who it is.
+    async fn import(&self, uri: &str) -> Result<PeerId> {
+        match parse_qr_uri(uri)? {
+            ParsedQr::Peer {
+                peer,
+                addresses,
+                name,
+            } => {
+                self.not_me(&peer)?;
+                self.node.add_peer_record(&PeerRecord {
+                    peer,
+                    seq: 0,
+                    expires_at: u64::MAX,
+                    name,
+                    handle: None,
+                    addresses,
+                });
+                self.node.set_peer(peer, |e| e.verified = true)?;
+                Ok(peer)
+            }
+            ParsedQr::Code { code, addresses } => self.pair(&code, &addresses).await,
+        }
+    }
+
+    async fn pair(&self, code: &PakeCode, addresses: &[Address]) -> Result<PeerId> {
+        let peer = self.node.pair_with_code(code, addresses).await?;
+        self.not_me(&peer)?;
+        Ok(peer)
+    }
+
+    /// How many servers for finding devices there are, and work. Nothing if
+    /// that's switched off.
+    async fn servers(&self) -> Option<Servers> {
+        let names = self.node.discovery_names();
+        if !names.contains(&"rendezvous") {
+            return None;
+        }
+        let list = self.call_ext("relay.list", serde_json::Value::Null).await;
+        let list = list.ok()?;
+        let all = list["relays"].as_array()?.iter();
+        let all = all.filter(|r| r["configured"] == true && r["source"] == "rendezvous");
+        Some(Servers {
+            set: all.clone().count(),
+            connected: all.filter(|r| r["connected"] == true).count(),
+        })
+    }
 }
 
 #[async_trait]
 impl Backend for EmbeddedBackend {
     async fn status(&self) -> Result<StatusResult> {
         let peer_id = self.node.peer_id();
+        let servers = self.servers().await;
         Ok(StatusResult {
+            servers,
+            restart: self.config_handler.outstanding(),
             peer_id,
             fingerprint: peer_id.fingerprint(),
             name: self.node.display_name(),
@@ -427,19 +473,19 @@ impl Backend for EmbeddedBackend {
                 .map(str::to_string)
                 .collect(),
             version: self.version.clone(),
+            folder: self.folder.clone(),
             metered: self.node.is_metered(),
             pause_on_metered: self.node.pause_on_metered(),
             limits: self.node.rate_limits(),
+            connected: self.node.connected(),
+            versions: self.node.versions(),
         })
     }
 
     async fn subscribe(&self) -> Result<broadcast::Receiver<Event>> {
-        if !self.bridges.is_empty() || self.identity_backend.is_some() {
-            self.ensure_event_bridge();
-            Ok(self.merged_events.subscribe())
-        } else {
-            Ok(self.node.subscribe())
-        }
+        let events = self.merged_events.subscribe();
+        self.forwards.call_once(|| self.forward_events());
+        Ok(events)
     }
 
     fn pauses(&self, id: TransferId) -> bool {
@@ -450,13 +496,6 @@ impl Backend for EmbeddedBackend {
     }
     async fn transfers_list(&self) -> Result<Vec<TransferSummary>> {
         let mut list = self.node.transfers();
-        if let Some(ref idb) = self.identity_backend {
-            for t in idb.transfers_list() {
-                if !list.iter().any(|x| x.id == t.id) {
-                    list.push(t);
-                }
-            }
-        }
         for bridge in &self.bridges {
             if let Ok(theirs) = bridge.list().await {
                 for t in theirs {
@@ -466,7 +505,65 @@ impl Backend for EmbeddedBackend {
                 }
             }
         }
+        self.names.look_again().await;
+        list.iter_mut().for_each(|t| self.names.put(t));
         Ok(list)
+    }
+
+    async fn transfers_files(
+        &self,
+        id: TransferId,
+        from: u64,
+        most: usize,
+    ) -> Result<Vec<FileSummary>> {
+        match self.holder(id) {
+            Holder::Node(node) => Ok(node.files(&id, from, most)?),
+            Holder::Bridge(bridge) => {
+                let all = bridge.get(id).await?.files.into_iter();
+                Ok(all.filter(|f| f.index >= from).take(most).collect())
+            }
+        }
+    }
+
+    async fn transfers_browse(
+        &self,
+        id: TransferId,
+        folder: String,
+        from: u64,
+        most: usize,
+    ) -> Result<Vec<Item>> {
+        if let Holder::Node(node) = self.holder(id) {
+            return Ok(node.browse(&id, &folder, from, most)?);
+        }
+        // They don't have many, so they're all in one list.
+        let item = |f: FileSummary| Item {
+            name: f.path.clone(),
+            from: f.index,
+            files: 1,
+            priority: Some(f.priority),
+            size: f.size,
+            bytes_done: f.bytes_done,
+            missing: u64::from(f.failed.is_some() || f.waits.is_some()),
+            file: Some(f),
+        };
+        let all = self.transfers_files(id, from, most).await?;
+        Ok(all.into_iter().map(item).collect())
+    }
+
+    async fn transfers_picked(&self) -> Result<Vec<PathBuf>> {
+        Ok(self.node.all_picked())
+    }
+
+    async fn transfers_brought(&self, path: PathBuf) -> Result<Option<TransferSummary>> {
+        let mut all = Vec::from_iter(self.node.brought(&path));
+        for bridge in &self.bridges {
+            let theirs = bridge.list().await.unwrap_or_default().into_iter();
+            all.extend(theirs.filter(|t| {
+                let there = |f: &FileSummary| f.complete && f.destination.as_ref() == Some(&path);
+                t.role == Role::Receiver && t.files.iter().any(there)
+            }));
+        }
+        Ok(all.into_iter().max_by_key(|t| t.created_at))
     }
 
     async fn transfers_map(&self, id: TransferId) -> Result<TransferMap> {
@@ -477,27 +574,15 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn transfers_get(&self, id: TransferId) -> Result<TransferSummary> {
-        match self.holder(id) {
+        let mut t = match self.holder(id) {
             Holder::Node(node) => node
                 .transfer(&id)
-                .ok_or_else(|| IpcError::NotFound(format!("transfer {id} not found"))),
-            Holder::Bridge(bridge) => bridge.get(id).await,
-        }
-    }
-
-    async fn send(
-        &self,
-        to: String,
-        paths: Vec<PathBuf>,
-        message: Option<String>,
-    ) -> Result<TransferId> {
-        let p = SendParams {
-            to,
-            paths,
-            message,
-            ..SendParams::default()
+                .ok_or_else(|| IpcError::NotFound("This transfer isn't there any more.".into()))?,
+            Holder::Bridge(bridge) => bridge.get(id).await?,
         };
-        self.send_as(p).await
+        self.names.look_again().await;
+        self.names.put(&mut t);
+        Ok(t)
     }
 
     async fn send_as(&self, mut p: SendParams) -> Result<TransferId> {
@@ -505,6 +590,14 @@ impl Backend for EmbeddedBackend {
             return Err(IpcError::InvalidParams("paths cannot be empty".into()));
         }
         p.to = p.to.trim().into();
+        let itself = p.to.parse::<PeerId>().is_ok() || p.to.contains("://");
+        if let Some(who) = self.names.0.get().filter(|_| !itself) {
+            // Nobody else can have a handle, and anyone can have a name.
+            let handle = |e: &PeerEntry| e.handle.as_ref() == Some(&p.to) && !e.is_stranger();
+            if !self.node.peers().iter().any(handle) {
+                p.to = who.way_to(&p.to).await?.unwrap_or(p.to);
+            }
+        }
         if let Some(bridge) = self.bridges.iter().find(|b| b.handles(&p.to)) {
             return bridge.send_as(p).await;
         }
@@ -512,8 +605,8 @@ impl Backend for EmbeddedBackend {
             to,
             paths,
             message,
-            from_identity,
             modules,
+            share,
         } = p;
         let trimmed = to.as_str();
         if let Some((id, _)) = trimmed
@@ -525,74 +618,48 @@ impl Backend for EmbeddedBackend {
             ))));
         }
         let peer = self.resolve_target(&to).await?;
-        let contact = self.node.peers().into_iter().find(|p| p.peer == Some(peer));
-        let chosen_identity = from_identity
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| contact.as_ref().and_then(|c| c.preferred_identity.clone()));
         let opts = SendOptions {
             message,
-            chunk_size: None,
             modules,
+            share,
         };
-        if let Some(ref idb) = self.identity_backend {
-            if let Some(res) = idb
-                .send_as(
-                    chosen_identity.as_deref(),
-                    peer,
-                    contact,
-                    paths.clone(),
-                    opts.clone(),
-                )
-                .await
-            {
-                return res;
-            }
-        } else if let Some(slug) = chosen_identity.as_deref() {
-            if slug != "default" {
-                return Err(IpcError::InvalidParams(format!(
-                    "multi-identity routing unavailable for {slug:?}"
-                )));
-            }
-        }
-        // Returns once the transfer exists; it shows as preparing (with
-        // progress) while its files are hashed.
+        let alone = opts.share.is_none();
         let id = self.node.start_send(peer, paths, opts).await?;
+        if alone {
+            self.deals_with(peer);
+        }
         Ok(id)
     }
 
     async fn accept(
         &self,
         id: TransferId,
-        files: Option<Vec<u32>>,
+        files: Option<Ranges>,
         dest_dir: Option<PathBuf>,
     ) -> Result<()> {
         let bridge = match self.holder(id) {
-            Holder::Node(node) => return Ok(node.accept(id, AcceptOptions { files, dest_dir })?),
+            Holder::Node(node) => {
+                node.accept(id, AcceptOptions { files, dest_dir })?;
+                if let Some(t) = node.transfer(&id).filter(|t| t.shared.is_none()) {
+                    self.deals_with(t.peer);
+                }
+                return Ok(());
+            }
             Holder::Bridge(bridge) => bridge,
         };
         // Every file, as the app's offer sheet sends it, is no choice.
-        if let Some(files) = files.filter(|f| !f.is_empty()) {
-            let every: std::collections::BTreeSet<u32> = bridge
-                .get(id)
-                .await?
-                .files
-                .iter()
-                .map(|f| f.index)
-                .collect();
-            if files.into_iter().collect::<std::collections::BTreeSet<_>>() != every {
+        if let Some(files) = files {
+            let all = bridge.get(id).await?.files;
+            if !all.iter().all(|f| files.has(f.index)) {
                 return Err(not_for(bridge.name(), "choosing files"));
             }
         }
         bridge.accept(id, dest_dir).await
     }
 
-    async fn reject(&self, id: TransferId, reason: Option<String>) -> Result<()> {
-        let why = reason.unwrap_or_else(|| "rejected by user".into());
+    async fn reject(&self, id: TransferId) -> Result<()> {
         match self.holder(id) {
-            Holder::Node(node) => Ok(node.reject(id, why)?),
+            Holder::Node(node) => Ok(node.reject(id)?),
             Holder::Bridge(bridge) => bridge.reject(id).await,
         }
     }
@@ -611,17 +678,21 @@ impl Backend for EmbeddedBackend {
         }
     }
 
-    async fn retry(&self, id: TransferId) -> Result<()> {
+    async fn retry(&self, id: TransferId) -> Result<TransferId> {
         match self.holder(id) {
-            Holder::Node(node) => Ok(node.retry(id)?),
+            Holder::Node(node) => Ok(node.try_again(id).await?),
             Holder::Bridge(bridge) => bridge.retry(id).await,
         }
     }
 
-    async fn cancel(&self, id: TransferId, reason: Option<String>) -> Result<()> {
-        let why = reason.unwrap_or_else(|| "cancelled by user".into());
+    async fn finish_without(&self, id: TransferId) -> Result<()> {
+        let node = self.node_of(id, "going on without some files")?;
+        Ok(node.finish_without(id)?)
+    }
+
+    async fn cancel(&self, id: TransferId, delete: bool) -> Result<()> {
         match self.holder(id) {
-            Holder::Node(node) => Ok(node.cancel(id, why)?),
+            Holder::Node(node) => Ok(node.cancel(id, delete)?),
             Holder::Bridge(bridge) => bridge.cancel(id).await,
         }
     }
@@ -634,11 +705,14 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn peers_list(&self) -> Result<Vec<PeerEntry>> {
-        Ok(self.node.peers())
+        Ok(self.shown())
     }
 
     async fn peers_remove(&self, peer: PeerId) -> Result<()> {
-        if !self.node.remove_peer(&peer) {
+        if let Some(who) = self.names.0.get() {
+            who.forget(&peer.to_string())?;
+        }
+        if !self.node.remove_peer(&peer)? {
             return Err(IpcError::NotFound(format!(
                 "no contact {}",
                 peer.fingerprint()
@@ -648,8 +722,7 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn peers_block(&self, peer: PeerId, blocked: bool) -> Result<()> {
-        self.node.block_peer(peer, blocked);
-        Ok(())
+        Ok(self.node.block_peer(peer, blocked)?)
     }
 
     async fn code_revoke(&self, code: String) -> Result<()> {
@@ -678,10 +751,6 @@ impl Backend for EmbeddedBackend {
                 ));
             }
         }
-        if params.verified == Some(false) {
-            // Distrusting a device also stops accepting its files unasked.
-            params.auto_accept = Some(false);
-        }
         let (peer, limits) = (params.peer, params.limits.take());
         self.node.set_peer(params.peer, |e| {
             if let Some(name) = params.name {
@@ -690,26 +759,28 @@ impl Backend for EmbeddedBackend {
             }
             if let Some(verified) = params.verified {
                 e.verified = verified;
+                // Distrusting a device also stops accepting its files unasked,
+                // whoever says that it's theirs.
+                if !verified {
+                    e.set_accepts(false);
+                }
             }
-            if let Some(auto_accept) = params.auto_accept {
-                e.auto_accept = auto_accept;
+            let auto_accept = params.auto_accept.filter(|on| e.verified || !on);
+            if let Some(auto_accept) = auto_accept {
+                e.set_accepts(auto_accept);
             }
+            e.asks = params.asks.unwrap_or(e.asks);
             if let Some(dest_dir) = params.dest_dir {
                 e.dest_dir = dest_dir;
             }
-            if let Some(preferred_identity) = params.preferred_identity {
-                e.preferred_identity = preferred_identity
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-            }
-        });
+        })?;
         if let Some(limits) = limits {
             let clean = |l: Option<u64>| l.filter(|&l| l > 0);
             let limits = fileshare_core::store::RateLimits {
                 upload: clean(limits.upload),
                 download: clean(limits.download),
             };
-            self.node.set_peer_rate_limits(peer, limits);
+            self.node.set_peer_rate_limits(peer, limits)?;
         }
         Ok(())
     }
@@ -723,7 +794,7 @@ impl Backend for EmbeddedBackend {
     async fn transfers_set_priority(
         &self,
         id: TransferId,
-        files: Vec<u32>,
+        files: Ranges,
         priority: fileshare_core::store::FilePriority,
     ) -> Result<()> {
         Ok(self
@@ -743,19 +814,32 @@ impl Backend for EmbeddedBackend {
         addresses: Vec<Address>,
         name: Option<String>,
     ) -> Result<()> {
+        self.not_me(&peer)?;
+        // It may be what they were shown as.
+        let plain = |n: String| match without_mark(&n, &peer) {
+            Some(plain) => plain.to_string(),
+            None => n,
+        };
         self.node.add_peer_record(&PeerRecord {
             peer,
             seq: 0,
             expires_at: u64::MAX,
-            name,
+            name: name.map(plain),
             handle: None,
             addresses,
         });
-        Ok(())
+        Ok(self.node.set_peer(peer, |_| {})?)
     }
 
     async fn peers_nearby(&self) -> Result<Vec<PeerRecord>> {
         Ok(self.node.nearby().await)
+    }
+
+    async fn peers_discoverable(&self, secs: u64) -> Result<()> {
+        // Nobody adds someone for longer, and it ends by itself.
+        let long = Duration::from_secs(secs.min(600));
+        self.node.discoverable_for(long);
+        Ok(())
     }
 
     async fn code_create(&self, ttl_secs: Option<u64>) -> Result<CodeCreateResult> {
@@ -772,11 +856,10 @@ impl Backend for EmbeddedBackend {
     async fn code_pair(&self, code: String) -> Result<PeerId> {
         let trimmed = code.trim();
         if trimmed.starts_with("fileshare://") {
-            return self.qr_import(trimmed.to_string()).await;
+            return self.import(trimmed).await;
         }
         let parsed = PakeCode::parse(trimmed)?;
-        let peer = self.node.pair_with_code(&parsed, &[]).await?;
-        Ok(peer)
+        self.pair(&parsed, &[]).await
     }
 
     async fn qr_mine(&self) -> Result<String> {
@@ -787,30 +870,7 @@ impl Backend for EmbeddedBackend {
     }
 
     async fn qr_import(&self, uri: String) -> Result<PeerId> {
-        match parse_qr_uri(&uri)? {
-            ParsedQr::Peer {
-                peer,
-                addresses,
-                name,
-            } => {
-                self.node.add_peer_record(&PeerRecord {
-                    peer,
-                    seq: 0,
-                    expires_at: u64::MAX,
-                    name,
-                    handle: None,
-                    addresses,
-                });
-                self.node.set_peer(peer, |e| {
-                    e.verified = true;
-                });
-                Ok(peer)
-            }
-            ParsedQr::Code { code, addresses } => {
-                let peer = self.node.pair_with_code(&code, &addresses).await?;
-                Ok(peer)
-            }
-        }
+        self.import(&uri).await
     }
 
     async fn config_get(&self, key: Option<String>) -> Result<serde_json::Value> {
@@ -845,6 +905,33 @@ impl Backend for EmbeddedBackend {
     }
 }
 
+/// Who of these the user means by a handle or a name. Strangers call
+/// themselves what they like, so it's never one of them.
+pub fn known_as<'a>(peers: &'a [PeerEntry], called: &str) -> Result<Option<PeerId>> {
+    let known = |by: &dyn Fn(&'a PeerEntry) -> Option<&'a str>| {
+        let known = peers.iter().filter(|p| !p.is_stranger());
+        let mut known: Vec<_> = known.filter(|p| by(p) == Some(called)).collect();
+        if known.iter().any(|p| p.verified) {
+            known.retain(|p| p.verified);
+        }
+        known
+    };
+    let plain = |p: &'a PeerEntry| without_mark(p.name.as_deref()?, p.peer.as_ref()?);
+    let mut found = known(&|p| p.handle.as_deref());
+    if found.is_empty() {
+        found = known(&|p| p.name.as_deref());
+    }
+    if found.is_empty() {
+        found = known(&plain);
+    }
+    match (found.pop(), found.is_empty()) {
+        (Some(_), false) => Err(IpcError::InvalidParams(format!(
+            "multiple peers share name {called:?}; specify peer id"
+        ))),
+        (one, _) => Ok(one.and_then(|p| p.peer)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -854,35 +941,38 @@ mod tests {
     };
     use std::{path::Path, sync::Mutex};
 
+    /// Anyone nearby can call themselves Ann, before or after I know one.
+    #[test]
+    fn a_name_is_never_a_strangers() {
+        let peer = || Identity::generate().peer_id();
+        let ann = |peer, verified, added| PeerEntry {
+            peer: Some(peer),
+            name: Some("Ann".into()),
+            handle: Some("ann".into()),
+            verified,
+            added: Some(added),
+            last_seen: 1,
+            ..PeerEntry::default()
+        };
+        let (stranger, mine, added) = (peer(), peer(), peer());
+        let mut peers = vec![ann(stranger, false, false)];
+        assert_eq!(known_as(&peers, "Ann").unwrap(), None);
+        assert_eq!(known_as(&peers, "ann").unwrap(), None);
+        peers.push(ann(added, false, true));
+        assert_eq!(known_as(&peers, "Ann").unwrap(), Some(added));
+        peers.push(ann(mine, true, false));
+        for called in ["Ann", "ann"] {
+            assert_eq!(known_as(&peers, called).unwrap(), Some(mine));
+        }
+        peers.push(ann(peer(), true, true));
+        assert!(known_as(&peers, "Ann").is_err());
+        assert_eq!(known_as(&peers, "Bob").unwrap(), None);
+    }
+
     async fn node(dir: &Path) -> Node {
         let cfg = NodeConfig::new(dir.join("state"), dir.join("downloads"));
         let node = NodeBuilder::new(Identity::from_seed([7; 32]), cfg);
         node.start().await.unwrap()
-    }
-
-    struct Other(Option<Node>, broadcast::Sender<Event>);
-
-    #[async_trait]
-    impl IdentityBackend for Other {
-        fn subscribe(&self) -> broadcast::Receiver<Event> {
-            self.1.subscribe()
-        }
-        fn transfers_list(&self) -> Vec<TransferSummary> {
-            self.0.iter().flat_map(Node::transfers).collect()
-        }
-        async fn send_as(
-            &self,
-            _: Option<&str>,
-            _: PeerId,
-            _: Option<PeerEntry>,
-            _: Vec<PathBuf>,
-            _: SendOptions,
-        ) -> Option<Result<TransferId>> {
-            None
-        }
-        fn owner_node(&self, id: TransferId) -> Option<Node> {
-            self.0.clone().filter(|n| n.transfer(&id).is_some())
-        }
     }
 
     /// Has at most one transfer, and notes what it's told to do.
@@ -940,15 +1030,15 @@ mod tests {
         async fn resume(&self, _: TransferId) -> Result<()> {
             self.told("resume")
         }
-        async fn retry(&self, _: TransferId) -> Result<()> {
-            self.told("retry")
+        async fn retry(&self, id: TransferId) -> Result<TransferId> {
+            self.told("retry").map(|()| id)
         }
     }
 
     /// Ideally the user's answer reaches the transfer they were looking at,
     /// and only that one. Its number is no proof: the sender may choose it. So
-    /// for every way the same number can be in use, by us, another identity
-    /// and two kinds of modules: one is shown, in the list, by itself and in
+    /// for every way the same number can be in use, by us and two kinds of
+    /// modules: one is shown, in the list, by itself and in
     /// what's told as it happens, and all the user does is done to that one.
     #[tokio::test]
     async fn the_answer_reaches_the_one_shown() {
@@ -968,35 +1058,30 @@ mod tests {
         let shown = first.transfer(&id).unwrap();
         first.shutdown();
 
-        for who in 0..16 {
+        for who in 0..8 {
             let has = |n: usize| who & (1 << n) != 0;
             let dir = dir.path().join(who.to_string());
-            let mut nodes = Vec::new();
-            for (n, name) in ["ours", "another"].into_iter().enumerate() {
-                let home = dir.join(name);
-                std::fs::create_dir_all(&home).unwrap();
-                if has(n) {
-                    let from = dir.parent().unwrap().join("first/state");
-                    copy(&from, &home.join("state"));
-                }
-                nodes.push(node(&home).await);
+            std::fs::create_dir_all(&dir).unwrap();
+            if has(0) {
+                let from = dir.parent().unwrap().join("first/state");
+                copy(&from, &dir.join("state"));
             }
+            let ours = node(&dir).await;
             let says = |by: &str| TransferSummary {
+                as_of: 0,
                 message: Some(by.into()),
                 ..shown.clone()
             };
-            let fakes = [(2, "one"), (3, "two")].map(|(n, by)| {
+            let fakes = [(1, "one"), (2, "two")].map(|(n, by)| {
                 let its = has(n).then(|| says(by));
                 Arc::new(Fake(its, broadcast::channel(16).0, Mutex::default()))
             });
-            let others = Arc::new(Other(Some(nodes[1].clone()), broadcast::channel(16).0));
-            let b = EmbeddedBackend::new(nodes[0].clone())
-                .with_identity_backend(others.clone())
+            let b = EmbeddedBackend::new(ours.clone())
                 .with_transfer_bridge(fakes[0].clone())
                 .with_transfer_bridge(fakes[1].clone());
             let mut heard = b.subscribe().await.unwrap();
 
-            let ideal = (0..4).find(|n| has(*n));
+            let ideal = (0..3).find(|n| has(*n));
             let list = b.transfers_list().await.unwrap();
             assert_eq!(list.len(), usize::from(ideal.is_some()), "{who}");
             let by = list.first().map(|t| t.message.clone());
@@ -1005,20 +1090,17 @@ mod tests {
 
             // Each tells of its own, then of something else: only what's
             // shown comes through.
-            for (n, tx) in [&others.1, &fakes[0].1, &fakes[1].1]
-                .into_iter()
-                .enumerate()
-            {
+            for (n, fake) in fakes.iter().enumerate() {
                 let other = TransferId::random();
                 for id in has(n + 1).then_some(id).into_iter().chain([other]) {
-                    let _ = tx.send(Event::Progress {
+                    let _ = fake.1.send(Event::Progress {
                         id,
                         bytes_done: n as u64 + 1,
                         bytes_total: 9,
                     });
                 }
             }
-            let (mut came, mut rest) = (Vec::new(), 3);
+            let (mut came, mut rest) = (Vec::new(), 2);
             while rest > 0 {
                 match heard.recv().await.unwrap() {
                     Event::Progress {
@@ -1034,26 +1116,86 @@ mod tests {
             let _ = b.pause(id).await;
             let _ = b.resume(id).await;
             let _ = b.accept(id, None, None).await;
-            let _ = b.reject(id, None).await;
+            let _ = b.reject(id).await;
             let _ = b.retry(id).await;
-            let _ = b.cancel(id, None).await;
-            for (n, node) in nodes.iter().enumerate() {
-                let ended = node.transfer(&id).map(|t| t.status.is_terminal());
-                assert_eq!(ended, has(n).then_some(ideal == Some(n)), "{who} {n}");
-            }
+            let _ = b.cancel(id, false).await;
+            let ended = ours.transfer(&id).map(|t| t.status.is_final());
+            assert_eq!(ended, has(0).then_some(true), "{who}");
             let _ = b.remove(id).await;
-            for (n, node) in nodes.iter().enumerate() {
-                let stays = has(n) && ideal != Some(n);
-                assert_eq!(node.transfer(&id).is_some(), stays, "{who} {n}");
-                node.shutdown();
-            }
+            assert!(ours.transfer(&id).is_none(), "{who}");
+            ours.shutdown();
             for (n, fake) in fakes.iter().enumerate() {
                 let all = "pause resume accept reject retry cancel remove";
                 let told = fake.2.lock().unwrap().join(" ");
-                let ideal = if ideal == Some(n + 2) { all } else { "" };
+                let ideal = if ideal == Some(n + 1) { all } else { "" };
                 assert_eq!(told, ideal, "{who} {n}");
             }
         }
+    }
+
+    /// Wherever on the way there was no more room for events, who hears them is
+    /// told so, and hears those that come after that.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn who_is_too_slow_for_the_events_is_told_so() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let node = node(dir.path()).await;
+        let fake = Arc::new(Fake(None, broadcast::channel(16).0, Mutex::default()));
+        let b = EmbeddedBackend::new(node.clone()).with_transfer_bridge(fake.clone());
+        let at = dir.path().join("sock");
+        let endpoint = crate::Endpoint::unix(at.clone());
+        let server = crate::IpcServer::bind(endpoint.clone(), Arc::new(b)).await;
+        let (_stop, stopped) = watch::channel(false);
+        tokio::spawn(server.unwrap().serve(stopped));
+        let client = crate::IpcBackend::connect(endpoint).await.unwrap();
+        let mut heard = client.subscribe().await.unwrap();
+        // Another program, which doesn't read what it's told.
+        let other = tokio::net::UnixStream::connect(&at).await.unwrap();
+        let (from, mut to) = other.into_split();
+        let mut from = BufReader::new(from).lines();
+        let ask = r#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":{}}"#;
+        to.write_all(format!("{ask}\n").as_bytes()).await.unwrap();
+        assert!(from.next_line().await.unwrap().unwrap().contains("true"));
+
+        let id = TransferId::random();
+        let last = 40_000;
+        for n in 1..=last {
+            let _ = fake.1.send(Event::Progress {
+                id,
+                bytes_done: n,
+                bytes_total: last,
+            });
+            // As fast as the first on the way can take them.
+            if n % 16 == 0 {
+                tokio::time::sleep(std::time::Duration::from_micros(50)).await;
+            }
+        }
+        let mut raw = async || {
+            let line = from.next_line().await.unwrap().unwrap();
+            let said: serde_json::Value = serde_json::from_str(&line).unwrap();
+            serde_json::from_value::<Event>(said["params"].clone()).unwrap()
+        };
+        let mut slow = async || Event::next(&mut heard).await.unwrap();
+        for who in ["the other", "the client"] {
+            let (mut came, mut missed) = (0, false);
+            while came < last {
+                let event = match who {
+                    "the other" => raw().await,
+                    _ => slow().await,
+                };
+                match event {
+                    Event::Missed => missed = true,
+                    Event::Progress { bytes_done, .. } => {
+                        // No gap without a word.
+                        assert!(bytes_done == came + 1 || missed, "{who}: {came}");
+                        (came, missed) = (bytes_done, false);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        node.shutdown();
     }
 
     fn copy(from: &Path, to: &Path) {

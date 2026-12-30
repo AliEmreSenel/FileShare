@@ -4,13 +4,15 @@
 //! `relay+ws(s)|quic://host[:port]/[<relay id>/]<peer id>` address to the client
 //! for that host. *Home* relays are ones we stay connected to and advertise
 //! (our rendezvous servers and any peer relays we use). Relays named only in
-//! someone else's address are connected on demand and dropped when idle.
+//! someone else's address are connected on demand and dropped when idle
+//! ([`crate::book`]).
 //!
 //! An address may carry the relay's key before the peer id. The pool then
 //! refuses a relay that answers with another key, so a peer relay found on a
 //! public DHT cannot be impersonated at its address.
 
 use crate::{
+    book::{Book, Conn, Entry, Use, IDLE},
     client::{ClientConfig, RendezvousClient},
     open::{open, To},
     pass::SignedRelayPass,
@@ -28,14 +30,18 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
-/// On-demand relays kept at once; the least recently used is dropped.
-const MAX_ON_DEMAND: usize = 16;
-const ON_DEMAND_IDLE: Duration = Duration::from_secs(600);
+/// How long a relay may take to connect us, and then to connect us to someone:
+/// less than the engine waits for both, so that it's known which didn't.
+const CONNECT: Duration = Duration::from_secs(3);
+const REACH: Duration = Duration::from_secs(6);
 
 /// A parsed relay address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,11 +87,7 @@ impl RelayTarget {
     }
 
     pub fn ws_url(&self) -> String {
-        match self.scheme.as_str() {
-            "relay+wss" => format!("wss://{}/v2/ws", self.authority),
-            "relay+quic" => format!("quic://{}", self.authority),
-            _ => format!("ws://{}/v2/ws", self.authority),
-        }
+        url_of(&self.key())
     }
 
     pub fn to_address(&self) -> Address {
@@ -102,8 +104,6 @@ struct RelayHealth {
     ewma_rtt_ms: Option<f64>,
     consecutive_failures: u32,
     quarantined_until: Option<Instant>,
-    last_success: Option<Instant>,
-    starred: bool,
 }
 
 impl RelayHealth {
@@ -115,19 +115,17 @@ impl RelayHealth {
         if self.is_quarantined(now) {
             return -10_000;
         }
-        let starred_bonus = if self.starred { 500 } else { 0 };
         let quic_bonus = if scheme == "relay+quic" { 200 } else { 0 };
         let rtt_penalty = self.ewma_rtt_ms.unwrap_or(100.0).clamp(0.0, 2000.0) as i32;
         let fail_penalty = (self.consecutive_failures.min(40) as i32) * 250;
         let disconn_penalty = if known_disconnected { 300 } else { 0 };
-        1000 + starred_bonus + quic_bonus - rtt_penalty - fail_penalty - disconn_penalty
+        1000 + quic_bonus - rtt_penalty - fail_penalty - disconn_penalty
     }
 
     fn record_outcome(&mut self, ok: bool, rtt: Option<Duration>, now: Instant) {
         if ok {
             self.consecutive_failures = 0;
             self.quarantined_until = None;
-            self.last_success = Some(now);
             if let Some(d) = rtt {
                 let sample = d.as_secs_f64() * 1000.0;
                 self.ewma_rtt_ms = Some(match self.ewma_rtt_ms {
@@ -155,23 +153,36 @@ pub struct RelayHealthSnapshot {
     pub ewma_rtt_ms: Option<u32>,
     pub consecutive_failures: u32,
     pub quarantined: bool,
-    pub starred: bool,
     pub priority: i32,
 }
 
-struct Entry {
-    client: RendezvousClient,
-    home: bool,
-    listening: bool,
-    pinned: Option<PeerId>,
-    last_used: Instant,
+impl Conn for RendezvousClient {
+    type Key = PeerId;
+    fn key(&self) -> Option<PeerId> {
+        self.server_peer_id()
+    }
+    fn is_up(&self) -> bool {
+        self.is_connected()
+    }
+    fn is_busy(&self) -> bool {
+        RendezvousClient::is_busy(self)
+    }
+    fn is(&self, other: &Self) -> bool {
+        self.is_same(other)
+    }
+    fn end(&self) {
+        self.shutdown();
+    }
 }
 
 struct Inner {
     identity: Identity,
     template: ClientConfig,
     passes: Mutex<Vec<SignedRelayPass>>,
-    clients: Mutex<HashMap<String, Entry>>,
+    clients: Mutex<Book<RendezvousClient>>,
+    /// Whether something looks after the connections that are only kept while
+    /// they're used.
+    sweeping: AtomicBool,
     health: Mutex<HashMap<String, RelayHealth>>,
     inbound_tx: mpsc::Sender<Link>,
     inbound_rx: Mutex<Option<mpsc::Receiver<Link>>>,
@@ -193,7 +204,8 @@ impl RelayPool {
                 identity,
                 passes: Mutex::new(template.passes.clone()),
                 template,
-                clients: Mutex::new(HashMap::new()),
+                clients: Mutex::default(),
+                sweeping: AtomicBool::new(false),
                 health: Mutex::new(HashMap::new()),
                 inbound_tx,
                 inbound_rx: Mutex::new(Some(inbound_rx)),
@@ -212,45 +224,78 @@ impl RelayPool {
     /// Stay connected to the relay at `url`, accept links through it, and
     /// return its client. `pinned` is the relay's key, if known.
     pub fn add_home(&self, url: &str, pinned: Option<PeerId>) -> Result<RendezvousClient> {
-        self.add(url, pinned, true)
+        self.take(url, pinned, Use::Home)
     }
 
-    /// Stay connected to `url` for discovery, signalling or the mailbox, but
+    /// Stay connected to `url` for discovery and signalling, but
     /// accept no relayed links through it. It is still used for dialling.
     pub fn add_quiet(&self, url: &str, pinned: Option<PeerId>) -> Result<RendezvousClient> {
-        self.add(url, pinned, false)
+        self.take(url, pinned, Use::Quiet)
     }
 
-    fn add(&self, url: &str, pinned: Option<PeerId>, listening: bool) -> Result<RendezvousClient> {
-        let client =
-            RendezvousClient::start(self.config_for(url, pinned), self.inner.identity.clone())?;
-        let key = target_key(&client);
-        let old = self.inner.clients.lock().unwrap().insert(
-            key.clone(),
-            Entry {
-                client: client.clone(),
-                home: true,
-                listening,
-                pinned,
-                last_used: Instant::now(),
-            },
-        );
+    fn take(&self, url: &str, wanted: Option<PeerId>, what: Use) -> Result<RendezvousClient> {
+        let key = url_key(url)?;
+        let open = || {
+            let config = self.config_for(url, wanted);
+            RendezvousClient::start(config, self.inner.identity.clone())
+        };
+        let mut book = self.inner.clients.lock().unwrap();
+        let (client, accept) = book.take(&key, wanted, what, Instant::now(), open)?;
+        drop(book);
         self.inner.health.lock().unwrap().entry(key).or_default();
-        if let Some(old) = old {
-            old.client.shutdown();
+        if let Some(accept) = accept {
+            self.accept_from(&client, accept);
         }
-        if !listening {
-            return Ok(client);
+        if what == Use::Dial {
+            self.sweep();
         }
-        self.accept_from(&client);
         Ok(client)
     }
 
-    fn accept_from(&self, client: &RendezvousClient) {
-        let (c, tx) = (client.clone(), self.inner.inbound_tx.clone());
+    /// End what's no longer used, for as long as there's anything to look
+    /// after.
+    fn sweep(&self) {
+        if self.inner.sweeping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pool = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
-            let Ok(mut l) = c.listen().await else { return };
+            loop {
+                tokio::time::sleep(IDLE / 10).await;
+                let Some(pool) = pool.upgrade() else { return };
+                let mut book = pool.clients.lock().unwrap();
+                let more = book.sweep(Instant::now());
+                // Anyone can name any number of relays.
+                let used = |host: &String| book.all().iter().any(|e| e.host == *host);
+                let mut health = pool.health.lock().unwrap();
+                health.retain(|host, _| used(host));
+                if !more {
+                    pool.sweeping.store(false, Ordering::Release);
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Leave all relays for good.
+    pub fn shutdown(&self) {
+        self.all_clients()
+            .iter()
+            .for_each(RendezvousClient::shutdown);
+    }
+
+    fn accept_from(&self, client: &RendezvousClient, wanted: Arc<AtomicBool>) {
+        let (client, tx) = (client.clone(), self.inner.inbound_tx.clone());
+        tokio::spawn(async move {
+            let Ok(mut l) = client.listen().await else {
+                return;
+            };
+            // It ends when nobody uses it any more.
+            drop(client);
             while let Ok(link) = l.accept().await {
+                if !wanted.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if tx.send(link).await.is_err() {
                     break;
                 }
@@ -258,122 +303,97 @@ impl RelayPool {
         });
     }
 
-    /// Stop using the relay at `url`.
-    pub fn remove(&self, url: &str) -> bool {
+    /// Stop staying connected to the relay at `url`, unless it's wanted for
+    /// something else too. Whether it isn't.
+    pub fn remove(&self, url: &str, pinned: Option<PeerId>) -> bool {
         let Ok(key) = url_key(url) else { return false };
-        match self.inner.clients.lock().unwrap().remove(&key) {
-            Some(e) => {
-                e.client.shutdown();
-                true
-            }
-            None => false,
+        let mut book = self.inner.clients.lock().unwrap();
+        let gone = book.leave(&key, pinned, Instant::now());
+        drop(book);
+        if gone {
+            self.sweep();
         }
+        gone
+    }
+
+    /// Whether we're connected to this relay to stay, by its address or its
+    /// key.
+    pub fn has_home(&self, url: &str, key: Option<PeerId>) -> bool {
+        let host = url_key(url).unwrap_or_default();
+        let book = self.inner.clients.lock().unwrap();
+        book.all().iter().filter(|e| e.is_home()).any(|e| {
+            let known = e.pinned.or(e.conn.key());
+            e.host == host || (key.is_some() && known == key)
+        })
+    }
+
+    /// Whether others are to reach us through the relay at `url`.
+    pub fn is_for_others(&self, url: &str) -> bool {
+        let host = url_key(url).unwrap_or_default();
+        let book = self.inner.clients.lock().unwrap();
+        let mut at = book.all().iter().filter(|e| e.host == host);
+        at.any(Entry::is_for_others)
     }
 
     /// Our address through a home relay (with its key when pinned).
     pub fn address_via(&self, client: &RendezvousClient) -> Address {
-        let pinned = self
-            .inner
-            .clients
-            .lock()
-            .unwrap()
-            .get(&target_key(client))
-            .and_then(|e| e.pinned);
-        match pinned {
-            Some(relay) => {
-                let base = client.relay_address();
-                let mut t = RelayTarget::parse(&base).expect("own relay address parses");
-                t.relay = Some(relay);
-                t.to_address()
-            }
-            None => client.relay_address(),
-        }
-    }
-
-    /// Mark or unmark a relay as starred (preferred).
-    pub fn set_starred(&self, url: &str, starred: bool) -> Result<()> {
-        let key = health_key(url)?;
-        let mut h = self.inner.health.lock().unwrap();
-        h.entry(key).or_default().starred = starred;
-        Ok(())
+        let book = self.inner.clients.lock().unwrap();
+        let entry = book.all().iter().find(|e| e.conn.is_same(client));
+        let mut own =
+            RelayTarget::parse(&client.relay_address()).expect("own relay address parses");
+        own.relay = entry.and_then(|e| e.pinned);
+        own.to_address()
     }
 
     /// Snapshot of tracked relay health scores sorted best-first.
     pub fn health_snapshot(&self) -> Vec<RelayHealthSnapshot> {
         let now = Instant::now();
         let client_info: HashMap<String, (String, bool)> = {
-            let map = self.inner.clients.lock().unwrap();
-            map.iter()
-                .map(|(k, e)| {
-                    (
-                        k.clone(),
-                        (e.client.url().to_string(), e.client.is_connected()),
-                    )
-                })
-                .collect()
+            let book = self.inner.clients.lock().unwrap();
+            let info = |e: &Entry<RendezvousClient>| {
+                let state = (e.conn.url().to_string(), e.conn.is_connected());
+                (e.host.clone(), state)
+            };
+            book.all().iter().map(info).collect()
         };
         let health = self.inner.health.lock().unwrap();
-        let mut out = Vec::new();
-        for (key, (url, connected)) in &client_info {
+        let of = |key: &String, url: &String, up: Option<bool>| {
             let h = health.get(key).cloned().unwrap_or_default();
-            let scheme = key.split_once("://").map(|(s, _)| s).unwrap_or("relay+ws");
-            out.push(RelayHealthSnapshot {
+            let scheme = key.split_once("://").map_or("relay+ws", |(s, _)| s);
+            let rtt = h.ewma_rtt_ms;
+            RelayHealthSnapshot {
                 key: key.clone(),
                 url: url.clone(),
-                connected: *connected,
-                ewma_rtt_ms: h
-                    .ewma_rtt_ms
-                    .map(|v| v.round().clamp(0.0, u32::MAX as f64) as u32),
+                connected: up == Some(true),
+                ewma_rtt_ms: rtt.map(|v| v.round().clamp(0.0, u32::MAX as f64) as u32),
                 consecutive_failures: h.consecutive_failures,
                 quarantined: h.is_quarantined(now),
-                starred: h.starred,
-                priority: h.priority_for(scheme, !*connected, now),
-            });
-        }
-        for (key, h) in health.iter() {
-            if client_info.contains_key(key) {
-                continue;
+                priority: h.priority_for(scheme, up == Some(false), now),
             }
-            let scheme = key.split_once("://").map(|(s, _)| s).unwrap_or("relay+ws");
-            out.push(RelayHealthSnapshot {
-                key: key.clone(),
-                url: key.clone(),
-                connected: false,
-                ewma_rtt_ms: h
-                    .ewma_rtt_ms
-                    .map(|v| v.round().clamp(0.0, u32::MAX as f64) as u32),
-                consecutive_failures: h.consecutive_failures,
-                quarantined: h.is_quarantined(now),
-                starred: h.starred,
-                priority: h.priority_for(scheme, false, now),
-            });
-        }
+        };
+        let ours = client_info.iter();
+        let ours = ours.map(|(key, (url, up))| of(key, url, Some(*up)));
+        let others = health.keys().filter(|key| !client_info.contains_key(*key));
+        let mut out: Vec<_> = ours.chain(others.map(|key| of(key, key, None))).collect();
         out.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.key.cmp(&b.key)));
         out
     }
 
     pub fn home_clients(&self) -> Vec<RendezvousClient> {
-        self.inner
-            .clients
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|e| e.home)
-            .map(|e| e.client.clone())
-            .collect()
+        let book = self.inner.clients.lock().unwrap();
+        let homes = book.all().iter().filter(|e| e.is_home());
+        homes.map(|e| e.conn.clone()).collect()
+    }
+
+    fn all_clients(&self) -> Vec<RendezvousClient> {
+        let book = self.inner.clients.lock().unwrap();
+        book.all().iter().map(|e| e.conn.clone()).collect()
     }
 
     /// Replace the passes presented to every relay, now and on reconnect.
     pub async fn set_passes(&self, passes: Vec<SignedRelayPass>) {
         *self.inner.passes.lock().unwrap() = passes.clone();
-        let clients: Vec<_> = self
-            .inner
-            .clients
-            .lock()
-            .unwrap()
-            .values()
-            .map(|e| e.client.clone())
-            .collect();
+        let clients = self.all_clients();
         for c in clients {
             if let Err(e) = c.set_passes(passes.clone()).await {
                 tracing::debug!(url = c.url(), "presenting relay passes failed: {e}");
@@ -381,89 +401,16 @@ impl RelayPool {
         }
     }
 
-    fn client_for(&self, t: &RelayTarget) -> Result<RendezvousClient> {
-        let mut map = self.inner.clients.lock().unwrap();
-        if let Some(e) = map.get_mut(&t.key()) {
-            if let (Some(want), Some(have)) = (t.relay, e.client.server_peer_id()) {
-                if want != have {
-                    return Err(Error::Auth(format!(
-                        "relay at {} is {have}, not {want}",
-                        t.authority
-                    )));
-                }
-            }
-            e.last_used = Instant::now();
-            return Ok(e.client.clone());
-        }
-        // Drop idle on-demand relays, then the least recently used one if full.
-        let now = Instant::now();
-        map.retain(|_, e| {
-            let keep = e.home || now.duration_since(e.last_used) < ON_DEMAND_IDLE;
-            if !keep {
-                e.client.shutdown();
-            }
-            keep
-        });
-        if map.values().filter(|e| !e.home).count() >= MAX_ON_DEMAND {
-            if let Some(k) = map
-                .iter()
-                .filter(|(_, e)| !e.home)
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone())
-            {
-                if let Some(e) = map.remove(&k) {
-                    e.client.shutdown();
-                }
-            }
-        }
-        let client = RendezvousClient::start(
-            self.config_for(&t.ws_url(), t.relay),
-            self.inner.identity.clone(),
-        )?;
-        self.inner
-            .health
-            .lock()
-            .unwrap()
-            .entry(t.key())
-            .or_default();
-        map.insert(
-            t.key(),
-            Entry {
-                client: client.clone(),
-                home: false,
-                listening: false,
-                pinned: t.relay,
-                last_used: now,
-            },
-        );
-        Ok(client)
+    /// Whether a relay did what it's there for.
+    fn note(&self, key: &str, ok: bool, rtt: Option<Duration>) {
+        let mut health = self.inner.health.lock().unwrap();
+        let health = health.entry(key.to_string()).or_default();
+        health.record_outcome(ok, rtt, Instant::now());
     }
-}
-
-fn health_key(url_or_key: &str) -> Result<String> {
-    if url_or_key.starts_with("relay+") {
-        if let Ok(a) = Address::new(url_or_key) {
-            if let Ok(t) = RelayTarget::parse(&a) {
-                return Ok(t.key());
-            }
-        }
-        let (scheme, rest) = url_or_key
-            .split_once("://")
-            .ok_or_else(|| Error::malformed("bad relay key"))?;
-        let auth = rest.split('/').next().unwrap_or("");
-        if !auth.is_empty() {
-            return Ok(format!("{scheme}://{auth}"));
-        }
-    }
-    url_key(url_or_key)
 }
 
 /// Read a relay's challenge without authenticating: its key and limits
 /// (access mode, trusted pass issuers, rates).
-pub async fn describe_relay(ws_url: &str, timeout: Duration) -> Result<(PeerId, Limits)> {
-    describe_relay_pinned(ws_url, None, timeout).await
-}
-
 /// Read a relay's challenge without authenticating, optionally pinning an
 /// expected server [`PeerId`] and checking self-signed Ed25519 TLS certs
 /// against the challenge identity.
@@ -538,10 +485,17 @@ pub async fn describe_relay_pinned(
         .map_err(|_| Error::Timeout)?
 }
 
-fn target_key(c: &RendezvousClient) -> String {
-    RelayTarget::parse(&c.relay_address())
-        .map(|t| t.key())
-        .unwrap_or_default()
+/// Where the relay is that `url` leads to, and nothing else that's in it.
+pub fn only_host(url: &str) -> Result<String> {
+    Ok(url_of(&url_key(url)?))
+}
+
+fn url_of(key: &str) -> String {
+    let there = key.trim_start_matches("relay+");
+    match there.starts_with("quic") {
+        true => there.into(),
+        false => format!("{there}/v2/ws"),
+    }
 }
 
 fn url_key(url: &str) -> Result<String> {
@@ -577,10 +531,37 @@ impl Transport for RelayPool {
 
     async fn dial(&self, addr: &Address) -> Result<Link> {
         let t = RelayTarget::parse(addr)?;
-        let client = self.client_for(&t)?;
+        let key = t.key();
+        let client = self.take(&t.ws_url(), t.relay, Use::Dial)?;
+        if let Err(e) = client.connected(CONNECT).await {
+            self.note(&key, false, None);
+            return Err(e);
+        }
+        if let (Some(want), Some(have)) = (t.relay, client.server_peer_id()) {
+            if want != have {
+                let what = format!("relay at {} is {have}, not {want}", t.authority);
+                return Err(Error::Auth(what));
+            }
+        }
         // The client only understands `<authority>/<peer>`.
         let plain = RelayTarget { relay: None, ..t };
-        client.dial(&plain.to_address()).await
+        let asked = Instant::now();
+        let link = tokio::time::timeout(REACH, client.dial(&plain.to_address())).await;
+        let link = link.map_err(|_| Error::Timeout).flatten();
+        match &link {
+            Ok(_) => {
+                self.note(&key, true, Some(asked.elapsed()));
+                let mut book = self.inner.clients.lock().unwrap();
+                book.used(&client, Instant::now());
+            }
+            // It says that they aren't there: it works.
+            Err(Error::NotFound(_)) => self.note(&key, true, None),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                self.note(&key, true, None);
+            }
+            Err(_) => self.note(&key, false, None),
+        }
+        link
     }
 
     async fn dial_from(&self, addr: &Address, from: &Interface) -> Result<Link> {
@@ -590,19 +571,15 @@ impl Transport for RelayPool {
         let identity = self.inner.identity.clone();
         let client = RendezvousClient::connect_with_config(config, identity).await?;
         // A relay hands new links to the device's latest connection.
-        let is_listening = {
-            let clients = self.inner.clients.lock().unwrap();
-            clients.get(&t.key()).is_some_and(|e| e.listening)
+        let wanted = {
+            let book = self.inner.clients.lock().unwrap();
+            let there = book.all().iter().find(|e| e.host == t.key());
+            there.map(|e| e.accepting.clone())
         };
-        if is_listening {
-            self.accept_from(&client);
-        }
+        self.accept_from(&client, wanted.unwrap_or_else(|| Arc::new(true.into())));
         let plain = RelayTarget { relay: None, ..t };
-        let link = client.dial(&plain.to_address()).await;
-        if link.is_err() {
-            client.shutdown();
-        }
-        link
+        // From now on only what goes over it keeps it.
+        client.dial(&plain.to_address()).await
     }
 
     async fn listen(&self) -> Result<Box<dyn Listener>> {
@@ -624,28 +601,21 @@ impl Transport for RelayPool {
             return 0;
         };
         let key = t.key();
-        let known_disconnected = self
-            .inner
-            .clients
-            .lock()
-            .unwrap()
-            .get(&key)
-            .is_some_and(|e| !e.client.is_connected());
+        let known_disconnected = {
+            let book = self.inner.clients.lock().unwrap();
+            let mut there = book.all().iter().filter(|e| e.host == key).peekable();
+            there.peek().is_some() && !there.any(|e| e.conn.is_connected())
+        };
         let now = Instant::now();
         let health = self.inner.health.lock().unwrap();
         let h = health.get(&key).cloned().unwrap_or_default();
         h.priority_for(&t.scheme, known_disconnected, now)
     }
 
-    fn note_dial_outcome(&self, addr: &Address, ok: bool, rtt: Option<Duration>) {
-        let Ok(t) = RelayTarget::parse(addr) else {
-            return;
-        };
-        let mut health = self.inner.health.lock().unwrap();
-        health
-            .entry(t.key())
-            .or_default()
-            .record_outcome(ok, rtt, Instant::now());
+    fn network_changed(&self) {
+        for client in self.all_clients() {
+            client.check();
+        }
     }
 }
 
@@ -661,16 +631,11 @@ impl Listener for PoolListener {
     }
 
     fn addresses(&self) -> Vec<Address> {
-        let clients: Vec<_> = self
-            .pool
-            .inner
-            .clients
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|e| e.listening)
-            .map(|e| e.client.clone())
-            .collect();
+        let clients: Vec<_> = {
+            let book = self.pool.inner.clients.lock().unwrap();
+            let homes = book.all().iter().filter(|e| e.is_for_others());
+            homes.map(|e| e.conn.clone()).collect()
+        };
         clients.iter().map(|c| self.pool.address_via(c)).collect()
     }
 }
@@ -722,24 +687,24 @@ mod tests {
     }
 
     #[test]
-    fn health_scoring_quarantine_and_starring() {
+    fn health_scoring_and_quarantine() {
         let id = Identity::generate();
         let peer = Identity::generate().peer_id();
         let pool = RelayPool::new(id, ClientConfig::new("ws://127.0.0.1:1/v2/ws"));
         let addr_ws = Address::new(format!("relay+wss://a.example/{peer}")).unwrap();
         let addr_quic = Address::new(format!("relay+quic://b.example:4433/{peer}")).unwrap();
 
+        let ws = "relay+wss://a.example";
         assert!(pool.address_priority(&addr_quic) > pool.address_priority(&addr_ws));
-        pool.note_dial_outcome(&addr_ws, true, Some(Duration::from_millis(20)));
-        pool.set_starred("wss://a.example/v2/ws", true).unwrap();
-        assert!(pool.address_priority(&addr_ws) > pool.address_priority(&addr_quic));
+        pool.note(ws, true, Some(Duration::from_millis(20)));
+        assert_eq!(pool.address_priority(&addr_ws), 980);
 
-        pool.note_dial_outcome(&addr_ws, false, None);
+        pool.note(ws, false, None);
         assert!(pool.address_priority(&addr_ws) > 0);
-        pool.note_dial_outcome(&addr_ws, false, None);
+        pool.note(ws, false, None);
         assert_eq!(pool.address_priority(&addr_ws), -10_000);
 
-        pool.note_dial_outcome(&addr_ws, true, Some(Duration::from_millis(15)));
-        assert!(pool.address_priority(&addr_ws) > 1000);
+        pool.note(ws, true, Some(Duration::from_millis(15)));
+        assert!(pool.address_priority(&addr_ws) > 900);
     }
 }

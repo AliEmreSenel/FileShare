@@ -42,10 +42,14 @@ for direct in true false; do
 [transports]
 tcp = false
 quic = $direct
+ice = false
 webrtc = false
 relay = true
 [discovery]
 lan = false
+mainline = false
+kad = false
+nostr = false
 bluetooth = false
 rendezvous = true
 rendezvous_servers = ["ws://10.9.0.1/v2/ws"]
@@ -60,8 +64,8 @@ T
   sleep 1; e=$(sent eth0); w=$(sent wlan0); start=$(date +%s%N)
   ID=$(fsh a --json send --no-wait --to "$BID" "$S/file.bin" | grep -oE '[0-9a-f]{32}')
   for _ in $(seq 1 120); do
-    st=$(fsh a --json show "$ID" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["status"],*[p["transport"]+":"+p.get("via","?") for p in d["paths"]])')
-    case "$st" in Completed*) break;; esac; sleep 0.5
+    st=$(fsh a --json show "$ID" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["status"]["state"],*[p["transport"]+":"+p.get("via","?") for p in d["paths"]])')
+    case "$st" in completed*) break;; esac; sleep 0.5
   done
   took=$(( ($(date +%s%N) - start) / 1000000 )); alone=$((SIZE_MB * 8000 / 10))
   e=$(( ($(sent eth0) - e) / 1000 )); w=$(( ($(sent wlan0) - w) / 1000 ))

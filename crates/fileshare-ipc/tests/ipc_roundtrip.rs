@@ -1,9 +1,10 @@
 use async_trait::async_trait;
 use fileshare_core::{
+    cdc::How,
     discovery::{Discovery, DiscoverySet, MemDiscovery, PeerRecord, SignedPeerRecord},
-    engine::{Event, NodeBuilder, NodeConfig},
+    engine::{Event, NodeBuilder, NodeConfig, Ranges, Status},
     id::PeerId,
-    store::Status,
+    store::PeerEntry,
     transport::{Address, MemNetwork},
     Identity,
 };
@@ -19,7 +20,7 @@ use tokio::sync::watch;
 fn test_cfg(dir: &Path, name: &str) -> NodeConfig {
     let mut c = NodeConfig::new(dir.join("state"), dir.join("downloads"));
     c.display_name = Some(name.to_string());
-    c.chunk_size = 4096;
+    c.cut = How::Each(4096);
     c.max_inflight = 16;
     c.request_timeout = Duration::from_millis(1500);
     c.idle_timeout = Duration::from_secs(5);
@@ -29,7 +30,7 @@ fn test_cfg(dir: &Path, name: &str) -> NodeConfig {
     c.reconnect_base = Duration::from_millis(20);
     c.reconnect_max = Duration::from_millis(200);
     c.tick = Duration::from_millis(25);
-    c.flush_every = 8;
+    c.flush_every = 32 << 10;
     c
 }
 
@@ -130,6 +131,39 @@ async fn serve_node(
     (client, shut_tx, srv_handle, endpoint)
 }
 
+/// Whoever opens a link, however they do, knows for sure who it's from. That one
+/// doesn't know who opened it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_says_who_it_is_from() {
+    let (net, disc) = (MemNetwork::new(), MemDiscovery::default());
+    let dir = |_| tempfile::tempdir().unwrap();
+    let dirs = [0; 4].map(dir);
+    let (a, _s, _h, _e) = spawn_node_with_ipc(&net, &disc, "Ann", dirs[0].path()).await;
+    let file = dirs[0].path().join("note");
+    std::fs::write(&file, "note").unwrap();
+    let ann = a.status().await.unwrap().peer_id;
+    for (how, dir) in dirs[1..].iter().enumerate() {
+        let (b, ..) = spawn_node_with_ipc(&net, &disc, "Bob", dir.path()).await;
+        let (link, bob) = (b.qr_mine().await.unwrap(), b.status().await.unwrap());
+        match how {
+            0 => _ = a.qr_import(link.clone()).await.unwrap(),
+            1 => _ = a.code_pair(link.clone()).await.unwrap(),
+            _ => {}
+        }
+        a.send(link, vec![file.clone()], None).await.unwrap();
+        let verified = |all: Vec<PeerEntry>, who| {
+            let it = all.into_iter().find(|p| p.peer == Some(who));
+            it.map(|p| p.verified)
+        };
+        let known = a.peers_list().await.unwrap();
+        assert_eq!(verified(known, bob.peer_id), Some(true), "{how}");
+        while b.transfers_list().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_ne!(verified(b.peers_list().await.unwrap(), ann), Some(true));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_transfer_and_methods_over_ipc() {
     let net = MemNetwork::new();
@@ -173,8 +207,8 @@ async fn full_transfer_and_methods_over_ipc() {
         verified: Some(true),
         auto_accept: Some(false),
         dest_dir: None,
-        preferred_identity: None,
         limits: None,
+        asks: None,
     })
     .await
     .unwrap();
@@ -241,7 +275,7 @@ async fn full_transfer_and_methods_over_ipc() {
     // Pause and resume via IPC.
     b.pause(tid).await.unwrap();
     let paused = b.transfers_get(tid).await.unwrap();
-    assert!(paused.paused_local);
+    assert!(paused.is_paused());
     b.resume(tid).await.unwrap();
 
     // Wait for completion event on B and A over IPC.
@@ -313,7 +347,7 @@ async fn full_transfer_and_methods_over_ipc() {
     })
     .await
     .unwrap();
-    b.reject(tid2, Some("nope".into())).await.unwrap();
+    b.reject(tid2).await.unwrap();
     assert!(matches!(
         b.transfers_get(tid2).await.unwrap().status,
         Status::Rejected { .. }
@@ -464,7 +498,10 @@ async fn transfer_controls_over_ipc() {
     .await
     .unwrap();
 
-    b.transfers_set_priority(id, vec![1], FilePriority::High)
+    a.pause(id).await.unwrap();
+    b.accept(id, None, None).await.unwrap();
+    let one = |file| Ranges::from(file..file + 1);
+    b.transfers_set_priority(id, one(1), FilePriority::High)
         .await
         .unwrap();
     b.transfers_set_limit(id, Some(1_000_000)).await.unwrap();
@@ -476,10 +513,10 @@ async fn transfer_controls_over_ipc() {
     assert!(t.allow_metered);
     // Only the receiver orders files; the sender is told why not.
     let err = a
-        .transfers_set_priority(id, vec![0], FilePriority::Low)
+        .transfers_set_priority(id, one(0), FilePriority::Low)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("receiving side"), "{err}");
+    assert!(err.to_string().contains("being received"), "{err}");
 
     b.peers_update(PeersUpdateParams {
         peer: a_id,
@@ -487,11 +524,11 @@ async fn transfer_controls_over_ipc() {
         verified: None,
         auto_accept: None,
         dest_dir: None,
-        preferred_identity: None,
         limits: Some(RateLimits {
             upload: Some(64_000),
             download: None,
         }),
+        asks: None,
     })
     .await
     .unwrap();
@@ -504,7 +541,16 @@ async fn transfer_controls_over_ipc() {
         .unwrap();
     assert_eq!(entry.limits.upload, Some(64_000));
 
-    b.accept(id, None, None).await.unwrap();
+    // All there is to see of its files.
+    let files = b.transfers_files(id, 1, 10).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "files/two.bin");
+    let top = b.transfers_browse(id, String::new(), 0, 10).await.unwrap();
+    assert_eq!((top.len(), top[0].files), (1, 2));
+    let within = b.transfers_browse(id, "files".into(), 0, 1).await.unwrap();
+    assert_eq!((within.len(), &within[0].name[..]), (1, "one.bin"));
+
+    a.resume(id).await.unwrap();
     for _ in 0..500 {
         if b.transfers_get(id).await.unwrap().status == Status::Completed {
             break;
@@ -554,7 +600,7 @@ async fn the_app_reconnects_when_the_daemon_restarts() {
         .unwrap()
         .unwrap();
 
-    let (second, _shut2, _srv2, _) =
+    let (second, shut2, srv2, _) =
         serve_node(&net, &disc, "Second", &dir.path().join("b"), endpoint).await;
     tokio::time::timeout(Duration::from_secs(10), up.wait_for(|u| *u))
         .await
@@ -564,7 +610,9 @@ async fn the_app_reconnects_when_the_daemon_restarts() {
 
     // Events from the new daemon reach the old subscription.
     let stranger = Identity::generate().peer_id();
-    second.peers_block(stranger, true).await.unwrap();
+    let trusts = serde_json::json!({ "peer": stranger, "verified": true });
+    let trusts = serde_json::from_value(trusts).unwrap();
+    second.peers_update(trusts).await.unwrap();
     let ev = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(Event::PeerUpdated { peer }) = events.recv().await {
@@ -579,4 +627,12 @@ async fn the_app_reconnects_when_the_daemon_restarts() {
         second.connection_state().is_none(),
         "plain clients don't reconnect"
     );
+
+    // For them it's the end.
+    let mut events = second.subscribe().await.unwrap();
+    shut2.send(true).unwrap();
+    srv2.await.unwrap();
+    let end = async { while events.recv().await.is_ok() {} };
+    let end = tokio::time::timeout(Duration::from_secs(2), end).await;
+    assert!(end.is_ok(), "they wait for more");
 }

@@ -1,9 +1,10 @@
 //! Finding FileShare devices nearby over Bluetooth LE.
 //!
 //! Each device advertises FileShare's service and serves its signed peer
-//! record from one readable characteristic. A device that sees the service
-//! connects, reads the record, checks its signature and lists the peer as
-//! nearby; files then go over the LAN or a relay as usual, and over
+//! record from one readable characteristic, encrypted for its contacts unless
+//! it's discoverable ([`fileshare_core::hidden`]). A device that sees the
+//! service connects, reads the record, checks its signature and lists the peer
+//! as nearby; files then go over the LAN or a relay as usual, and over
 //! Bluetooth itself ([`crate::link`]). Records are signed by the device key,
 //! so Bluetooth can hide devices but never forge them. The record is trimmed
 //! to fit one attribute (512 bytes), keeping the addresses most likely to
@@ -11,13 +12,16 @@
 
 use crate::link;
 use async_trait::async_trait;
+#[cfg(kani)]
+use fileshare_core::engine::small::HashMap;
 use fileshare_core::{
     discovery::{Discovery, PeerRecord, SignedPeerRecord},
-    store::now_secs,
+    hidden::{Circle, Said},
     Identity, PeerId, Result,
 };
+#[cfg(not(kani))]
+use std::collections::HashMap;
 use std::{
-    collections::HashMap,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
@@ -25,7 +29,7 @@ use tokio::sync::watch;
 
 /// FileShare's GATT service, advertised by every device that can be found.
 pub const SERVICE_UUID: &str = "625bd8b3-5bcd-4551-8eae-e6c071fe214b";
-/// Its one characteristic: the device's signed peer record (postcard).
+/// Its one characteristic: the device's signed peer record ([`Said`], postcard).
 pub const RECORD_UUID: &str = "625bd8b4-5bcd-4551-8eae-e6c071fe214b";
 /// An attribute value can't be longer.
 pub const MAX_VALUE: usize = 512;
@@ -35,28 +39,62 @@ const NEARBY_FOR: Duration = Duration::from_secs(150);
 const REREAD_AFTER: Duration = Duration::from_secs(60);
 /// After a read that didn't work. Longer than one may take.
 const RETRY_AFTER: Duration = Duration::from_secs(20);
-const MAX_SEEN: usize = 256;
+const MAX_SEEN: usize = if cfg!(kani) { 2 } else { 256 };
 
 /// What the platform code and the discovery backend share.
 #[derive(Default)]
 pub struct Shared {
     served: RwLock<Option<Vec<u8>>>,
-    seen: Mutex<HashMap<PeerId, Seen>>,
+    near: Mutex<Near>,
     /// When each Bluetooth address is next due a read.
     due: Mutex<HashMap<String, Instant>>,
+    circle: Arc<Circle>,
     pub(crate) links: link::Links,
 }
 
+/// Who is nearby.
+#[derive(Default)]
+struct Near(HashMap<PeerId, Seen>);
+
 struct Seen {
     record: SignedPeerRecord,
+    /// The record's number.
+    seq: u64,
     at: Instant,
     /// The Bluetooth address it was read from.
     address: String,
 }
 
 impl Seen {
-    fn is_nearby(&self) -> bool {
-        self.at.elapsed() < NEARBY_FOR
+    fn is_nearby(&self, now: Instant) -> bool {
+        now.duration_since(self.at) < NEARBY_FOR
+    }
+}
+
+impl Near {
+    fn all(&self, now: Instant) -> impl Iterator<Item = (&PeerId, &Seen)> {
+        self.0.iter().filter(move |(_, s)| s.is_nearby(now))
+    }
+
+    fn get(&self, peer: &PeerId, now: Instant) -> Option<&Seen> {
+        self.0.get(peer).filter(|s| s.is_nearby(now))
+    }
+
+    /// `peer` was just `seen`, unless there are too many.
+    fn add(&mut self, peer: PeerId, mut seen: Seen) -> bool {
+        let now = seen.at;
+        self.0.retain(|_, s| s.is_nearby(now));
+        let known = self.0.remove(&peer);
+        if known.is_none() && self.0.len() >= MAX_SEEN {
+            return false;
+        }
+        // An older record than the one we have (from another address, say)
+        // still says the device is here.
+        if let Some(newer) = known.filter(|old| old.seq > seen.seq) {
+            (seen.record, seen.seq) = (newer.record, newer.seq);
+        }
+        self.0.insert(peer, seen);
+        true
     }
 }
 
@@ -91,54 +129,42 @@ impl Shared {
     /// A value read from the device at `address`. Returns the peer when it
     /// was a valid record.
     pub fn found(&self, address: &str, value: &[u8]) -> Option<PeerId> {
-        let signed: SignedPeerRecord = postcard::from_bytes(value).ok()?;
-        let record = signed.verify(now_secs()).ok()?;
-        self.due
-            .lock()
-            .unwrap()
-            .insert(address.to_string(), Instant::now() + REREAD_AFTER);
-        let mut seen = self.seen.lock().unwrap();
-        seen.retain(|_, s| s.is_nearby());
-        if seen.len() >= MAX_SEEN && !seen.contains_key(&record.peer) {
-            return None;
+        let said: Said = postcard::from_bytes(value).ok()?;
+        let heard = self.circle.hear(said.clone());
+        // Someone who can't be told may be by the next time.
+        if heard.is_some() || matches!(said, Said::Sealed(_)) {
+            let next = Instant::now() + REREAD_AFTER;
+            self.due.lock().unwrap().insert(address.to_string(), next);
         }
-        // An older record than the one we have (from another address, say)
-        // still says the device is here.
-        let newest = match seen.remove(&record.peer) {
-            Some(old) if (old.record.verify(now_secs())).is_ok_and(|o| o.seq > record.seq) => {
-                old.record
-            }
-            _ => signed,
+        let (signed, record) = heard?;
+        let seen = Seen {
+            record: signed,
+            seq: record.seq,
+            at: Instant::now(),
+            address: address.to_string(),
         };
-        seen.insert(
-            record.peer,
-            Seen {
-                record: newest,
-                at: Instant::now(),
-                address: address.to_string(),
-            },
-        );
-        Some(record.peer)
+        let added = self.near.lock().unwrap().add(record.peer, seen);
+        added.then_some(record.peer)
     }
 
     fn nearby(&self) -> Vec<SignedPeerRecord> {
-        let seen = self.seen.lock().unwrap();
-        let nearby = seen.values().filter(|s| s.is_nearby());
-        nearby.map(|s| s.record.clone()).collect()
+        let near = self.near.lock().unwrap();
+        near.all(Instant::now())
+            .map(|(_, s)| s.record.clone())
+            .collect()
     }
 
     /// The Bluetooth address of a FileShare device nearby.
     pub(crate) fn address_of(&self, peer: &PeerId) -> Option<String> {
-        let seen = self.seen.lock().unwrap();
-        let s = seen.get(peer).filter(|s| s.is_nearby())?;
-        Some(s.address.clone())
+        let near = self.near.lock().unwrap();
+        Some(near.get(peer, Instant::now())?.address.clone())
     }
 
     /// The FileShare device at a Bluetooth address, if one is nearby.
     fn peer_at(&self, address: &str) -> Option<PeerId> {
-        let seen = self.seen.lock().unwrap();
-        let mut nearby = seen.iter().filter(|(_, s)| s.is_nearby());
-        nearby.find(|(_, s)| s.address == address).map(|(p, _)| *p)
+        let near = self.near.lock().unwrap();
+        let mut all = near.all(Instant::now());
+        all.find(|(_, s)| s.address == address).map(|(p, _)| *p)
     }
 }
 
@@ -179,10 +205,13 @@ pub struct BleDiscovery {
 }
 
 impl BleDiscovery {
-    pub fn new(identity: Identity, beacon: Arc<dyn Beacon>) -> Arc<Self> {
+    pub fn new(identity: Identity, beacon: Arc<dyn Beacon>, circle: Arc<Circle>) -> Arc<Self> {
         Arc::new(Self {
             identity,
-            shared: Arc::default(),
+            shared: Arc::new(Shared {
+                circle,
+                ..Default::default()
+            }),
             beacon,
             state: Mutex::new((false, None)),
             published: Mutex::default(),
@@ -199,7 +228,7 @@ impl BleDiscovery {
         let mut published = self.published.lock().unwrap();
         published.1 = self.shared.links.psm();
         if let (Some(record), psm) = &*published {
-            let value = trimmed(record, &self.identity, *psm)?;
+            let value = trimmed(record, &self.identity, *psm, &self.shared.circle)?;
             *self.shared.served.write().unwrap() = Some(value);
         }
         Ok(())
@@ -279,8 +308,13 @@ impl BleDiscovery {
 }
 
 /// `record`, signed again with as much of it as fits one attribute, and with
-/// where links are taken over Bluetooth itself (`psm`).
-pub fn trimmed(record: &PeerRecord, identity: &Identity, psm: Option<u16>) -> Result<Vec<u8>> {
+/// where links are taken over Bluetooth itself (`psm`), as it's said now.
+pub fn trimmed(
+    record: &PeerRecord,
+    identity: &Identity,
+    psm: Option<u16>,
+    circle: &Circle,
+) -> Result<Vec<u8>> {
     let mut addresses = record.addresses.clone();
     // Means the reader itself, over there.
     addresses.retain(|a| !a.rest().starts_with("127.") && !a.rest().starts_with("[::1]"));
@@ -296,7 +330,7 @@ pub fn trimmed(record: &PeerRecord, identity: &Identity, psm: Option<u16>) -> Re
         ..record.clone()
     };
     trimmed.sign_fitting(identity, |signed| {
-        let value = postcard::to_stdvec(signed)?;
+        let value = postcard::to_stdvec(&circle.say(signed, &record.peer)?)?;
         let fits = Some(value).filter(|v| v.len() <= MAX_VALUE);
         fits.ok_or_else(|| fileshare_core::Error::malformed("too long for an attribute"))
     })
@@ -313,20 +347,16 @@ impl Discovery for BleDiscovery {
     }
 
     async fn publish(&self, record: &SignedPeerRecord) -> Result<()> {
-        let record = record.verify(now_secs())?;
+        let record = record.verify(0)?;
         self.published.lock().unwrap().0 = Some(record);
         self.serve()
     }
 
     async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
-        Ok(self
-            .shared
-            .seen
-            .lock()
-            .unwrap()
-            .get(peer)
-            .map(|s| vec![s.record.clone()])
-            .unwrap_or_default())
+        self.shared.circle.seek(*peer);
+        let near = self.shared.near.lock().unwrap();
+        let here = near.get(peer, Instant::now());
+        Ok(here.map(|s| s.record.clone()).into_iter().collect())
     }
 
     async fn nearby(&self) -> Result<Vec<SignedPeerRecord>> {
@@ -337,7 +367,7 @@ impl Discovery for BleDiscovery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileshare_core::transport::Address;
+    use fileshare_core::{store::now_secs, transport::Address};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
     fn record(id: &Identity, addresses: usize) -> PeerRecord {
@@ -360,10 +390,14 @@ mod tests {
     #[test]
     fn a_trimmed_record_fits_and_keeps_relays_first() {
         let id = Identity::generate();
-        let value = trimmed(&record(&id, 40), &id, None).unwrap();
-        assert!(value.len() <= MAX_VALUE, "{}", value.len());
-        let back: SignedPeerRecord = postcard::from_bytes(&value).unwrap();
-        let r = back.verify(now_secs()).unwrap();
+        let circle = Circle::default();
+        circle.seek(id.peer_id());
+        let read = |psm| {
+            let value = trimmed(&record(&id, 40), &id, psm, &circle).unwrap();
+            assert!(value.len() <= MAX_VALUE, "{}", value.len());
+            circle.hear(postcard::from_bytes(&value).unwrap())
+        };
+        let (_, r) = read(None).unwrap();
         assert_eq!(r.peer, id.peer_id());
         assert!(r.addresses[0].as_str().starts_with("relay+wss://"));
         assert!(r.addresses[1].as_str().starts_with("tcp://"));
@@ -371,10 +405,7 @@ mod tests {
         assert!(r.handle.is_none());
         assert_eq!(r.name.as_ref().unwrap().chars().count(), 40);
         // Where links are taken comes before all of them.
-        let value = trimmed(&record(&id, 40), &id, Some(0x80)).unwrap();
-        assert!(value.len() <= MAX_VALUE, "{}", value.len());
-        let back: SignedPeerRecord = postcard::from_bytes(&value).unwrap();
-        let r = back.verify(now_secs()).unwrap();
+        let (_, r) = read(Some(0x80)).unwrap();
         assert_eq!(r.addresses[0], link::address(&r.peer, 0x80).unwrap());
         assert!(r.addresses[1].as_str().starts_with("relay+wss://"));
     }
@@ -383,7 +414,9 @@ mod tests {
     fn found_records_are_verified_and_listed() {
         let shared = Shared::default();
         let id = Identity::generate();
-        let value = trimmed(&record(&id, 2), &id, None).unwrap();
+        let value = trimmed(&record(&id, 2), &id, None, &Circle::default()).unwrap();
+        assert_eq!(shared.found("AA", &value), None, "a stranger who hides");
+        shared.circle.seek(id.peer_id());
         assert_eq!(shared.found("AA", &value), Some(id.peer_id()));
         assert_eq!(shared.peer_at("AA"), Some(id.peer_id()));
         assert_eq!(shared.peer_at("BB"), None);
@@ -402,6 +435,30 @@ mod tests {
         assert_eq!(shared.nearby().len(), 1);
     }
 
+    /// Whoever looks for it would take that for an answer, and wait less for others.
+    #[tokio::test]
+    async fn who_left_is_not_found() {
+        let id = Identity::generate();
+        let ble = BleDiscovery::new(id.clone(), Arc::new(Off), Arc::default());
+        ble.shared.circle.seek(id.peer_id());
+        let value = trimmed(&record(&id, 2), &id, None, &Circle::default()).unwrap();
+        ble.shared.found("AA", &value);
+        assert_eq!(ble.lookup(&id.peer_id()).await.unwrap().len(), 1);
+        for seen in ble.shared.near.lock().unwrap().0.values_mut() {
+            seen.at -= NEARBY_FOR;
+        }
+        assert!(ble.nearby().await.unwrap().is_empty());
+        assert!(ble.lookup(&id.peer_id()).await.unwrap().is_empty());
+    }
+
+    struct Off;
+    #[async_trait]
+    impl Beacon for Off {
+        async fn start(&self, _: Arc<Shared>) -> std::io::Result<Box<dyn Running>> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
     #[test]
     fn a_device_is_read_once_a_minute() {
         let shared = Shared::default();
@@ -410,7 +467,8 @@ mod tests {
         assert!(shared.should_read("BB"));
         // Sooner when it didn't work.
         let id = Identity::generate();
-        shared.found("AA", &trimmed(&record(&id, 2), &id, None).unwrap());
+        let value = trimmed(&record(&id, 2), &id, None, &Circle::default());
+        shared.found("AA", &value.unwrap());
         {
             let due = shared.due.lock().unwrap();
             assert!(due["AA"] > due["BB"] + Duration::from_secs(30));
@@ -449,7 +507,7 @@ mod tests {
             }
         }
         let fake = Arc::new(Fake::default());
-        let ble = BleDiscovery::new(Identity::generate(), fake.clone());
+        let ble = BleDiscovery::new(Identity::generate(), fake.clone(), Arc::default());
         let on = Arc::new(AtomicBool::new(true));
         let (shut, shut_rx) = watch::channel(false);
         let enabled = on.clone();
@@ -470,5 +528,68 @@ mod tests {
         assert_eq!(ble.state(), (false, None));
         shut.send(true).unwrap();
         task.await.unwrap();
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use std::cmp::PartialEq as Same;
+
+    fn same(a: &PeerId, b: &PeerId) -> bool {
+        a.0[0] == b.0[0]
+    }
+
+    fn any_peer() -> PeerId {
+        PeerId([kani::any_where(|p| *p < 3); 32])
+    }
+
+    fn any_seen() -> Seen {
+        let secs: u32 = kani::any();
+        Seen {
+            record: SignedPeerRecord {
+                bytes: Vec::new(),
+                sig: Vec::new(),
+            },
+            seq: kani::any(),
+            at: unsafe { std::mem::transmute([u64::from(secs), 0]) },
+            address: String::new(),
+        }
+    }
+
+    /// Whoever is read is there, unless there are too many already: of those nobody has to go for
+    /// that. What it said last counts, whenever that's read.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(<PeerId as Same>::eq, same)]
+    fn who_was_read_is_near() {
+        let one = || kani::any::<bool>().then(|| (any_peer(), any_seen()));
+        let (a, b) = (one(), one());
+        if let (Some((a, _)), Some((b, _))) = (&a, &b) {
+            kani::assume(a != b);
+        }
+        let mut near = Near(HashMap::of([a, b, None]));
+        // One of all there are.
+        let (peer, seen, who) = (any_peer(), any_seen(), any_peer());
+        let (now, seq) = (seen.at, seen.seq);
+        let known = |near: &Near| near.get(&who, now).map(|s| (s.at, s.seq));
+        let was = known(&near);
+        // The clock doesn't go back.
+        kani::assume(was.is_none_or(|(at, _)| at <= now));
+        let added = near.add(peer, seen);
+        let is = known(&near);
+        let count = near.0.len();
+        assert!(count <= MAX_SEEN && near.0.contains_key(&who) == is.is_some());
+        if who != peer {
+            assert!(is == was);
+        } else if added {
+            let newest = was.map_or(seq, |(_, old)| seq.max(old));
+            assert!(is == Some((now, newest)));
+            kani::cover!(newest > seq, "it's from before");
+            kani::cover!(was.is_none() && count == 2);
+        } else {
+            assert!(was.is_none() && is.is_none() && count == MAX_SEEN);
+            kani::cover!(true, "there are too many");
+        }
     }
 }

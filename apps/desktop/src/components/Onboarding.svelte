@@ -1,10 +1,13 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
-  import { api, askToNotify, baseName, canNotify, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
-  import { onboardingSteps, serverState, type ServerState, type Step } from '../lib/onboarding';
-  import type { GuiStatus, RelayInfo } from '../lib/types';
+  import { api, askToNotify, baseName, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
+  import { steady } from '../lib/page';
+  import Toggle from './Toggle.svelte';
+  import { serverState, type ServerState, type Step } from '../lib/onboarding';
+  import { PASS_ON_MEANS, passesOn, passOn } from '../lib/relay';
+  import type { AppConfig, GuiStatus, RelayInfo } from '../lib/types';
 
   export let status: GuiStatus | null;
   export let onStatusChanged: () => Promise<void>;
@@ -12,20 +15,20 @@
   /** Setup is over; `add` opens the Add sheet on the given page. */
   export let onFinish: (add: 'mycode' | 'enter' | 'nearby' | null) => void;
 
-  let steps: Step[] = [];
-  let index = 0;
+  export let steps: Step[];
+  export let index = 0;
   $: step = steps[index];
 
-  onMount(async () => {
-    const notifications = !(await canNotify().catch(() => true));
-    steps = onboardingSteps({
-      web: isWeb,
-      mobile: isMobile,
-      notifications,
-    });
-  });
+  let box: HTMLElement;
+  // What was pressed is gone with its step: say what the next one is.
+  const hold = () => {
+    if (box && !box.contains(document.activeElement)) box.querySelector<HTMLElement>('h1')?.focus();
+  };
+  $: void (step, tick().then(hold));
 
-  function next() {
+  /** On from `from`, unless that's over already. */
+  function next(from = step) {
+    if (from !== step) return;
     if (index < steps.length - 1) index += 1;
     else onFinish(null);
   }
@@ -34,6 +37,7 @@
   let name = status?.name ?? '';
   let saving = false;
   async function saveName() {
+    const from = step;
     const n = name.trim();
     if (n && n !== (status?.name ?? '')) {
       saving = true;
@@ -47,7 +51,7 @@
         saving = false;
       }
     }
-    next();
+    next(from);
   }
 
   async function changeDownloads() {
@@ -58,6 +62,22 @@
       await onStatusChanged();
     } catch (e) {
       onNotify('error', `Could not change the folder: ${String(e)}`);
+    }
+  }
+
+  // What this computer does while the app is closed.
+  let cfg: AppConfig | null = null;
+  let atLogin: boolean | null = null;
+  onMount(() => {
+    if (!steps.includes('computer')) return;
+    api.getConfig().then((is) => (cfg = is), () => {});
+    api.startAtLogin().then((is) => (atLogin = is), () => {});
+  });
+  async function change(how: () => Promise<unknown>) {
+    try {
+      await how();
+    } catch (e) {
+      onNotify('error', String(e));
     }
   }
 
@@ -75,29 +95,26 @@
       .then((r) => r.relays)
       .catch(() => relays);
   }
-  $: if (step === 'connection' && !poll) {
+  /** Until the step is left: it may only come later. */
+  function look(on: boolean) {
+    if (poll) clearInterval(poll);
+    poll = null;
+    if (!on) return;
     checkStart = Date.now();
     void check();
     poll = setInterval(check, 1500);
-  } else if (step !== 'connection' && poll) {
-    clearInterval(poll);
-    poll = null;
   }
-  $: if (poll && server !== 'checking') {
-    clearInterval(poll);
-    poll = null;
-  }
-  onDestroy(() => {
-    if (poll) clearInterval(poll);
-  });
+  $: look(step === 'connection');
+  onDestroy(() => look(false));
 
   async function allowNotifications() {
+    const from = step;
     await askToNotify().catch(() => {});
-    next();
+    next(from);
   }
 </script>
 
-<div class="onboarding" role="dialog" aria-modal="true" aria-label="Set up FileShare">
+<div class="onboarding" role="dialog" aria-modal="true" aria-label="Set up FileShare" bind:this={box} use:steady>
   <header data-tauri-drag-region>
     {#if index > 0}
       <button type="button" class="icon-btn" aria-label="Back" onclick={() => (index -= 1)}>
@@ -115,7 +132,7 @@
   <div class="body">
     {#if step === 'welcome'}
       <div class="hero"><Icon name="send" size={34} /></div>
-      <h1>Welcome to FileShare</h1>
+      <h1 tabindex="-1">Welcome to FileShare</h1>
       <p class="lead">Send files of any size straight to people and to your own devices.</p>
       <form
         class="stack"
@@ -135,7 +152,7 @@
       </form>
     {:else if step === 'files'}
       <div class="hero"><Icon name="folder" size={34} /></div>
-      <h1>Where files go</h1>
+      <h1 tabindex="-1">Where files go</h1>
       <p class="lead">Files you accept are saved here. You can choose another folder for each transfer.</p>
       <div class="group">
         <button type="button" class="cell" onclick={changeDownloads}>
@@ -147,10 +164,31 @@
           <span class="btn plain">Change</span>
         </button>
       </div>
-      <button type="button" class="btn primary block" onclick={next}>Continue</button>
+      <button type="button" class="btn primary block" onclick={() => next()}>Continue</button>
+    {:else if step === 'computer'}
+      <div class="hero"><Icon name="plug" size={34} /></div>
+      <h1 tabindex="-1">In the background</h1>
+      <p class="lead">What this computer may do while you aren't looking at FileShare. You can change it in Settings.</p>
+      <div class="group">
+        {#if atLogin !== null}
+          <Toggle title="Start at login" on={atLogin} onSet={(on) => change(async () => (atLogin = await api.startAtLogin(on)))}>
+            So that files arrive without opening FileShare first.
+          </Toggle>
+        {/if}
+        {#if cfg?.relay}
+          <Toggle
+            title="Pass on other people's transfers"
+            on={passesOn(cfg) !== ''}
+            onSet={(on) => change(async () => (cfg = await passOn(cfg!, on ? 'open' : '')))}
+          >
+            {PASS_ON_MEANS}
+          </Toggle>
+        {/if}
+      </div>
+      <button type="button" class="btn primary block" onclick={() => next()}>{steps.length > 1 ? 'Continue' : 'Done'}</button>
     {:else if step === 'connection'}
       <div class="hero"><Icon name="wifi" size={34} /></div>
-      <h1>Checking your connection</h1>
+      <h1 tabindex="-1">Checking your connection</h1>
       <p class="lead">FileShare connects straight to the other device when it can, and through a server when it can't.</p>
       <div class="group">
         <div class="cell">
@@ -176,7 +214,7 @@
           </span>
           <span class="cell-main">
             <span class="cell-title">Local network</span>
-            <span class="cell-sub">{lan ? 'Finds devices with FileShare on this network.' : 'Off. Turn it on in Settings → Advanced.'}</span>
+            <span class="cell-sub">{lan ? 'Finds devices with FileShare on this network.' : 'Off. Turn it on in Settings, under Modules.'}</span>
           </span>
         </div>
         {#if !isMobile && status}
@@ -195,18 +233,18 @@
           </div>
         {/if}
       </div>
-      <button type="button" class="btn primary block" onclick={next}>
+      <button type="button" class="btn primary block" onclick={() => next()}>
         {server === 'checking' ? 'Continue without waiting' : 'Continue'}
       </button>
     {:else if step === 'notifications'}
       <div class="hero"><Icon name="inbox" size={34} /></div>
-      <h1>Know when files arrive</h1>
-      <p class="lead">FileShare can tell you when someone wants to send you files, and you can accept or decline right from the notification.</p>
+      <h1 tabindex="-1">Know when files arrive</h1>
+      <p class="lead">FileShare can tell you when someone wants to send you files{isWeb ? '' : ', and you can accept or decline right from the notification'}.</p>
       <button type="button" class="btn primary block" onclick={allowNotifications}>Allow notifications</button>
-      <button type="button" class="btn plain block" onclick={next}>Not now</button>
+      <button type="button" class="btn plain block" onclick={() => next()}>Not now</button>
     {:else if step === 'people'}
       <div class="hero"><Icon name="plus" size={34} /></div>
-      <h1>Add your first person</h1>
+      <h1 tabindex="-1">Add your first person</h1>
       <p class="lead">Add someone once and they stay in your list. You can also add your own devices.</p>
       <div class="group">
         <button type="button" class="cell" onclick={() => onFinish('mycode')}>
@@ -314,6 +352,7 @@
   }
 
   h1 {
+    outline: none;
     text-align: center;
     font-size: 32px;
     font-weight: 750;

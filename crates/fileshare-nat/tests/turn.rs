@@ -28,7 +28,7 @@ async fn turn_requires_credentials_enforces_quotas_and_relays_permitted_datagram
     let mut config = TurnConfig::new("fileshare.test", credentials, addr.ip());
     config.allow_private_peers = true;
     config.limits.allocations_per_user = 1;
-    config.limits.max_lifetime = 2;
+    config.limits.max_lifetime = 4;
     let task = tokio::spawn(turn::serve(socket, config));
 
     let a = QuicTransport::bind(bind).unwrap();
@@ -89,11 +89,8 @@ async fn turn_requires_credentials_enforces_quotas_and_relays_permitted_datagram
     assert_eq!(origin, allocation.address());
     assert_eq!(&buffer[..len], b"outbound");
 
-    sleep(Duration::from_millis(2200)).await;
-    assert!(
-        allocation.is_available(),
-        "two-second lease should have renewed"
-    );
+    sleep(Duration::from_millis(4400)).await;
+    assert!(allocation.is_available(), "it should have been renewed");
     peer.send_to(b"inbound", allocation.address())
         .await
         .unwrap();
@@ -252,4 +249,27 @@ async fn control_exchange<'a>(
         .unwrap()
         .unwrap();
     fileshare_nat::stun::codec::Message::parse(&bytes[..len]).unwrap()
+}
+
+/// While a computer sleeps, its clock stands still and the server's doesn't. What it had there isn't
+/// used after that.
+#[tokio::test]
+async fn an_address_is_gone_after_a_long_sleep() {
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let socket = Arc::new(NativeSocket::bind(any).unwrap());
+    let addr = socket.local_addr().unwrap();
+    let credentials = Credentials {
+        users: [("valid".into(), "test-password".into())].into(),
+        ..Credentials::default()
+    };
+    let mut config = TurnConfig::new("fileshare.test", credentials, addr.ip());
+    config.limits.max_lifetime = 2;
+    let _server = tokio::spawn(turn::serve(socket, config));
+    let quic = QuicTransport::bind(any).unwrap();
+    let endpoint = TurnEndpoint::new(addr, "valid", "test-password");
+    let allocation = TurnClient::allocate(&quic, endpoint).await.unwrap();
+    assert!(allocation.is_available());
+    tokio::time::pause();
+    std::thread::sleep(Duration::from_millis(2100));
+    assert!(!allocation.is_available());
 }

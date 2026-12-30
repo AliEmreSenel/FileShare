@@ -49,12 +49,6 @@ impl SimUdpSocket {
         }))
     }
 
-    /// Control what `may_fragment()` reports to Quinn.
-    pub fn with_may_fragment(mut self, may_fragment: bool) -> Self {
-        self.may_fragment = may_fragment;
-        self
-    }
-
     pub fn net(&self) -> &SimNet {
         &self.net
     }

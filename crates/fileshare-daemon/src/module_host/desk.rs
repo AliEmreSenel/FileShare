@@ -1,7 +1,8 @@
 //! What a module asks FileShare for ([`Open`]), and whether it gets it.
 
-use super::{change::MADE, files::Allowed, helper, wasm::may_reach, Modules};
+use super::{files::Allowed, helper, wasm::may_reach, Modules};
 use crate::module::BackendSlot;
+use fileshare_core::{engine::change::MADE, interface::first_of};
 use fileshare_ipc::{
     module::{
         doors, read_line, serve_fileshare, Manifest, Need, Open, ProgramSays, Stream, BUFFER,
@@ -34,7 +35,7 @@ pub struct Desk {
     /// Its own folder.
     pub data: PathBuf,
     pub modules: Weak<Modules>,
-    pub files: Allowed,
+    pub files: Arc<Allowed>,
     pub backend: BackendSlot,
     /// Who waits for the stream for FileShare's calls.
     pub calls: Mutex<Option<oneshot::Sender<Stream>>>,
@@ -136,8 +137,7 @@ impl Desk {
             Open::Addresses => {
                 let any = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
                 let all = fileshare_core::transport::tcp::expand_unspecified(any);
-                let all = all.iter().map(SocketAddr::ip);
-                let all: Vec<_> = all.filter(|ip| !ip.is_loopback()).collect();
+                let all: Vec<_> = all.iter().map(SocketAddr::ip).collect();
                 let mut line = or_no!(serde_json::to_vec(&all));
                 line.push(b'\n');
                 yes(&mut stream).await.map_err(gone)?;
@@ -211,7 +211,7 @@ impl Desk {
         for path in &mut p.paths {
             // Nothing holds back what's compiled in.
             if self.package.is_some() {
-                *path = self.files.real(path).map_err(|e| {
+                *path = self.files.real(path, false).map_err(|e| {
                     let why = format!("{}: {}: {e}", self.manifest.name, path.display());
                     fileshare_ipc::IpcError::Protocol(why)
                 })?;
@@ -229,14 +229,17 @@ impl Desk {
     }
 
     async fn connect(&self, host: &str, port: u16, segment: Option<u16>) -> io::Result<TcpStream> {
-        let mut last = no(format!("{} may not connect to {host}.", self.manifest.name));
+        let may_not = || no(format!("{} may not connect to {host}.", self.manifest.name));
         if !self.manifest.needs.contains(&Need::Internet) && !stays_here(host) {
-            return Err(last);
+            return Err(may_not());
         }
-        for addr in tokio::net::lookup_host((host, port)).await? {
-            if !may_reach(&self.manifest.needs, addr.ip()) {
-                continue;
-            }
+        let all = tokio::net::lookup_host((host, port)).await?;
+        let may = |a: &SocketAddr| may_reach(&self.manifest.needs, a.ip());
+        let all: Vec<_> = all.filter(may).collect();
+        if all.is_empty() {
+            return Err(may_not());
+        }
+        let one = |addr, _| async move {
             let socket = match addr {
                 SocketAddr::V4(_) => TcpSocket::new_v4()?,
                 SocketAddr::V6(_) => TcpSocket::new_v6()?,
@@ -248,13 +251,9 @@ impl Desk {
             #[cfg(not(unix))]
             let _ = segment;
             let _ = socket.set_nodelay(true);
-            match timeout(CONNECT_WITHIN, socket.connect(addr)).await {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(e)) => last = e,
-                Err(_) => last = io::ErrorKind::TimedOut.into(),
-            }
-        }
-        Err(last)
+            timeout(CONNECT_WITHIN, socket.connect(addr)).await?
+        };
+        first_of(all, one).await
     }
 
     #[cfg(unix)]
@@ -262,6 +261,12 @@ impl Desk {
         let name = &self.manifest.name;
         let service = self.manifest.service.as_ref();
         let service = service.ok_or_else(|| no(format!("{name} has no service.")))?;
+        if !service.is_its_own() {
+            return Err(no(format!(
+                "{name} may not use {}.",
+                service.socket.display()
+            )));
+        }
         let there = tokio::net::UnixStream::connect(&service.socket).await;
         there.map_err(|e| match e.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
@@ -471,7 +476,7 @@ mod tests {
                 package: None,
                 data: PathBuf::new(),
                 modules: Weak::new(),
-                files: Allowed::default(),
+                files: Arc::default(),
                 backend: BackendSlot::default(),
                 calls: Mutex::new(None),
                 runtime: tokio::runtime::Handle::current(),

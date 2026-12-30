@@ -1,4 +1,5 @@
-//! What a device says of itself, on every way there is to another one.
+//! What a device says of itself, on every way there is to another one that knows
+//! it.
 #![cfg(all(
     feature = "lan",
     feature = "mainline",
@@ -8,11 +9,13 @@
 
 use fileshare_core::{
     discovery::{PeerRecord, SignedPeerRecord},
+    hidden::{weeks, Circle, Disguise},
     store::now_secs,
     transport::Address,
     Error, Identity, Result,
 };
 use fileshare_discovery::{ipns, lan, mainline, nostr};
+use std::sync::Arc;
 
 type To = Box<dyn Fn(&SignedPeerRecord) -> Result<Vec<u8>>>;
 type From = Box<dyn Fn(&[u8]) -> Result<SignedPeerRecord>>;
@@ -20,30 +23,39 @@ type From = Box<dyn Fn(&[u8]) -> Result<SignedPeerRecord>>;
 fn ways(id: &Identity, now: u64) -> Vec<(&'static str, To, From)> {
     let me = id.peer_id();
     let signer = || id.clone();
-    let (torrent, ipfs, nostr) = (signer(), signer(), signer());
+    let (torrent, ipfs) = (signer(), signer());
+    let hidden = Arc::new(Disguise::new(id, weeks(now).next().unwrap()).unwrap());
+    let (ipfs_as, by_ipfs) = (hidden.clone(), hidden.clone());
+    let (nostr_as, by_nostr) = (hidden.clone(), hidden);
+    let circle = Arc::new(Circle::default());
+    circle.seek(me);
+    let (beacon, heard) = (circle.clone(), circle.clone());
+    let (mdns, read) = (circle.clone(), circle);
     vec![
         (
             "beacon",
-            Box::new(|r| {
-                let record = r.clone();
-                lan::encode_beacon(&lan::LanBeaconMsg::Announce { record })
+            Box::new(move |r| {
+                let said = beacon.say(r, &me)?;
+                lan::encode_beacon(&lan::LanBeaconMsg::Announce(said))
             }),
-            Box::new(move |b| match lan::decode_beacon(b, now)? {
+            Box::new(move |b| match lan::decode_beacon(b, &heard, &me)? {
                 lan::DecodedBeacon::Announce { signed, .. } => Ok(signed),
                 _ => Err(Error::malformed("something else")),
             }),
         ),
         (
             "mDNS",
-            Box::new(|r| {
-                let pairs = lan::encode_txt_pairs(r, Some("482913"))?;
+            Box::new(move |r| {
+                let pairs = lan::encode_txt_pairs(&mdns.say(r, &me)?, Some("482913"))?;
                 let lines = pairs.iter().map(|(k, v)| format!("{k}={v}\n"));
                 Ok(lines.collect::<String>().into_bytes())
             }),
             Box::new(move |b| {
                 let text = std::str::from_utf8(b).map_err(|_| Error::malformed("not text"))?;
                 let pairs = text.lines().filter_map(|l| l.split_once('='));
-                lan::decode_txt_pairs(pairs, now).map(|(signed, ..)| signed)
+                let heard = read.hear(lan::decode_txt_pairs(pairs)?.0);
+                let nobody = || Error::malformed("from nobody");
+                heard.map(|(signed, _)| signed).ok_or_else(nobody)
             }),
         ),
         (
@@ -56,18 +68,19 @@ fn ways(id: &Identity, now: u64) -> Vec<(&'static str, To, From)> {
         ),
         (
             "IPFS",
-            Box::new(move |r| ipns::encode(&ipfs, r, &r.verify(now)?)),
-            Box::new(move |b| ipns::decode(b, now, &me)),
+            Box::new(move |r| ipns::encode(&ipfs, &ipfs_as, r, &r.verify(now)?)),
+            Box::new(move |b| ipns::decode(b, now, &me, &by_ipfs.hidden)),
         ),
         (
             "Nostr",
             Box::new(move |r| {
-                let event = nostr::build_peer_event(&nostr, r, 34250, now)?;
+                let event = nostr::build_peer_event(&nostr_as, r, 34250, now)?;
                 Ok(serde_json::to_vec(&event).unwrap())
             }),
             Box::new(move |b| {
                 let event = serde_json::from_slice(b).map_err(|_| Error::malformed("no event"))?;
-                nostr::verify_and_extract_record(&event, Some(&me), 34250, now).map(|(r, _)| r)
+                let from = (&me, &by_nostr.hidden);
+                nostr::verify_and_extract_record(&event, from, 34250, now).map(|(r, _)| r)
             }),
         ),
     ]
@@ -103,6 +116,11 @@ fn every_way_carries_every_record() {
             let record = record(&id, now, direct, longer);
             let whole = record.verify(now).unwrap();
             let sent = to(&record).unwrap_or_else(|e| panic!("{way} {direct} {longer}: {e}"));
+            let id = id.peer_id();
+            let says = |what: &[u8]| sent.windows(what.len()).any(|part| part == what);
+            // That one is encrypted later.
+            let hides = !says(&id.0) && !says(id.to_string().as_bytes());
+            assert!(hides || way == "BitTorrent", "{way}");
             let got = from(&sent).unwrap().verify(now).unwrap();
             assert_eq!((got.peer, got.seq), (whole.peer, whole.seq), "{way}");
             let relay = |a: &Address| a.scheme().starts_with("relay");

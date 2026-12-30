@@ -27,12 +27,13 @@ impl Module for Bluetooth {
             Kind::Transfer,
             "Bluetooth",
             "Files to and from any phone or computer, with its \"Send via Bluetooth\". Finds and connects FileShare devices too.",
-            &[Capability::Send, Capability::Receive, Capability::Retry, Capability::Connect, Capability::Discover],
+            &[Capability::Send, Capability::Receive, Capability::Connect, Capability::Discover],
         )
     }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         let ble = fileshare_bluetooth::beacon();
-        let ble = ble.map(|b| BleDiscovery::new(setup.identity.clone(), b));
+        let new = |b| BleDiscovery::new(setup.identity.clone(), b, setup.circle.clone());
+        let ble = ble.map(new);
         if let Some(ble) = ble.clone() {
             setup.discovery(ble.clone());
             setup.transport(ble.transport());

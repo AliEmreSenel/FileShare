@@ -2,9 +2,9 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
     time::Duration,
 };
@@ -12,7 +12,7 @@ use std::{
 use async_trait::async_trait;
 use fileshare_core::{
     interface::{name_of, route_to, Interface},
-    transport::{Address, Link, LinkInfo, Listener, Transport},
+    transport::{Address, AddressSource, Begun, Link, LinkInfo, Listener, Transport},
     Error, Result,
 };
 use quinn::{
@@ -28,7 +28,7 @@ use rustls::{
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{mpsc, Semaphore},
+    sync::mpsc,
     task::JoinHandle,
     time::timeout,
 };
@@ -36,30 +36,41 @@ use tokio::{
 use crate::{
     candidate::host_candidates,
     datagram::{canonical, DatagramSocket, Hub, NativeSocket, QuinnSocket, SourceHint},
+    ice::RelayState,
     stun::StunClient,
 };
 
 pub const ALPN: &[u8] = b"fileshare/2";
 const DIRECT_NAME: &str = "direct.fileshare.invalid";
 const ICE_NAME: &str = "ice.fileshare.invalid";
+const WINDOW: u32 = 16 << 20;
 const LINK_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PENDING: usize = 64;
 
 #[derive(Clone)]
 pub struct QuicTransport {
     pub(crate) path: Arc<QuicPath>,
+    /// What all ICE transports on this socket have: a TURN server gives it one
+    /// address.
+    pub(crate) relays: Arc<Mutex<Weak<tokio::sync::Mutex<RelayState>>>>,
 }
 
 impl QuicTransport {
-    /// Bind one unconnected UDP socket. An IPv6 wildcard bind is dual-stack.
+    /// Bind one unconnected UDP socket. To all addresses there are if it's
+    /// `0.0.0.0`, also those of IPv6.
     pub fn bind(bind: SocketAddr) -> Result<Self> {
-        Self::from_socket(Arc::new(NativeSocket::bind(bind)?))
+        let all = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), bind.port());
+        let any = bind.ip().is_unspecified();
+        let both = any.then(|| NativeSocket::bind(all).ok()).flatten();
+        let socket = both.map_or_else(|| NativeSocket::bind(bind), Ok)?;
+        Self::from_socket(Arc::new(socket))
     }
 
     /// Construct inside a Tokio runtime, using a real or simulated socket.
     pub fn from_socket(socket: Arc<dyn DatagramSocket>) -> Result<Self> {
         Ok(Self {
             path: QuicPath::new(socket, false)?,
+            relays: Arc::default(),
         })
     }
 
@@ -105,18 +116,23 @@ impl Transport for QuicTransport {
         if current.as_ref().is_some_and(|active| !active.is_closed()) {
             return Err(Error::protocol("QUIC listener already active"));
         }
-        let addresses = host_candidates(self.local_addr()?, self.path.hub.dual_stack())?
-            .into_iter()
-            .take(32)
-            .map(|host| Address::new(format!("quic://{}", host.address)))
-            .collect::<Result<_>>()?;
+        let (local, both) = (self.local_addr()?, self.path.hub.dual_stack());
         *current = Some(tx);
         Ok(Box::new(QuicListener {
             rx,
-            addresses,
+            addresses: Arc::new(move || addresses(local, both)),
             _path: self.path.clone(),
         }))
     }
+}
+
+/// Where one that listens there can be reached now.
+fn addresses(local: SocketAddr, both: bool) -> Vec<Address> {
+    let hosts = host_candidates(local, both).unwrap_or_default();
+    let hosts = hosts.iter().take(32).map(|host| host.address);
+    hosts
+        .filter_map(|at| Address::new(format!("quic://{at}")).ok())
+        .collect()
 }
 
 fn target(addr: &Address) -> Result<SocketAddr> {
@@ -129,7 +145,7 @@ fn target(addr: &Address) -> Result<SocketAddr> {
 
 struct QuicListener {
     rx: mpsc::Receiver<Link>,
-    addresses: Vec<Address>,
+    addresses: AddressSource,
     _path: Arc<QuicPath>,
 }
 
@@ -140,7 +156,11 @@ impl Listener for QuicListener {
     }
 
     fn addresses(&self) -> Vec<Address> {
-        self.addresses.clone()
+        (self.addresses)()
+    }
+
+    fn address_source(&self) -> Option<AddressSource> {
+        Some(self.addresses.clone())
     }
 }
 
@@ -215,6 +235,11 @@ impl QuicPath {
         settings
             .max_concurrent_bidi_streams(1u8.into())
             .max_concurrent_uni_streams(0u8.into())
+            // What's on its way is at most this: by default just enough for
+            // 100 Mbit/s when an answer takes 100 ms.
+            .stream_receive_window(WINDOW.into())
+            .send_window(WINDOW.into())
+            .congestion_controller_factory(fileshare_core::quic::pace())
             .keep_alive_interval(Some(Duration::from_secs(10)))
             .max_idle_timeout(Some(
                 Duration::from_secs(30).try_into().map_err(link_error)?,
@@ -234,8 +259,11 @@ impl QuicPath {
 
         let (hub, rx) = Hub::new(socket);
         let socket = QuinnSocket::new(hub.clone(), rx);
+        let mut config = quinn::EndpointConfig::default();
+        // Others use the same socket: what's QUIC has to look like it (see `datagram::kind`).
+        config.grease_quic_bit(false);
         let mut endpoint = Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
+            config,
             Some(server),
             socket.clone(),
             Arc::new(TokioRuntime),
@@ -368,21 +396,23 @@ impl Accepted {
 }
 
 async fn accept_loop(endpoint: Endpoint, dispatch: Arc<Dispatch>, relayed: bool) {
-    let pending = Arc::new(Semaphore::new(MAX_PENDING));
+    let mut begun = Begun::default();
     while let Some(incoming) = endpoint.accept().await {
-        let Ok(permit) = pending.clone().try_acquire_owned() else {
-            incoming.refuse();
+        // Anyone can write any address on a datagram.
+        if begun.is_busy() && !incoming.remote_address_validated() {
+            let _ = incoming.retry();
             continue;
-        };
+        }
+        let from = incoming.remote_address().ip();
         let dispatch = dispatch.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
+        let task = tokio::spawn(async move {
             if let Ok(Err(err)) =
                 timeout(LINK_TIMEOUT, accept_connection(incoming, dispatch, relayed)).await
             {
                 tracing::trace!(%err, "QUIC incoming link ended");
             }
         });
+        begun.add(Some(from), task.abort_handle());
     }
 }
 
@@ -453,12 +483,12 @@ fn make_link(
         io: Box::new(Bidi {
             send,
             receive,
-            _connection: connection,
+            connection,
             _keep: keep,
         }),
         info: LinkInfo {
             transport: transport.into(),
-            remote: remote.to_string(),
+            remote: format!("quic://{remote}"),
             relayed,
             via,
         },
@@ -468,7 +498,7 @@ fn make_link(
 struct Bidi {
     send: SendStream,
     receive: RecvStream,
-    _connection: Connection,
+    connection: Connection,
     _keep: Option<Keep>,
 }
 
@@ -494,6 +524,9 @@ impl AsyncWrite for Bidi {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        let path = self.connection.stats().path;
+        let room = fileshare_core::quic::room(path.cwnd, path.rtt, WINDOW.into());
+        self.connection.set_send_window(room);
         AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
     }
 

@@ -3,8 +3,12 @@
 use super::{files, Chosen, Live, Shared};
 use async_trait::async_trait;
 use fileshare_core::{
-    engine::change::{self, About, Changer, Changers, Does, Piece},
-    manifest::{collect_sources, Hash, SourceFile, TransferId},
+    engine::{
+        change::{self, About, Changer, Changers, Does, Piece, SourceFile, MADE},
+        list::Entry,
+        walk::Walk,
+    },
+    manifest::{Hash, TransferId},
     wire::Role,
     Error, Result,
 };
@@ -15,7 +19,7 @@ use fileshare_ipc::{
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -25,9 +29,6 @@ use tokio::{sync::Mutex, time::timeout};
 /// How long whole files may take.
 const FILES_WITHIN: Duration = Duration::from_secs(24 * 3600);
 const CHUNK_WITHIN: Duration = Duration::from_secs(60);
-/// In the folder for received files, as these can be large: what was made for
-/// transfers of modules. Those don't outlive FileShare.
-pub const MADE: &str = ".fileshare-made-for-modules";
 
 pub struct Changing {
     id: String,
@@ -96,14 +97,28 @@ impl Changing {
     async fn ask(&self, call: ChunkCall, data: &[u8]) -> Result<Option<Vec<u8>>> {
         let _busy = InUse::new(&self.live);
         let mut held = self.chunks.lock().await;
+        // The whole transfer depends on it: once more before that fails.
+        let mut answer = self.ask_once(&mut held, &call, data).await;
+        if answer.is_err() {
+            answer = self.ask_once(&mut held, &call, data).await;
+        }
+        answer?.map_err(Error::Other)
+    }
+
+    async fn ask_once(
+        &self,
+        held: &mut Option<Stream>,
+        call: &ChunkCall,
+        data: &[u8],
+    ) -> Result<std::result::Result<Option<Vec<u8>>, String>> {
         let mut stream = match held.take() {
             Some(stream) => stream,
             None => open(&self.live).await.map_err(error)?.1,
         };
-        let answer = timeout(CHUNK_WITHIN, chunks::ask(&mut stream, &call, data)).await;
+        let answer = timeout(CHUNK_WITHIN, chunks::ask(&mut stream, call, data)).await;
         let answer = answer.map_err(|_| Error::Other("it doesn't answer".into()))??;
         *held = Some(stream);
-        answer.map_err(Error::Other)
+        Ok(answer)
     }
 
     /// Have it do what takes as long as it takes. It's told if nobody waits
@@ -176,17 +191,16 @@ impl Changer for Changing {
         out: &Path,
     ) -> Result<Vec<SourceFile>> {
         // Where each is, by how the module sees it.
-        let mut real = HashMap::new();
-        let mut given = Vec::new();
-        for f in files {
-            let path = self.live.give(&f.path, false).map_err(error)?;
-            real.insert(path.clone(), f.path);
-            given.push(Named { name: f.rel, path });
-        }
+        let (names, from): (Vec<_>, Vec<_>) = files.into_iter().map(|f| (f.rel, f.path)).unzip();
+        let (seen, _leave) = (self.live.give_all(from.clone(), false).await).map_err(error)?;
+        let real: HashMap<_, _> = seen.iter().cloned().zip(from).collect();
+        let given = names.into_iter().zip(seen);
+        let given = given.map(|(name, path)| Named { name, path }).collect();
+        let (at, _may) = self.live.give(out, true).map_err(error)?;
         let what = Prepare {
             about: about.clone(),
             files: given,
-            out: self.live.give(out, true).map_err(error)?,
+            out: at,
         };
         let new: Vec<Named> = self.work(about.id, module::PREPARE, what).await?;
         let back = |f: Named| SourceFile {
@@ -197,17 +211,13 @@ impl Changer for Changing {
     }
 
     async fn after(&self, about: &About, files: Vec<PathBuf>, out: &Path) -> Result<Vec<PathBuf>> {
-        let mut real = HashMap::new();
-        let mut given = Vec::new();
-        for f in files {
-            let path = self.live.give(&f, true).map_err(error)?;
-            real.insert(path.clone(), f);
-            given.push(path);
-        }
+        let (given, _leave) = (self.live.give_all(files.clone(), true).await).map_err(error)?;
+        let real: HashMap<_, _> = given.iter().cloned().zip(files).collect();
+        let (at, _may) = self.live.give(out, true).map_err(error)?;
         let what = Finish {
             about: about.clone(),
             files: given,
-            out: self.live.give(out, true).map_err(error)?,
+            out: at,
         };
         let new: Vec<PathBuf> = self.work(about.id, module::FINISH, what).await?;
         let back = |f: &PathBuf| (real.get(f).cloned()).unwrap_or_else(|| files::outside(f));
@@ -215,7 +225,14 @@ impl Changer for Changing {
     }
 
     async fn begin(&self, about: &About) -> Result<bool> {
-        self.live.call(module::BEGIN, about).await.map_err(error)
+        // It may be busy with another one's files. If it hangs, it's stopped.
+        let within = if self.live.is_busy() {
+            FILES_WITHIN
+        } else {
+            Duration::from_secs(30)
+        };
+        let begun = self.live.call_within(within, module::BEGIN, about);
+        begun.await.map_err(error)
     }
     async fn pack(&self, piece: &Piece, data: &[u8]) -> Result<Option<Vec<u8>>> {
         self.ask(ChunkCall::Pack(piece.clone()), data).await
@@ -232,7 +249,7 @@ impl Changer for Changing {
         self.ask(ChunkCall::Read, chunk).await
     }
     async fn stored(&self, file: &Path, chunks: &[(u64, u32, Hash)]) -> Result<()> {
-        let path = self.live.give(file, false).map_err(error)?;
+        let (path, _may) = self.live.give(file, false).map_err(error)?;
         let what = ChunkCall::Stored { path };
         self.ask(what, &chunks::list(chunks)).await.map(drop)
     }
@@ -250,17 +267,14 @@ impl Drop for Made {
 }
 
 impl Made {
-    /// Delete it once the transfer is over. One that failed may be sent again.
+    /// Delete it once the transfer is over.
     pub fn delete_after(self, id: TransferId, backend: Arc<dyn Backend>) {
         tokio::spawn(async move {
-            use fileshare_core::store::Status;
-            loop {
+            let mut goes = true;
+            while goes {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                match backend.transfers_get(id).await {
-                    Ok(t) if !t.status.is_terminal() => {}
-                    Ok(t) if matches!(t.status, Status::Failed { .. }) => {}
-                    _ => break,
-                }
+                let t = backend.transfers_get(id).await;
+                goes = t.is_ok_and(|t| !t.status.is_final());
             }
             drop(self);
         });
@@ -292,7 +306,7 @@ pub async fn change_first(
         files: Vec::new(),
         theirs: None,
     };
-    let given = collect_sources(&p.paths)?;
+    let given = all_in(&p.paths)?;
     let made = Made(downloads.join(MADE).join(about.id.to_string()));
     let mut files = given.clone();
     for c in chosen {
@@ -307,9 +321,18 @@ pub async fn change_first(
     Ok((paths.map_err(std::io::Error::other)??, Some(made)))
 }
 
+fn all_in(paths: &[PathBuf]) -> Result<Vec<SourceFile>> {
+    let all = Walk::new(paths)?.rest()?.into_iter();
+    let source = |(entry, path): (Entry, _)| SourceFile {
+        path,
+        rel: entry.path,
+    };
+    Ok(all.map(source).collect())
+}
+
 /// Paths that stand for these files, with the names they're to have.
 fn lay_out(files: &[SourceFile], to: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut all = Vec::new();
+    let (mut all, mut tops) = (Vec::new(), HashSet::new());
     for f in files {
         if f.path.file_name().and_then(|n| n.to_str()) == Some(&f.rel) {
             all.push(f.path.clone());
@@ -322,7 +345,7 @@ fn lay_out(files: &[SourceFile], to: &Path) -> std::io::Result<Vec<PathBuf>> {
         // On another disk there's no way around a copy.
         std::fs::hard_link(&f.path, &at).or_else(|_| std::fs::copy(&f.path, &at).map(drop))?;
         let top = to.join(f.rel.split('/').next().unwrap_or_default());
-        if !all.contains(&top) {
+        if tops.insert(top.clone()) {
             all.push(top);
         }
     }
@@ -354,7 +377,7 @@ mod tests {
         let there = [files[0].path.clone(), to.join("b.txt"), to.join("dir")];
         assert_eq!(paths, there);
         let of = |f: &SourceFile| (f.rel.clone(), std::fs::read(&f.path).unwrap());
-        let mut now: Vec<_> = collect_sources(&paths).unwrap().iter().map(of).collect();
+        let mut now: Vec<_> = all_in(&paths).unwrap().iter().map(of).collect();
         let mut then: Vec<_> = files.iter().map(of).collect();
         now.sort();
         then.sort();

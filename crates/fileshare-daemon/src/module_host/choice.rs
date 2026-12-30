@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::Instant,
 };
 
@@ -31,13 +31,17 @@ pub struct Choice {
     /// One that changes files does so with all of them, not only with what
     /// it's picked for.
     pub always: bool,
+    /// Newer versions that want no more are installed. Else the user is only
+    /// told of them.
+    pub update: bool,
     /// The link it came from, to look for newer versions,
     pub from: Option<String>,
     /// what that said of the version it had (its `ETag`),
     pub tag: Option<String>,
     /// and when it was last asked, in seconds since 1970.
     pub checked: u64,
-    /// There's this version, which wants more than the one that's here.
+    /// There's this version, which wants more than the one that's here, or
+    /// isn't to be installed by itself.
     pub newer: Option<String>,
     /// What the user allowed one they added, as in [`wants`].
     pub allowed: BTreeSet<String>,
@@ -49,6 +53,7 @@ impl Default for Choice {
             trusted: false,
             folders: Vec::new(),
             always: true,
+            update: false,
             from: None,
             tag: None,
             checked: 0,
@@ -100,10 +105,15 @@ impl Choice {
         }
     }
 
+    /// Whether it was made for a module from there.
+    pub fn is_from(&self, link: &Option<String>) -> bool {
+        self.from.is_some() && self.from == *link
+    }
+
     /// As much of this as counts for a module from there: another maker isn't
     /// trusted for the first one's sake.
     pub fn for_one_from(self, link: &Option<String>) -> Self {
-        if self.from.is_some() && self.from == *link {
+        if self.is_from(link) {
             return self;
         }
         Self {
@@ -151,24 +161,16 @@ pub fn look_again(all: &mut All) {
 #[derive(Clone, Default)]
 pub struct Place {
     pub dir: PathBuf,
-    /// What a test has in the place of a real disk and the internet.
-    #[cfg(test)]
-    pub fake: super::ideal::Fake,
+    /// One changes the file at a time.
+    writing: Arc<Mutex<()>>,
 }
 
 impl Place {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
-            #[cfg(test)]
-            fake: Default::default(),
+            writing: Arc::default(),
         }
-    }
-
-    fn step(&self) -> Result<()> {
-        #[cfg(test)]
-        self.fake.step()?;
-        Ok(())
     }
 
     /// Get a package.
@@ -178,10 +180,6 @@ impl Place {
         tag: Option<String>,
         until: Instant,
     ) -> std::result::Result<Option<Got>, String> {
-        #[cfg(test)]
-        if let Some(got) = self.fake.open(from, &tag) {
-            return Ok(got);
-        }
         open(from, tag, until)
     }
 
@@ -198,10 +196,10 @@ impl Place {
     }
 
     pub fn change(&self, change: impl FnOnce(&mut All)) -> Result<()> {
+        let _writing = self.writing.lock().unwrap();
         let mut all = self.all()?;
         change(&mut all);
         let text = serde_json::to_vec_pretty(&all)?;
-        self.step()?;
         write_atomic(&self.dir.join("modules.json"), &text)?;
         Ok(())
     }
@@ -217,7 +215,6 @@ impl Place {
         let names = (1..).map(|n: u64| format!("{id}.{n}"));
         let mut free = names.filter(|name| !self.dir.join(name).exists());
         let name = free.next().expect("one of all numbers");
-        self.step()?;
         std::fs::rename(package, self.dir.join(&name))?;
         // Before the file says that it's there.
         #[cfg(unix)]
@@ -254,9 +251,6 @@ impl Place {
     /// Remove one of the folders, which may not be there.
     pub fn clear(&self, name: &str) -> Result<()> {
         let dir = self.dir.join(name);
-        self.step()?;
-        #[cfg(test)]
-        self.fake.half_clear(&dir)?;
         match std::fs::remove_dir_all(dir) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),

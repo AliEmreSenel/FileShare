@@ -85,7 +85,7 @@ impl Bluetooth {
         &self,
         paths: Vec<std::path::PathBuf>,
     ) -> Result<fileshare_core::manifest::TransferId> {
-        let (_, files) = crate::opp::listed(&paths)?;
+        let files = crate::opp::listed(&paths)?.files;
         let shared = paths.clone();
         tokio::task::spawn_blocking(move || crate::android::share(&shared))
             .await
@@ -96,7 +96,7 @@ impl Bluetooth {
         let to = Some("Android's Bluetooth sharing");
         let again = (SYSTEM_SHARE.to_string(), paths);
         let _ = self.ledger.sending(id, "share", to, files, again);
-        (self.ledger).finish(id, fileshare_core::store::Status::Completed);
+        (self.ledger).finish(id, fileshare_core::engine::Status::Completed);
         Ok(id)
     }
 }

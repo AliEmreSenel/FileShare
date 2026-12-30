@@ -9,15 +9,85 @@ use crate::{
 };
 use async_trait::async_trait;
 use fileshare_core::engine::Event;
+use serde::Serialize;
 use std::sync::Arc;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    sync::{broadcast, mpsc, watch, Semaphore},
+    sync::{broadcast, mpsc, watch, OwnedSemaphorePermit, Semaphore},
 };
 
-pub const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// A list of transfers can have hundreds of thousands of files, and here only the
+/// user's own programs say anything.
+pub const MAX_IPC_LINE_BYTES: usize = 512 * 1024 * 1024;
 const MAX_CONCURRENT_REQUESTS_PER_CONN: usize = 64;
-const OUTBOUND_QUEUE_CAP: usize = 1024;
+/// What may wait for a program that doesn't read, in bytes.
+const MAX_WAITING: usize = 16 * 1024 * 1024;
+
+/// What a connection is told, in this order.
+#[derive(Clone)]
+struct Out {
+    lines: mpsc::UnboundedSender<(String, OwnedSemaphorePermit)>,
+    room: Arc<Semaphore>,
+}
+
+impl Out {
+    fn new() -> (
+        Self,
+        mpsc::UnboundedReceiver<(String, OwnedSemaphorePermit)>,
+    ) {
+        let (lines, waiting) = mpsc::unbounded_channel();
+        let room = Arc::new(Semaphore::new(MAX_WAITING));
+        (Self { lines, room }, waiting)
+    }
+
+    /// Waits while there's too much already. Whether it's still connected.
+    async fn say(&self, what: &impl Serialize) -> bool {
+        let Ok(line) = serde_json::to_string(what) else {
+            return true;
+        };
+        let size = line.len().min(MAX_WAITING) as u32;
+        match self.room.clone().acquire_many_owned(size).await {
+            Ok(room) => self.lines.send((line, room)).is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// These events, for as long as it's connected. What happens while there's
+    /// too much already isn't kept for them: they're told that they missed it.
+    async fn tell(&self, mut events: broadcast::Receiver<Event>) {
+        // Not before there's room for more, or it would miss the next at once.
+        let gap = async || {
+            let half = self.room.acquire_many(MAX_WAITING as u32 / 2).await;
+            drop(half);
+            self.say(&RpcNotification::event(Event::Missed)).await
+        };
+        let mut missed = false;
+        loop {
+            let event = tokio::select! {
+                told = gap(), if missed => {
+                    if !told {
+                        return;
+                    }
+                    missed = false;
+                    continue;
+                }
+                event = Event::next(&mut events) => event,
+            };
+            let Some(event) = event else { return };
+            if missed {
+                continue;
+            }
+            let event = RpcNotification::event(event);
+            tokio::select! {
+                biased;
+                said = self.say(&event) => if !said {
+                    return;
+                },
+                () = std::future::ready(()) => missed = true,
+            }
+        }
+    }
+}
 
 /// Read a single `\n`-terminated line up to `max_bytes`. Returns `Ok(None)` on clean EOF.
 pub(crate) async fn read_line_limited<R: AsyncBufRead + Unpin>(
@@ -104,8 +174,12 @@ impl IpcServer {
                 )));
             }
             if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                // One that's there may be for others too.
+                if !parent.exists() {
+                    std::fs::create_dir_all(parent)?;
+                    let private = std::fs::Permissions::from_mode(0o700);
+                    let _ = std::fs::set_permissions(parent, private);
+                }
             }
             if path.exists() {
                 let alive = tokio::time::timeout(
@@ -300,10 +374,10 @@ where
 {
     let (rd, mut wr) = tokio::io::split(stream);
     let mut reader = BufReader::new(rd);
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOUND_QUEUE_CAP);
+    let (out, mut waiting) = Out::new();
 
     let writer = tokio::spawn(async move {
-        while let Some(line) = out_rx.recv().await {
+        while let Some((line, _room)) = waiting.recv().await {
             if wr.write_all(line.as_bytes()).await.is_err() {
                 break;
             }
@@ -337,9 +411,7 @@ where
             Err(e) => {
                 let id = extract_partial_id(&line).unwrap_or(RpcId::Int(0));
                 let resp = RpcResponse::err(id, codes::PARSE_ERROR, e.to_string());
-                if let Ok(json) = serde_json::to_string(&resp) {
-                    let _ = out_tx.send(json).await;
-                }
+                out.say(&resp).await;
                 continue;
             }
         };
@@ -350,59 +422,34 @@ where
                 codes::INVALID_REQUEST,
                 "jsonrpc field must be \"2.0\"",
             );
-            if let Ok(json) = serde_json::to_string(&resp) {
-                let _ = out_tx.send(json).await;
-            }
+            out.say(&resp).await;
             continue;
         }
 
         if req.method == methods::SUBSCRIBE {
             if event_task.is_none() {
                 match backend.subscribe().await {
-                    Ok(mut rx) => {
-                        let tx = out_tx.clone();
+                    Ok(rx) => {
+                        let tx = out.clone();
                         let mut ev_shut = shutdown.clone();
                         event_task = Some(tokio::spawn(async move {
-                            loop {
-                                let ev = tokio::select! {
-                                    _ = ev_shut.changed() => break,
-                                    r = rx.recv() => match r {
-                                        Ok(ev) => ev,
-                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                            tracing::warn!("IPC subscriber lagged by {n} events");
-                                            continue;
-                                        }
-                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                                    }
-                                };
-                                if let Ok(json) = serde_json::to_string(&RpcNotification::event(ev))
-                                {
-                                    if tx.try_send(json).is_err() {
-                                        tracing::debug!(
-                                            "IPC subscriber outbound queue full; dropping event"
-                                        );
-                                    }
-                                }
+                            tokio::select! {
+                                _ = ev_shut.changed() => {}
+                                () = tx.tell(rx) => {}
                             }
                         }));
                         let resp = RpcResponse::ok(req.id, serde_json::Value::Bool(true));
-                        if let Ok(json) = serde_json::to_string(&resp) {
-                            let _ = out_tx.send(json).await;
-                        }
+                        out.say(&resp).await;
                     }
                     Err(e) => {
                         let (code, message) = e.to_rpc_code_and_message();
                         let resp = RpcResponse::err(req.id, code, message);
-                        if let Ok(json) = serde_json::to_string(&resp) {
-                            let _ = out_tx.send(json).await;
-                        }
+                        out.say(&resp).await;
                     }
                 }
             } else {
                 let resp = RpcResponse::ok(req.id, serde_json::Value::Bool(true));
-                if let Ok(json) = serde_json::to_string(&resp) {
-                    let _ = out_tx.send(json).await;
-                }
+                out.say(&resp).await;
             }
             continue;
         }
@@ -411,7 +458,7 @@ where
             break;
         };
         let b = backend.clone();
-        let tx = out_tx.clone();
+        let tx = out.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let resp = match b.dispatch(&req).await {
@@ -421,9 +468,7 @@ where
                     RpcResponse::err(req.id, code, message)
                 }
             };
-            if let Ok(json) = serde_json::to_string(&resp) {
-                let _ = tx.send(json).await;
-            }
+            tx.say(&resp).await;
         });
     }
 
@@ -436,7 +481,7 @@ where
         inflight.acquire_many(MAX_CONCURRENT_REQUESTS_PER_CONN as u32),
     )
     .await;
-    drop(out_tx);
+    drop(out);
     let _ = writer.await;
     Ok(())
 }
@@ -498,4 +543,57 @@ fn create_owner_only_pipe(
     // SAFETY: `sd` was allocated by ConvertStringSecurityDescriptor...W.
     unsafe { LocalFree(sd as _) };
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// An event can have every file of a large transfer.
+    #[tokio::test]
+    async fn what_waits_is_limited_by_its_size() {
+        let (out, mut waiting) = Out::new();
+        let half = "x".repeat(MAX_WAITING / 2);
+        assert!(out.say(&half).await);
+        let next = || tokio::time::timeout(Duration::from_millis(20), out.say(&half));
+        assert!(next().await.is_err());
+        drop(waiting.recv().await);
+        assert!(next().await.unwrap());
+        drop(waiting.recv().await);
+        // Whatever its size, one gets through.
+        assert!(out.say(&half.repeat(3)).await);
+        assert!(next().await.is_err());
+        drop(waiting);
+        assert!(!out.say(&half).await);
+    }
+
+    /// What it can't take isn't kept for it, and it hears that there was more.
+    #[tokio::test]
+    async fn who_doesnt_read_holds_nothing_up() {
+        let (out, mut waiting) = Out::new();
+        let (tell, events) = broadcast::channel(10_000);
+        let task = tokio::spawn(async move { out.tell(events).await });
+        let event = || Event::Warning {
+            id: None,
+            peer: None,
+            message: "x".repeat(MAX_WAITING / 4),
+        };
+        for _ in 0..10 {
+            tell.send(event()).unwrap();
+            tokio::task::yield_now().await;
+        }
+        while !tell.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let mut next = async || waiting.recv().await.unwrap().0;
+        for _ in 0..3 {
+            assert!(next().await.contains("xx"));
+        }
+        assert!(next().await.contains("missed"));
+        tell.send(event()).unwrap();
+        assert!(next().await.contains("xx"));
+        drop(tell);
+        task.await.unwrap();
+    }
 }

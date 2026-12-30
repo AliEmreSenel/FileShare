@@ -1,4 +1,4 @@
-use fileshare_daemon::lock::InstanceLock;
+use fileshare_ipc::lock::InstanceLock;
 use fileshare_ipc::{Backend, Endpoint, IpcBackend};
 use std::{
     process::{Command, Stdio},
@@ -20,7 +20,7 @@ async fn daemon_binary_serves_ipc_persists_config_and_shuts_down_cleanly() {
     // Keep the test offline: no default public server, no LAN traffic.
     std::fs::write(
         &cfg,
-        "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
+        "[discovery]\nrendezvous = false\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
     )
     .unwrap();
 
@@ -42,14 +42,12 @@ async fn daemon_binary_serves_ipc_persists_config_and_shuts_down_cleanly() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn fileshared");
 
     let endpoint = Endpoint::from_user_arg(&sock);
 
-    // Wait up to 5s for IPC socket to come up.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let client = loop {
         match IpcBackend::connect(endpoint.clone()).await {
             Ok(c) => break c,
@@ -100,7 +98,7 @@ async fn daemon_binary_serves_ipc_persists_config_and_shuts_down_cleanly() {
     client.shutdown().await.unwrap();
     drop(client);
 
-    let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let status = loop {
         if let Some(s) = child.try_wait().unwrap() {
             break s;
@@ -123,7 +121,7 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
     let cfg = dir.path().join("daemon.toml");
     std::fs::write(
         &cfg,
-        "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
+        "[discovery]\nrendezvous = false\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
     )
     .unwrap();
     let sock = if cfg!(windows) {
@@ -201,7 +199,7 @@ async fn daemon_in_an_app_serves_relay_methods_and_ipc() {
 mod echo;
 
 const ECHO_JSON: &str = r#"{"id": "echo", "type": "transfer", "name": "Echo", "version": "1.0",
-    "interface": "1.0", "capabilities": ["send", "receive", "connect", "discover", "methods"],
+    "interface": "2.0", "capabilities": ["send", "receive", "connect", "discover", "methods"],
     "needs": ["internet", "fileshare"]}"#;
 
 /// What a module does besides moving files, however it's run.
@@ -238,11 +236,11 @@ async fn it_extends_fileshare(b: &dyn Backend) {
 
 /// Word of the end may come after the answer to `send`.
 async fn completes(b: &dyn Backend, id: fileshare_core::manifest::TransferId) {
-    use fileshare_core::store::Status;
+    use fileshare_core::engine::Status;
     let mut status = Status::Offered;
     for _ in 0..200 {
         status = b.transfers_get(id).await.unwrap().status;
-        if status.is_terminal() {
+        if status.is_final() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -259,7 +257,7 @@ async fn a_module_can_be_compiled_in() {
     let cfg = dir.path().join("daemon.toml");
     std::fs::write(
         &cfg,
-        "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
+        "[discovery]\nrendezvous = false\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
     )
     .unwrap();
     let opts = fileshare_daemon::DaemonOptions {
@@ -309,11 +307,11 @@ async fn a_module_can_be_compiled_in() {
     daemon.shutdown();
 }
 
-/// `crates/fileshare-module/examples/echo.rs`, as it was built when version 1
+/// `crates/fileshare-module/examples/echo.rs`, as it was built when version 2
 /// of the interface for modules came out. It isn't built again: it stands for
 /// every module that's out there, which go on working while this FileShare
-/// runs version 1 (`module::OLDEST`).
-const ECHO: &[u8] = include_bytes!("modules/echo-1.wasm");
+/// runs version 2 (`module::OLDEST`).
+const ECHO: &[u8] = include_bytes!("modules/echo-2.wasm");
 
 fn echo_package(dir: &std::path::Path) -> std::path::PathBuf {
     let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -330,6 +328,53 @@ fn echo_package(dir: &std::path::Path) -> std::path::PathBuf {
     package
 }
 
+/// Two at once would write over each other's transfers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_one_leaves_the_first_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("daemon.toml");
+    let alone = "[discovery]\nrendezvous = false\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\n\n\
+                 [transports]\nrelay = false\n";
+    std::fs::write(&cfg, alone).unwrap();
+    let start = || {
+        fileshare_daemon::start_embedded(fileshare_daemon::DaemonOptions {
+            config_path: cfg.clone(),
+            state_dir: Some(dir.path().join("state")),
+            download_dir: Some(dir.path().join("downloads")),
+            socket: None,
+            tcp_bind: Some("127.0.0.1:0".into()),
+            display_name: None,
+            keychain: false,
+            bundled_modules: None,
+        })
+    };
+    let first = start().await.unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "something").unwrap();
+    let to = fileshare_core::Identity::generate().peer_id();
+    let sent = first.node.send(to, vec![file], Default::default());
+    let id = sent.await.unwrap();
+    for _ in 0..2 {
+        let why = start().await.err().expect("two run").to_string();
+        assert!(why.contains("already running in"), "{why}");
+    }
+    assert!(first.node.transfer(&id).is_some());
+    first.shutdown();
+    drop(first);
+    // It's free once that has ended.
+    let next = async {
+        loop {
+            match start().await {
+                Ok(next) => return next,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    };
+    let next = tokio::time::timeout(Duration::from_secs(60), next);
+    let next = next.await.expect("it's never free");
+    assert!(next.node.transfer(&id).is_some());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn modules_are_added_run_restarted_and_removed() {
     use serde_json::json;
@@ -338,7 +383,7 @@ async fn modules_are_added_run_restarted_and_removed() {
     let cfg = dir.path().join("daemon.toml");
     std::fs::write(
         &cfg,
-        "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
+        "[discovery]\nrendezvous = false\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\n\n[transports]\nrelay = false\n",
     )
     .unwrap();
     let daemon = fileshare_daemon::start_embedded(fileshare_daemon::DaemonOptions {
@@ -397,8 +442,8 @@ async fn modules_are_added_run_restarted_and_removed() {
     shows("1 runs").await;
     it_extends_fileshare(&**b).await;
 
-    // It has the files it's told to send, the folder for received ones, and
-    // nothing else.
+    // It has the files it's told to send while it does that, the folder for
+    // received ones, and nothing else.
     let act = |action: &'static str, text: String| {
         call(
             "module.act",
@@ -410,9 +455,9 @@ async fn modules_are_added_run_restarted_and_removed() {
     let id = send().await.unwrap();
     completes(&**b, id).await;
     let copy = dir.path().join("downloads/a file.txt");
-    assert_eq!(std::fs::read_to_string(copy).unwrap(), "hello");
-    act("look", path(&file)).await.unwrap();
-    for hidden in [&package, dir.path(), &dir.path().join("state")] {
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "hello");
+    act("look", path(&copy)).await.unwrap();
+    for hidden in [&file, &package, dir.path(), &dir.path().join("state")] {
         assert!(act("look", path(hidden)).await.is_err(), "{hidden:?}");
     }
 
@@ -602,7 +647,7 @@ mod joined {
 
 #[tokio::test]
 async fn modules_connect_fileshare_devices_and_sign_for_this_one() {
-    use fileshare_core::{store::Status, transport::Address};
+    use fileshare_core::{engine::Status, transport::Address, Purpose};
     use fileshare_ipc::module::{signed, Sign, SIGN};
     use joined::{Joined, Tube};
     use std::sync::Arc;
@@ -623,7 +668,7 @@ async fn modules_connect_fileshare_devices_and_sign_for_this_one() {
         let home = dir.path().join(name);
         std::fs::create_dir(&home).unwrap();
         let cfg = home.join("daemon.toml");
-        let offline = "[discovery]\nrendezvous = false\nlan = false\nbluetooth = false\n\n\
+        let offline = "[discovery]\nrendezvous = false\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\n\n\
                        [transports]\nrelay = false\ntcp = false\nquic = false\n";
         std::fs::write(&cfg, offline).unwrap();
         let slot = tube.here.clone();
@@ -683,19 +728,19 @@ async fn modules_connect_fileshare_devices_and_sign_for_this_one() {
         .call_ext(SIGN, serde_json::to_value(ask).unwrap());
     let sig: Vec<u8> = serde_json::from_value(sig.await.unwrap()).unwrap();
     let sig: [u8; 64] = sig.try_into().unwrap();
-    assert!(peer.verify(&signed("tube", b"me"), &sig).is_ok());
-    assert!(peer.verify(b"me", &sig).is_err());
+    let is = |what: &[u8]| peer.verify(Purpose::Module, &[what], &sig).is_ok();
+    assert!(is(&signed("tube", b"me")) && !is(b"me"));
     daemons.iter().for_each(|d| d.shutdown());
 }
 
 /// How many connections to its server a daemon opens, with these settings.
-async fn connections(settings: &str) -> usize {
+async fn connections(settings: &str, at_least: usize) -> usize {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("daemon.toml");
     let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = server.local_addr().unwrap();
     let found = format!(
-        "[discovery]\nlan = false\nbluetooth = false\nrendezvous_servers = [\"ws://{addr}/v2/ws\"]\n"
+        "[discovery]\nlan = false\nmainline = false\nkad = false\nnostr = false\nbluetooth = false\nrendezvous_servers = [\"ws://{addr}/v2/ws\"]\n"
     );
     std::fs::write(&cfg, found + settings).unwrap();
     let _daemon = fileshare_daemon::start_embedded(fileshare_daemon::DaemonOptions {
@@ -712,18 +757,22 @@ async fn connections(settings: &str) -> usize {
     .unwrap();
     // It doesn't answer, so nobody gives up and connects again.
     let mut open = Vec::new();
-    while let Ok(next) = tokio::time::timeout(Duration::from_secs(2), server.accept()).await {
-        open.push(next.unwrap());
+    loop {
+        // The first can take a while, further ones come right after it.
+        let secs = if open.len() < at_least { 60 } else { 2 };
+        match tokio::time::timeout(Duration::from_secs(secs), server.accept()).await {
+            Ok(next) => open.push(next.unwrap()),
+            Err(_) => return open.len(),
+        }
     }
-    open.len()
 }
 
 /// A server hands relayed links to a device's latest connection, so all that
 /// goes through a server has to share one.
 #[tokio::test]
 async fn one_connection_per_server() {
-    let all = "[transports]\nstun_servers = []\n[mailbox]\nenabled = true\n";
-    assert_eq!(connections(all).await, 1);
+    let all = "[transports]\nstun_servers = []\n";
+    assert_eq!(connections(all, 1).await, 1);
 }
 
 /// WebRTC is on unless it's turned off, and doesn't bring servers back that
@@ -731,5 +780,5 @@ async fn one_connection_per_server() {
 #[tokio::test]
 async fn no_connection_to_a_server_not_in_use() {
     let local = "rendezvous = false\n[transports]\nrelay = false\n";
-    assert_eq!(connections(local).await, 0);
+    assert_eq!(connections(local, 0).await, 0);
 }

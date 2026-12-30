@@ -47,10 +47,6 @@ impl NatKind {
     pub fn is_symmetric(self) -> bool {
         matches!(self, Self::SymmetricRandom | Self::SymmetricSequential)
     }
-
-    pub fn is_endpoint_independent_mapping(self) -> bool {
-        !self.is_symmetric()
-    }
 }
 
 /// Configuration for a simulated NAT device.
@@ -151,14 +147,6 @@ impl NatRouter {
         }
     }
 
-    /// Current live mapping count (useful for assertions and diagnostics).
-    pub fn mapping_count(&self, now: Instant) -> usize {
-        self.mappings
-            .values()
-            .filter(|m| now.saturating_duration_since(m.last_active) <= self.cfg.mapping_timeout)
-            .count()
-    }
-
     /// Translate an outbound packet from `priv_src` going to `dst`.
     /// Returns the public mapped source address.
     pub fn translate_outbound(
@@ -242,29 +230,6 @@ impl NatRouter {
             }
         }
         None
-    }
-
-    /// Lookup mapped public address for `priv_src` (without creating one).
-    pub fn mapped_addr(
-        &mut self,
-        proto: PacketProto,
-        priv_src: SocketAddr,
-        dst: Option<SocketAddr>,
-        now: Instant,
-    ) -> Option<SocketAddr> {
-        self.prune(now);
-        let key = MappingKey {
-            proto,
-            priv_addr: priv_src,
-            remote: if self.cfg.kind.is_symmetric() {
-                dst
-            } else {
-                None
-            },
-        };
-        self.mappings
-            .get(&key)
-            .map(|m| SocketAddr::new(self.cfg.public_ip, m.pub_port))
     }
 
     fn allocate_port(&mut self, proto: PacketProto, priv_src: SocketAddr, rng: &SimRng) -> u16 {

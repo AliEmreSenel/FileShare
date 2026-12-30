@@ -7,17 +7,17 @@ use crate::{
     protocol::{
         decode_server_message, methods, AcceptParams, AllowMeteredParams, CancelParams,
         CodeCreateParams, CodeCreateResult, CodePairParams, CodeRevokeParams, ConfigGetParams,
-        ConfigSetParams, PeerParams, PeerResult, PeersAddParams, PeersBlockParams,
-        PeersUpdateParams, QrImportParams, QrMineResult, RejectParams, RpcError, RpcId, RpcRequest,
-        SendParams, SendResult, ServerMessage, SetLimitParams, SetPriorityParams, StatusResult,
-        TransferIdParams,
+        ConfigSetParams, DiscoverableParams, FilesParams, PathParams, PeerParams, PeerResult,
+        PeersAddParams, PeersBlockParams, PeersUpdateParams, QrImportParams, QrMineResult,
+        RpcError, RpcId, RpcRequest, SendParams, SendResult, ServerMessage, SetLimitParams,
+        SetPriorityParams, StatusResult, TransferIdParams,
     },
     server::{read_line_limited, MAX_IPC_LINE_BYTES},
 };
 use async_trait::async_trait;
 use fileshare_core::{
     discovery::PeerRecord,
-    engine::{Event, TransferMap, TransferSummary},
+    engine::{Event, FileSummary, Item, Ranges, TransferMap, TransferSummary},
     id::PeerId,
     manifest::TransferId,
     store::{FilePriority, PeerEntry},
@@ -93,7 +93,7 @@ impl Conn {
                 )
                 .await
                 .map_err(|_| IpcError::Timeout)??;
-                Ok(Self::start(stream, events_tx.clone()))
+                Ok(Self::start(stream, events_tx.clone(), MAX_IPC_LINE_BYTES))
             }
             #[cfg(not(unix))]
             Endpoint::Unix(p) => Err(IpcError::InvalidParams(format!(
@@ -116,7 +116,7 @@ impl Conn {
                         Err(e) => return Err(IpcError::Io(e)),
                     }
                 };
-                Ok(Self::start(stream, events_tx.clone()))
+                Ok(Self::start(stream, events_tx.clone(), MAX_IPC_LINE_BYTES))
             }
             #[cfg(not(windows))]
             Endpoint::Pipe(p) => Err(IpcError::InvalidParams(format!(
@@ -125,7 +125,8 @@ impl Conn {
         }
     }
 
-    pub(crate) fn start<S>(stream: S, events_tx: broadcast::Sender<Event>) -> Self
+    /// `longest` is how long a line from there may be.
+    pub(crate) fn start<S>(stream: S, events_tx: broadcast::Sender<Event>, longest: usize) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -152,7 +153,7 @@ impl Conn {
         let reader_task = tokio::spawn(async move {
             let mut reader = BufReader::new(rd);
             loop {
-                match read_line_limited(&mut reader, MAX_IPC_LINE_BYTES).await {
+                match read_line_limited(&mut reader, longest).await {
                     Ok(Some(line)) => {
                         if line.trim().is_empty() {
                             continue;
@@ -209,12 +210,12 @@ impl Conn {
         let json = serde_json::to_string(&RpcRequest::new(id.clone(), method, params))?;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id.clone(), tx);
-        if self.out_tx.send(json).await.is_err() {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(IpcError::Closed);
-        }
+        // Also if nobody waits for the answer any more.
+        let _asked = Asked(&self.pending, &id);
         let mut closed = self.closed.clone();
         let answer = async {
+            // One that doesn't listen has no more room for questions.
+            self.out_tx.send(json).await.ok()?;
             tokio::select! {
                 biased;
                 r = rx => r.ok(),
@@ -229,11 +230,16 @@ impl Conn {
                 message: err.message,
             }),
             Ok(None) => Err(IpcError::Closed),
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                Err(IpcError::Timeout)
-            }
+            Err(_) => Err(IpcError::Timeout),
         }
+    }
+}
+
+struct Asked<'a>(&'a PendingMap, &'a RpcId);
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(self.1);
     }
 }
 
@@ -243,7 +249,9 @@ struct Shared {
     cfg: IpcClientConfig,
     next_id: AtomicU64,
     conn: Mutex<Option<Arc<Conn>>>,
-    events_tx: broadcast::Sender<Event>,
+    /// Whoever reads the events has the sender: once nobody does any more,
+    /// those who wait for some get to know.
+    events_tx: broadcast::WeakSender<Event>,
     subscribed: AtomicBool,
     /// `true` while connected.
     up: watch::Sender<bool>,
@@ -272,10 +280,6 @@ impl Drop for IpcBackend {
 }
 
 impl IpcBackend {
-    pub async fn connect_default() -> Result<Self> {
-        Self::connect(Endpoint::default_local()).await
-    }
-
     pub async fn connect(endpoint: Endpoint) -> Result<Self> {
         Self::connect_with_config(endpoint, IpcClientConfig::default()).await
     }
@@ -289,7 +293,7 @@ impl IpcBackend {
     /// Talk to the daemon over a connection made elsewhere.
     pub fn over(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
         let (events_tx, _) = broadcast::channel(4096);
-        let conn = Conn::start(stream, events_tx.clone());
+        let conn = Conn::start(stream, events_tx.clone(), MAX_IPC_LINE_BYTES);
         let nowhere = Endpoint::unix(PathBuf::new());
         Self::with(conn, nowhere, IpcClientConfig::default(), events_tx)
     }
@@ -307,11 +311,12 @@ impl IpcBackend {
             cfg,
             next_id: AtomicU64::new(1),
             conn: Mutex::new(Some(Arc::new(conn))),
-            events_tx,
+            events_tx: events_tx.downgrade(),
             subscribed: AtomicBool::new(false),
             up,
         });
-        let reconnector = reconnect.then(|| tokio::spawn(reconnect_loop(Arc::downgrade(&shared))));
+        let reconnector =
+            reconnect.then(|| tokio::spawn(reconnect_loop(Arc::downgrade(&shared), events_tx)));
         Self {
             shared,
             subscribe_lock: tokio::sync::Mutex::new(()),
@@ -365,7 +370,7 @@ impl IpcBackend {
 }
 
 /// Reconnect whenever the connection is lost, until the client is dropped.
-async fn reconnect_loop(shared: std::sync::Weak<Shared>) {
+async fn reconnect_loop(shared: std::sync::Weak<Shared>, events_tx: broadcast::Sender<Event>) {
     loop {
         let Some(mut closed) = shared
             .upgrade()
@@ -386,7 +391,7 @@ async fn reconnect_loop(shared: std::sync::Weak<Shared>) {
         loop {
             tokio::time::sleep(delay).await;
             let Some(s) = shared.upgrade() else { return };
-            match Conn::open(&s.endpoint, &s.cfg, &s.events_tx).await {
+            match Conn::open(&s.endpoint, &s.cfg, &events_tx).await {
                 Ok(conn) => {
                     if s.subscribed.load(Ordering::Acquire) {
                         let sub = conn
@@ -405,6 +410,8 @@ async fn reconnect_loop(shared: std::sync::Weak<Shared>) {
                     }
                     *s.conn.lock().unwrap() = Some(Arc::new(conn));
                     s.up.send_replace(true);
+                    // Whatever happened meanwhile.
+                    let _ = events_tx.send(Event::Missed);
                     tracing::info!(endpoint = %s.endpoint, "reconnected to fileshared");
                     break;
                 }
@@ -431,7 +438,8 @@ impl Backend for IpcBackend {
                 self.shared.subscribed.store(true, Ordering::Release);
             }
         }
-        Ok(self.shared.events_tx.subscribe())
+        let events = self.shared.events_tx.upgrade();
+        Ok(events.ok_or(IpcError::Closed)?.subscribe())
     }
 
     fn connection_state(&self) -> Option<watch::Receiver<bool>> {
@@ -450,24 +458,51 @@ impl Backend for IpcBackend {
             .await
     }
 
-    async fn transfers_map(&self, id: TransferId) -> Result<TransferMap> {
-        self.call(methods::TRANSFERS_MAP, TransferIdParams { id })
+    async fn transfers_files(
+        &self,
+        id: TransferId,
+        from: u64,
+        most: usize,
+    ) -> Result<Vec<FileSummary>> {
+        let folder = String::new();
+        let p = FilesParams {
+            id,
+            folder,
+            from,
+            most,
+        };
+        self.call(methods::TRANSFERS_FILES, p).await
+    }
+
+    async fn transfers_browse(
+        &self,
+        id: TransferId,
+        folder: String,
+        from: u64,
+        most: usize,
+    ) -> Result<Vec<Item>> {
+        let p = FilesParams {
+            id,
+            folder,
+            from,
+            most,
+        };
+        self.call(methods::TRANSFERS_BROWSE, p).await
+    }
+
+    async fn transfers_picked(&self) -> Result<Vec<PathBuf>> {
+        self.call(methods::TRANSFERS_PICKED, serde_json::json!({}))
             .await
     }
 
-    async fn send(
-        &self,
-        to: String,
-        paths: Vec<PathBuf>,
-        message: Option<String>,
-    ) -> Result<TransferId> {
-        let p = SendParams {
-            to,
-            paths,
-            message,
-            ..SendParams::default()
-        };
-        self.send_as(p).await
+    async fn transfers_brought(&self, path: PathBuf) -> Result<Option<TransferSummary>> {
+        self.call(methods::TRANSFERS_BROUGHT, PathParams { path })
+            .await
+    }
+
+    async fn transfers_map(&self, id: TransferId) -> Result<TransferMap> {
+        self.call(methods::TRANSFERS_MAP, TransferIdParams { id })
+            .await
     }
 
     async fn send_as(&self, p: SendParams) -> Result<TransferId> {
@@ -478,7 +513,7 @@ impl Backend for IpcBackend {
     async fn accept(
         &self,
         id: TransferId,
-        files: Option<Vec<u32>>,
+        files: Option<Ranges>,
         dest_dir: Option<PathBuf>,
     ) -> Result<()> {
         let _: bool = self
@@ -494,10 +529,8 @@ impl Backend for IpcBackend {
         Ok(())
     }
 
-    async fn reject(&self, id: TransferId, reason: Option<String>) -> Result<()> {
-        let _: bool = self
-            .call(methods::REJECT, RejectParams { id, reason })
-            .await?;
+    async fn reject(&self, id: TransferId) -> Result<()> {
+        let _: bool = self.call(methods::REJECT, TransferIdParams { id }).await?;
         Ok(())
     }
 
@@ -521,7 +554,7 @@ impl Backend for IpcBackend {
     async fn transfers_set_priority(
         &self,
         id: TransferId,
-        files: Vec<u32>,
+        files: Ranges,
         priority: FilePriority,
     ) -> Result<()> {
         let _: bool = self
@@ -560,14 +593,21 @@ impl Backend for IpcBackend {
         .await
     }
 
-    async fn retry(&self, id: TransferId) -> Result<()> {
-        let _: bool = self.call(methods::RETRY, TransferIdParams { id }).await?;
+    async fn retry(&self, id: TransferId) -> Result<TransferId> {
+        let new: SendResult = self.call(methods::RETRY, TransferIdParams { id }).await?;
+        Ok(new.id)
+    }
+
+    async fn finish_without(&self, id: TransferId) -> Result<()> {
+        let _: bool = self
+            .call(methods::FINISH_WITHOUT, TransferIdParams { id })
+            .await?;
         Ok(())
     }
 
-    async fn cancel(&self, id: TransferId, reason: Option<String>) -> Result<()> {
+    async fn cancel(&self, id: TransferId, delete: bool) -> Result<()> {
         let _: bool = self
-            .call(methods::CANCEL, CancelParams { id, reason })
+            .call(methods::CANCEL, CancelParams { id, delete })
             .await?;
         Ok(())
     }
@@ -608,6 +648,11 @@ impl Backend for IpcBackend {
     async fn peers_nearby(&self) -> Result<Vec<PeerRecord>> {
         self.call(methods::PEERS_NEARBY, serde_json::json!({}))
             .await
+    }
+
+    async fn peers_discoverable(&self, secs: u64) -> Result<()> {
+        let _: bool = (self.call(methods::PEERS_DISCOVERABLE, DiscoverableParams { secs })).await?;
+        Ok(())
     }
 
     async fn peers_remove(&self, peer: PeerId) -> Result<()> {

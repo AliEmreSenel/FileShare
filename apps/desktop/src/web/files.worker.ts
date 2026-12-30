@@ -10,12 +10,8 @@ export interface FilesStart {
   memory: WebAssembly.Memory;
 }
 
-/** From the page, besides the program's requests. */
-export type PageRequest =
-  | { add: Picked[]; at: string; answer: number }
-  /** Answered with a `File`, or null. */
-  | { get: string; answer: number }
-  | { remove: string; answer: number };
+/** From the page, besides the program's requests. Answered with its number. */
+export type PageRequest = { add: Picked[]; at: string; answer: number };
 
 const OK = 0;
 const BAD_FILE = 8;
@@ -53,6 +49,8 @@ type Open =
 
 let memory: WebAssembly.Memory;
 let root: FileSystemDirectoryHandle;
+/** Which file is about to take another's place, if one is. */
+let moving: FileSystemSyncAccessHandle;
 const picked: Folder = new Map();
 const stored = new Map<string, Stored>();
 const open = new Map<number, Open>([
@@ -97,6 +95,9 @@ self.onmessage = ({ data }: MessageEvent<FilesStart | { port: MessagePort }>) =>
         // Of the version before this one.
         await all.removeEntry('fileshare-downloads', { recursive: true }).catch(() => {});
         root = await all.getDirectoryHandle('fileshare', { create: true });
+        // Not every browser that has files here can also write to them.
+        moving = await dataOf(await root.getFileHandle('.moving', { create: true }));
+        await finishMove();
         (self as unknown as Worker).postMessage(null);
       } catch (e) {
         (self as unknown as Worker).postMessage(`This browser can't keep files here: ${e}`);
@@ -106,7 +107,11 @@ self.onmessage = ({ data }: MessageEvent<FilesStart | { port: MessagePort }>) =>
   }
   const { port } = data;
   port.onmessage = ({ data }: MessageEvent<FileRequest | PageRequest>) =>
-    'call' in data ? run(() => serve(data)) : run(() => forPage(data, port));
+    run(() => {
+      if ('call' in data) return serve(data);
+      tree(picked, data.at, data.add);
+      port.postMessage(data.answer);
+    });
 };
 
 function serve({ call, args, answer }: FileRequest) {
@@ -118,10 +123,24 @@ function serve({ call, args, answer }: FileRequest) {
   try {
     const going = calls[call](...(args as never[]));
     if (!(going instanceof Promise)) return done(going);
-    return going.then(done, (e) => done(codeOf(e)));
+    return going.then(done, (e) => done(failed(e)));
   } catch (e) {
-    done(codeOf(e));
+    done(failed(e));
   }
+}
+
+function failed(e: unknown): number {
+  const code = codeOf(e);
+  if (code === IO) {
+    try {
+      moving.getSize();
+    } catch (e) {
+      // Safari's part that has the files may start anew. It knows none of those
+      // that are open then.
+      (self as unknown as Worker).postMessage(`The browser lost its files: ${e}`);
+    }
+  }
+  return code;
 }
 
 function codeOf(e: unknown): number {
@@ -136,18 +155,6 @@ function codeOf(e: unknown): number {
   const code = codes[(e as Error)?.name];
   if (!code) console.error('FileShare: storage failed', e);
   return code ?? IO;
-}
-
-async function forPage(asked: PageRequest, port: MessagePort) {
-  let answer: File | null = null;
-  try {
-    if ('add' in asked) tree(picked, asked.at, asked.add);
-    else if ('get' in asked) answer = await fileOf(clean(asked.get));
-    else await removeFile(clean(asked.remove));
-  } catch {
-    // Null says it.
-  }
-  port.postMessage({ answer: asked.answer, file: answer });
 }
 
 // ---- Paths ------------------------------------------------------------------
@@ -178,10 +185,40 @@ function pickedAt(path: string): Folder | File | null {
   return at;
 }
 
+/** Those that were needed lately: each step to one is a question to another
+ * part of the browser. */
+const folders = new Map<string, FileSystemDirectoryHandle>();
+
 async function folder(path: string): Promise<FileSystemDirectoryHandle> {
-  let at = root;
-  for (const part of path ? path.split('/') : []) at = await at.getDirectoryHandle(part);
-  return at;
+  if (!path) return root;
+  const known = folders.get(path);
+  if (known) return known;
+  const [parent, name] = split(path);
+  return remember(path, await (await folder(parent)).getDirectoryHandle(name));
+}
+
+function remember(path: string, it: FileSystemDirectoryHandle) {
+  if (folders.size > 1000) folders.clear();
+  folders.set(path, it);
+  return it;
+}
+
+/** It's another one now, or none, and so are those in it. */
+function forget(path: string) {
+  for (const known of folders.keys()) if (`${known}/`.startsWith(`${path}/`)) folders.delete(known);
+}
+
+/** The page may have deleted what was there. */
+async function makeFolder(path: string) {
+  const [parent, name] = split(path);
+  forget(path);
+  remember(path, await (await folder(parent)).getDirectoryHandle(name, { create: true }));
+}
+
+async function removeFolder(path: string, how?: { recursive: boolean }) {
+  const [parent, name] = split(path);
+  forget(path);
+  await (await folder(parent)).removeEntry(name, how);
 }
 
 /** What's there: a file or a folder. */
@@ -197,21 +234,15 @@ async function find(path: string): Promise<FileSystemHandle> {
   }
 }
 
-async function fileOf(path: string): Promise<File> {
-  const p = pickedAt(path);
-  if (p instanceof File) return p;
-  const handle = await find(path);
-  if (handle.kind !== 'file') throw new Failed(IS_FOLDER);
-  return (handle as FileSystemFileHandle).getFile();
-}
-
-/** A tab that was just closed may have its files open for a moment longer. */
+/** A tab that was just closed may have its files open for a moment longer.
+ * Browsers have different names for that. */
+const IN_USE = ['NoModificationAllowedError', 'InvalidStateError'];
 async function dataOf(handle: FileSystemFileHandle): Promise<FileSystemSyncAccessHandle> {
   for (let tries = 50; ; tries--) {
     try {
       return await handle.createSyncAccessHandle();
     } catch (e) {
-      if ((e as Error).name !== 'NoModificationAllowedError' || tries === 0) throw e;
+      if (!IN_USE.includes((e as Error).name) || tries === 0) throw e;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }
@@ -230,11 +261,73 @@ async function removeFile(path: string) {
 }
 
 type Movable = FileSystemFileHandle & {
-  move?(to: FileSystemDirectoryHandle, name: string): Promise<void>;
+  move(to: FileSystemDirectoryHandle, name: string): Promise<void>;
 };
 
-async function moveFile(from: string, to: string) {
-  const handle = (await find(from)) as Movable;
+let noted = false;
+function note(move: [string, string]) {
+  noted = true;
+  moving.truncate(0);
+  moving.write(encoder.encode(JSON.stringify(move)), { at: 0 });
+  moving.flush();
+}
+
+/** If this fails, it's tried again with the next move. */
+function takeBack() {
+  try {
+    moving.truncate(0);
+    moving.flush();
+    noted = false;
+  } catch (e) {
+    console.error('FileShare:', e);
+  }
+}
+
+/** What the last tab didn't get done. */
+async function finishMove() {
+  const last = new Uint8Array(moving.getSize());
+  moving.read(last, { at: 0 });
+  let move: [string, string] | null = null;
+  try {
+    move = JSON.parse(decoder.decode(last));
+  } catch {
+    // It wasn't noted to the end, so nothing was done yet.
+  }
+  if (move) await replace(...move);
+  takeBack();
+}
+
+const ifThere = (e: unknown) => {
+  if (codeOf(e) !== NOT_THERE) throw e;
+  return null;
+};
+
+/** In steps, each of which can be the last, or fail: what was at `to` is kept
+ * until `from` is there. */
+async function replace(from: string, to: string) {
+  const [parent, name] = split(to);
+  const dir = await folder(parent);
+  const aside = `.${name}.old`;
+  const at = async (path: string) => (await find(path).catch(ifThere)) as Movable | null;
+  const [it, old] = [await at(from), await at(to)];
+  if (it && old) {
+    await dir.removeEntry(aside).catch(ifThere);
+    await old.move(dir, aside);
+  }
+  const last = await at(`${parent}/${aside}`);
+  try {
+    await it?.move(dir, name);
+  } catch (e) {
+    await last?.move(dir, name);
+    throw e;
+  }
+  // If it stays, it's removed the next time.
+  if (it || old) await dir.removeEntry(aside).catch(() => {});
+  else await last?.move(dir, name);
+}
+
+async function moveFile(it: FileSystemHandle, from: string, to: string) {
+  const handle = it as Movable;
   const [parent, name] = split(to);
   const dir = await folder(parent);
   const file = stored.get(from);
@@ -244,21 +337,23 @@ async function moveFile(from: string, to: string) {
   if (old) old.data = null;
   stored.delete(to);
   try {
-    if (!handle.move) throw new Error('not in this browser');
     await handle.move(dir, name);
+    // An earlier one that failed isn't to be done any more.
+    if (noted) takeBack();
   } catch {
-    // Some browsers don't move a file onto another, or not at all.
-    const whole = await handle.getFile();
-    const target = await dataOf(await dir.getFileHandle(name, { create: true }));
-    target.truncate(0);
-    const EACH = 4 << 20;
-    for (let at = 0; at < whole.size; at += EACH) {
-      target.write(new Uint8Array(reader.readAsArrayBuffer(whole.slice(at, at + EACH))), { at });
+    // Some browsers don't move a file onto another. If the tab is closed before
+    // it's done, the rest is done at the next start.
+    note([from, to]);
+    try {
+      await replace(from, to);
+    } catch (e) {
+      // By the next start, `from` may be something else.
+      if (await find(to).then(() => true, () => false)) takeBack();
+      // Who has it open goes on with it.
+      if (file) file.data = await dataOf(it as FileSystemFileHandle).catch(() => null);
+      throw e;
     }
-    target.flush();
-    target.close();
-    const [before, was] = split(from);
-    await (await folder(before)).removeEntry(was);
+    takeBack();
   }
   if (file) {
     stored.delete(from);
@@ -447,6 +542,8 @@ const calls: Record<FileCall, (...args: never[]) => number | Promise<number>> = 
       const entry = new Uint8Array(24 + encoded.length);
       const v = new DataView(entry.buffer);
       v.setBigUint64(0, BigInt(i + 1), true);
+      // With none, each is looked for.
+      v.setBigUint64(8, 1n, true);
       v.setUint32(16, encoded.length, true);
       v.setUint8(20, kind);
       entry.set(encoded, 24);
@@ -532,15 +629,13 @@ const calls: Record<FileCall, (...args: never[]) => number | Promise<number>> = 
     } catch (e) {
       if (codeOf(e) !== NOT_THERE) throw e;
     }
-    const [parent, name] = split(path);
-    await (await folder(parent)).getDirectoryHandle(name, { create: true });
+    await makeFolder(path);
     return OK;
   },
   path_remove_directory: async (fd: number, at: number, length: number) => {
     const path = named(fd, at, length);
     if ((await find(path)).kind !== 'directory') return NOT_FOLDER;
-    const [parent, name] = split(path);
-    await (await folder(parent)).removeEntry(name);
+    await removeFolder(path);
     return OK;
   },
   path_unlink_file: async (fd: number, at: number, length: number) => {
@@ -553,12 +648,11 @@ const calls: Record<FileCall, (...args: never[]) => number | Promise<number>> = 
     if (from === target) return OK;
     const what = await find(from);
     if (what.kind === 'file') {
-      await moveFile(from, target);
+      await moveFile(what, from, target);
       return OK;
     }
     // No browser moves folders.
-    const [parent, name] = split(target);
-    await (await folder(parent)).getDirectoryHandle(name, { create: true });
+    await makeFolder(target);
     const inside: [string, string][] = [[from, target]];
     for (let i = 0; i < inside.length; i++) {
       const [a, b] = inside[i];
@@ -568,15 +662,14 @@ const calls: Record<FileCall, (...args: never[]) => number | Promise<number>> = 
       const all: [string, FileSystemHandle][] = [];
       for await (const entry of dir.entries()) all.push(entry);
       for (const [name, what] of all) {
-        if (what.kind === 'file') await moveFile(`${a}/${name}`, `${b}/${name}`);
+        if (what.kind === 'file') await moveFile(what, `${a}/${name}`, `${b}/${name}`);
         else {
-          await (await folder(b)).getDirectoryHandle(name, { create: true });
+          await makeFolder(`${b}/${name}`);
           inside.push([`${a}/${name}`, `${b}/${name}`]);
         }
       }
     }
-    const [before, was] = split(from);
-    await (await folder(before)).removeEntry(was, { recursive: true });
+    await removeFolder(from, { recursive: true });
     return OK;
   },
 };

@@ -1,15 +1,14 @@
 //! JSON-RPC 2.0 wire types and method request/response payloads matching `docs/IPC.md`.
 
 use fileshare_core::{
-    discovery::PeerRecord,
-    engine::{Event, TransferSummary},
+    engine::{Event, Ranges, Version},
     id::PeerId,
-    manifest::TransferId,
-    store::{FilePriority, PeerEntry, RateLimits},
+    manifest::{without_mark, Share, TransferId},
+    store::{path, FilePriority, PeerEntry, RateLimits},
     transport::Address,
 };
 use serde::{Deserialize, Deserializer, Serialize};
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 pub const JSONRPC_VERSION: &str = "2.0";
 
@@ -119,7 +118,7 @@ impl RpcNotification {
 #[derive(Clone, Debug)]
 pub enum ServerMessage {
     Response(RpcResponse),
-    Notification(RpcNotification),
+    Notification(Box<RpcNotification>),
 }
 
 pub fn decode_server_message(line: &str) -> Result<ServerMessage, serde_json::Error> {
@@ -140,6 +139,10 @@ pub mod methods {
     pub const SUBSCRIBE: &str = "subscribe";
     pub const TRANSFERS_LIST: &str = "transfers.list";
     pub const TRANSFERS_GET: &str = "transfers.get";
+    pub const TRANSFERS_FILES: &str = "transfers.files";
+    pub const TRANSFERS_BROWSE: &str = "transfers.browse";
+    pub const TRANSFERS_BROUGHT: &str = "transfers.brought";
+    pub const TRANSFERS_PICKED: &str = "transfers.picked";
     pub const TRANSFERS_MAP: &str = "transfers.map";
     pub const SEND: &str = "send";
     pub const ACCEPT: &str = "accept";
@@ -147,6 +150,7 @@ pub mod methods {
     pub const PAUSE: &str = "pause";
     pub const RESUME: &str = "resume";
     pub const RETRY: &str = "retry";
+    pub const FINISH_WITHOUT: &str = "finish_without";
     pub const TRANSFERS_SET_LIMIT: &str = "transfers.set_limit";
     pub const TRANSFERS_SET_PRIORITY: &str = "transfers.set_priority";
     pub const TRANSFERS_ALLOW_METERED: &str = "transfers.allow_metered";
@@ -157,6 +161,7 @@ pub mod methods {
     pub const PEERS_UPDATE: &str = "peers.update";
     pub const PEERS_ADD: &str = "peers.add";
     pub const PEERS_NEARBY: &str = "peers.nearby";
+    pub const PEERS_DISCOVERABLE: &str = "peers.discoverable";
     pub const PEERS_REMOVE: &str = "peers.remove";
     pub const PEERS_BLOCK: &str = "peers.block";
     pub const CODE_CREATE: &str = "code.create";
@@ -181,6 +186,10 @@ pub struct StatusResult {
     pub listen: Vec<Address>,
     pub discovery: Vec<String>,
     pub version: String,
+    /// The folder with its key, its contacts and its transfers. Whoever stops it
+    /// waits for its lock there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
     /// The network is metered (mobile data ...), as far as we can tell.
     #[serde(default)]
     pub metered: bool,
@@ -190,6 +199,24 @@ pub struct StatusResult {
     /// App-wide speed limits.
     #[serde(default)]
     pub limits: RateLimits,
+    /// Devices it's connected to.
+    #[serde(default)]
+    pub connected: Vec<PeerId>,
+    /// Those whose version of FileShare is too different to send each other files.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub versions: HashMap<PeerId, Version>,
+    /// The servers through which devices find each other, if any are used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servers: Option<Servers>,
+    /// Settings were changed that only count once FileShare was started again.
+    #[serde(default)]
+    pub restart: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Servers {
+    pub set: usize,
+    pub connected: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,7 +232,7 @@ pub struct SetLimitParams {
 pub struct SetPriorityParams {
     #[serde(deserialize_with = "de_transfer_id")]
     pub id: TransferId,
-    pub files: Vec<u32>,
+    pub files: Ranges,
     pub priority: FilePriority,
 }
 
@@ -229,18 +256,45 @@ pub struct TransferIdParams {
     pub id: TransferId,
 }
 
+/// Some of the files of a transfer, from this one on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesParams {
+    #[serde(deserialize_with = "de_transfer_id")]
+    pub id: TransferId,
+    /// `transfers.browse`: what's in this one, `a/b`. Empty for what's outermost.
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub from: u64,
+    #[serde(default = "a_page")]
+    pub most: usize,
+}
+
+/// Where a file is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathParams {
+    #[serde(with = "path")]
+    pub path: PathBuf,
+}
+
+fn a_page() -> usize {
+    1000
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendParams {
     pub to: String,
+    #[serde(with = "path::all")]
     pub paths: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from_identity: Option<String>,
     /// The modules that may change what's sent, by their ids. Without this,
     /// those that always do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modules: Option<Vec<String>>,
+    /// Who else is sent the same, and passes on what they have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<Share>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,26 +306,24 @@ pub struct SendResult {
 pub struct AcceptParams {
     #[serde(deserialize_with = "de_transfer_id")]
     pub id: TransferId,
+    /// Which of its files, by their numbers. All without this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub files: Option<Vec<u32>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Ranges>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "path::option"
+    )]
     pub dest_dir: Option<PathBuf>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RejectParams {
-    #[serde(deserialize_with = "de_transfer_id")]
-    pub id: TransferId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelParams {
     #[serde(deserialize_with = "de_transfer_id")]
     pub id: TransferId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    /// Delete what's complete already, too.
+    #[serde(default)]
+    pub delete: bool,
 }
 
 fn de_transfer_id<'de, D>(de: D) -> std::result::Result<TransferId, D::Error>
@@ -304,12 +356,22 @@ where
     }
 }
 
-fn deserialize_double_option<'de, T, D>(de: D) -> std::result::Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Deserialize::deserialize(de).map(Some)
+/// Another one, or none any more. Its name may be no text.
+mod folder {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        to: &Option<Option<PathBuf>>,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        path::option::serialize(&to.clone().flatten(), s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<Option<Option<PathBuf>>, D::Error> {
+        path::option::deserialize(d).map(Some)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,21 +384,229 @@ pub struct PeersUpdateParams {
     pub verified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_accept: Option<bool>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_double_option"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "folder")]
     pub dest_dir: Option<Option<PathBuf>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_double_option"
-    )]
-    pub preferred_identity: Option<Option<String>>,
     /// Speed limits for this device (replaces the previous ones).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<RateLimits>,
+    /// Always ask about its files, whatever else lets them be taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<bool>,
+}
+
+impl PeersUpdateParams {
+    /// Nothing changes about this one yet.
+    pub fn of(peer: PeerId) -> Self {
+        Self {
+            peer,
+            name: None,
+            verified: None,
+            auto_accept: None,
+            dest_dir: None,
+            limits: None,
+            asks: None,
+        }
+    }
+}
+
+/// Someone who can be sent to, as the user has it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Known {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The same without what tells them from others who are called that, if
+    /// there are any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain: Option<String>,
+    /// Their files are taken without asking, from where it's sure that it's them.
+    pub accepts: bool,
+    /// All that lead to them. The first is the one to use.
+    pub ways: Vec<Way>,
+}
+
+/// One way to reach someone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Way {
+    /// What `send` takes: a device's key, or `<module>://...`.
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub sure: bool,
+}
+
+impl Known {
+    /// Everyone who can be sent to, as a FileShare that has them says.
+    pub async fn all(of: &dyn crate::Backend) -> crate::Result<Vec<Self>> {
+        let all = of.call_ext("people.list", serde_json::Value::Null).await?;
+        Ok(serde_json::from_value(all)?)
+    }
+
+    /// The devices, of which only those have `auto_accept` whose files are
+    /// taken without asking, whyever.
+    pub async fn devices(of: &dyn crate::Backend) -> crate::Result<Vec<PeerEntry>> {
+        let mut devices = of.peers_list().await?;
+        if let Ok(all) = Self::all(of).await {
+            for p in &mut devices {
+                p.auto_accept = p.peer.is_some_and(|id| Self::taken(&all, &id.to_string()));
+            }
+        }
+        Ok(devices)
+    }
+
+    /// The ways to whom the user means by `name`: someone, or one of the ways to
+    /// them. That's what they're shown as, or else what several of them are
+    /// called.
+    pub fn called<'a>(all: &'a [Self], name: &str) -> Vec<&'a Way> {
+        let they = |name_of: fn(&Self) -> &Option<String>| -> Vec<&Way> {
+            let named = |p: &&Self| name_of(p).as_deref() == Some(name);
+            all.iter()
+                .filter(named)
+                .filter_map(|p| p.ways.first())
+                .collect()
+        };
+        let mut found = they(|p| &p.name);
+        if found.is_empty() {
+            found = they(|p| &p.plain);
+        }
+        if found.is_empty() {
+            found = Self::ways_called(all, name);
+        }
+        // Who was checked rather than who just says so.
+        if found.iter().any(|w| w.sure) {
+            found.retain(|w| w.sure);
+        }
+        found
+    }
+
+    /// Those of all ways that are called that, in the same way.
+    pub fn ways_called<'a>(all: &'a [Self], name: &str) -> Vec<&'a Way> {
+        let ways = || all.iter().flat_map(|p| &p.ways);
+        let shown: Vec<_> = ways().filter(|w| w.name.as_deref() == Some(name)).collect();
+        if !shown.is_empty() {
+            return shown;
+        }
+        let plain = |w: &&Way| {
+            let (shown, peer) = (w.name.as_deref(), w.to.parse().ok());
+            shown.zip(peer).and_then(|(n, p)| without_mark(n, &p)) == Some(name)
+        };
+        ways().filter(plain).collect()
+    }
+
+    /// Who's at `at`, and the way to it. An account may have several devices,
+    /// which may be somebody's too.
+    pub fn at<'a>(all: &'a [Self], at: &str) -> Option<(&'a Self, &'a Way)> {
+        let ways = all.iter().flat_map(|p| p.ways.iter().map(move |w| (p, w)));
+        let leads = ways.filter(|(_, w)| {
+            let rest = at.strip_prefix(&w.to);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+        leads.max_by_key(|(_, w)| w.to.len())
+    }
+
+    /// What someone's in a group as: only a FileShare device can pass on what
+    /// it's sent.
+    pub fn in_groups(&self) -> Option<&str> {
+        let device = |w: &&Way| w.to.parse::<PeerId>().is_ok();
+        let way = self.ways.iter().find(device).or(self.ways.first());
+        way.map(|w| w.to.as_str())
+    }
+
+    /// Whether what's sent from there is taken without asking.
+    pub fn taken(all: &[Self], at: &str) -> bool {
+        Self::at(all, at).is_some_and(|(they, way)| they.accepts && way.sure)
+    }
+}
+
+/// Several people who can be sent to at once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    /// `group://...`: what [`Self::send`] takes.
+    pub to: String,
+    pub name: String,
+    /// Who made it, and says who's in it. None if that's the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<GroupPerson>,
+    /// The user was asked to be in it, and hasn't answered.
+    #[serde(default)]
+    pub asks: bool,
+    /// Everyone else.
+    pub people: Vec<GroupPerson>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupPerson {
+    /// What `send` takes.
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// They pass on what's sent to the group, or don't want to. None: they
+    /// haven't said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shares: Option<bool>,
+    /// They did, and don't want to any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left: bool,
+    /// Their device doesn't know of the group yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unheard: bool,
+    /// Who made the group let them in since the user joined, or last heard who
+    /// is in it. Nothing's sent to the group until the user was told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new: bool,
+}
+
+/// What became of sending to one of a group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sent {
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<TransferId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Sent {
+    /// Who isn't sent anything, and why: the same reason once.
+    pub fn missed(all: &[Self]) -> Option<String> {
+        let mut why: Vec<(&str, Vec<&str>)> = Vec::new();
+        for (sent, e) in all.iter().filter_map(|s| Some((s, s.error.as_deref()?))) {
+            let who = sent.name.as_deref().unwrap_or(&sent.to);
+            match why.iter_mut().find(|(known, _)| *known == e) {
+                Some((_, people)) => people.push(who),
+                None => why.push((e, vec![who])),
+            }
+        }
+        let said = why.iter().map(|(why, who)| {
+            let (last, rest) = who.split_last().expect("one at least");
+            match rest {
+                [] => format!("Not sent to {last}: {why}"),
+                _ => format!("Not sent to {} and {last}: {why}", rest.join(", ")),
+            }
+        });
+        let said: Vec<_> = said.collect();
+        (!said.is_empty()).then(|| said.join(" "))
+    }
+}
+
+impl Group {
+    pub const SCHEME: &str = "group://";
+
+    pub fn id(&self) -> Option<TransferId> {
+        self.to.strip_prefix(Self::SCHEME)?.parse().ok()
+    }
+
+    pub async fn all(of: &dyn crate::Backend) -> crate::Result<Vec<Self>> {
+        let all = of.call_ext("groups.list", serde_json::Value::Null).await?;
+        Ok(serde_json::from_value(all)?)
+    }
+
+    /// Send to everyone in it, `p.to`. An error only if nobody's sent anything.
+    pub async fn send(of: &dyn crate::Backend, p: SendParams) -> crate::Result<Vec<Sent>> {
+        let sent = of.call_ext("groups.send", serde_json::to_value(p)?).await?;
+        Ok(serde_json::from_value(sent)?)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,6 +648,11 @@ pub struct PeerParams {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverableParams {
+    pub secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeersBlockParams {
     #[serde(deserialize_with = "de_peer_id")]
     pub peer: PeerId,
@@ -416,6 +691,47 @@ pub struct ConfigSetParams {
     pub value: serde_json::Value,
 }
 
-pub type TransfersListResult = Vec<TransferSummary>;
-pub type PeersListResult = Vec<PeerEntry>;
-pub type PeersNearbyResult = Vec<PeerRecord>;
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    /// The names of some files aren't text.
+    #[test]
+    fn a_name_that_isnt_text() {
+        fn same<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(it: T) {
+            let there = serde_json::to_string(&it).unwrap();
+            assert_eq!(serde_json::from_str::<T>(&there).unwrap(), it);
+        }
+        let text = PathBuf::from("/a/b");
+        let odd = PathBuf::from(std::ffi::OsString::from_vec(b"/a/Caf\xe9".into()));
+        same(SendParams {
+            paths: vec![text.clone(), odd.clone()],
+            ..Default::default()
+        });
+        for dir in [None, Some(text), Some(odd)] {
+            same(AcceptParams {
+                id: TransferId([1; 16]),
+                files: None,
+                dest_dir: dir.clone(),
+            });
+            let update = |dest_dir| PeersUpdateParams {
+                peer: PeerId([1; 32]),
+                name: None,
+                verified: None,
+                auto_accept: None,
+                dest_dir,
+                limits: None,
+                asks: None,
+            };
+            same(update(Some(dir.clone())));
+            same(update(None));
+            serde_json::to_string(&Event::FileCompleted {
+                id: TransferId([1; 16]),
+                index: 0,
+                path: dir.unwrap_or_default(),
+            })
+            .unwrap();
+        }
+    }
+}

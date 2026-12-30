@@ -1,7 +1,4 @@
-use crate::{
-    config::DaemonConfig,
-    module::{Module, Setup},
-};
+use crate::module::{Module, Setup};
 use async_trait::async_trait;
 use fileshare_core::{
     engine::change::{Zstd, ZSTD},
@@ -25,8 +22,8 @@ impl Module for Compression {
             &[Capability::Pack],
         )
     }
-    fn on(&self, cfg: &DaemonConfig) -> bool {
-        cfg.node.compress
+    fn setting(&self) -> Option<&'static str> {
+        Some("node.compress")
     }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         setup.changers.add(Arc::new(Zstd));
@@ -49,8 +46,8 @@ impl Module for Dedup {
             &[Capability::Keep],
         )
     }
-    fn on(&self, cfg: &DaemonConfig) -> bool {
-        cfg.node.dedup
+    fn setting(&self) -> Option<&'static str> {
+        Some("node.dedup")
     }
     async fn register(&self, _: &mut Setup) -> Result<()> {
         Ok(())

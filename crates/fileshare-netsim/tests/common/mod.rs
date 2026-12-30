@@ -1,10 +1,10 @@
 #![allow(dead_code)]
 
 use fileshare_core::{
+    cdc::How,
     discovery::MemDiscovery,
-    engine::{AcceptOptions, Node, NodeBuilder, NodeConfig, SendOptions, TransferSummary},
+    engine::{AcceptOptions, Node, NodeBuilder, NodeConfig, SendOptions, Status, TransferSummary},
     manifest::TransferId,
-    store::Status,
     transport::{Address, Transport},
     Identity,
 };
@@ -131,7 +131,7 @@ impl SimPeer {
 
 pub fn fast_node_config(root: &Path) -> NodeConfig {
     let mut c = NodeConfig::new(root.join("state"), root.join("downloads"));
-    c.chunk_size = DEFAULT_CHUNK_SIZE;
+    c.cut = How::Each(DEFAULT_CHUNK_SIZE);
     c.max_inflight = 16;
     c.request_timeout = Duration::from_secs(4);
     c.idle_timeout = Duration::from_secs(12);
@@ -141,7 +141,7 @@ pub fn fast_node_config(root: &Path) -> NodeConfig {
     c.reconnect_base = Duration::from_millis(40);
     c.reconnect_max = Duration::from_millis(800);
     c.tick = Duration::from_millis(50);
-    c.flush_every = 4;
+    c.flush_every = 64 << 10;
     c
 }
 
@@ -344,8 +344,8 @@ pub async fn wait_status(
             }
             if tokio::time::Instant::now() >= deadline {
                 panic!(
-                    "timeout ({timeout:?}) waiting for {what}; state: {:?} {}/{} (paused_local={}, paused_remote={})",
-                    t.status, t.bytes_done, t.bytes_total, t.paused_local, t.paused_remote
+                    "timeout ({timeout:?}) waiting for {what}; state: {:?} {}/{} {:?}",
+                    t.status, t.bytes_done, t.bytes_total, t.waits
                 );
             }
         } else if tokio::time::Instant::now() >= deadline {
@@ -369,7 +369,6 @@ pub async fn send_and_accept(
             vec![src_path.to_path_buf()],
             SendOptions {
                 message: Some("netsim".into()),
-                chunk_size: None,
                 ..Default::default()
             },
         )
@@ -396,6 +395,21 @@ pub async fn send_and_accept(
     id
 }
 
+/// What's left of a transfer is deleted a moment after it's over.
+pub fn assert_nothing_left(folder: &std::path::Path) {
+    let left = || {
+        let mut all = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        all.find(|e| e.file_name().to_string_lossy().starts_with(".fileshare-"))
+    };
+    for _ in 0..500 {
+        if left().is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("staging left behind: {:?}", left());
+}
+
 /// Assert byte-exact output, zero staging leftovers, and zero unexpected files
 /// inside `dest_dir`.
 pub fn assert_received_tree_exact(dest_dir: &Path, expected: &[(String, Vec<u8>)]) {
@@ -404,6 +418,7 @@ pub fn assert_received_tree_exact(dest_dir: &Path, expected: &[(String, Vec<u8>)
         expected_map.insert(rel.clone(), data);
     }
 
+    assert_nothing_left(dest_dir);
     let mut found_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     collect_dir_files(dest_dir, dest_dir, &mut found_files);
 
@@ -431,15 +446,6 @@ pub fn assert_received_tree_exact(dest_dir: &Path, expected: &[(String, Vec<u8>)
             .filter(|k| !expected_map.contains_key(*k))
             .collect::<Vec<_>>()
     );
-
-    // Ensure no `.fileshare-*` staging entries remain anywhere under dest_dir.
-    for entry in std::fs::read_dir(dest_dir).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-        assert!(
-            !name.starts_with(".fileshare-"),
-            "staging directory left behind: {name}"
-        );
-    }
 }
 
 fn collect_dir_files(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {

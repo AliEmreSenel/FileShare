@@ -11,7 +11,7 @@
 
 ## Prerequisites
 
-- Rust stable toolchain (`rustc >= 1.94` recommended by Tauri 2 plugins) + Cargo
+- Rust stable toolchain (`rustc >= 1.98`) + Cargo
 - [Bun](https://bun.sh/) (or Node 22+)
 - Install frontend packages:
   ```sh
@@ -86,15 +86,11 @@ cd apps/desktop
 bun install
 bun run build
 bunx tauri android init
+python3 scripts/android-patch.py src-tauri/gen/android
 bunx tauri android build --apk
 ```
 
-### Share-sheet plan on Android
-
-Tauri 2 does not ship a first-party OS share-sheet plugin out of the box. The planned integration for `src-tauri/gen/android`:
-
-1. Add `ACTION_SEND` / `ACTION_SEND_MULTIPLE` `<intent-filter>` entries to `AndroidManifest.xml`.
-2. In `MainActivity.kt`, copy incoming `content://` URIs into the app cache directory (since `fileshare-core` reads local file paths) and pass the resolved paths to Rust via JNI / `fileshare://` or `BackendService::push_shared_paths`, which the frontend already drains via `take_pending_shared_paths`.
+`android-patch.py` puts what's in `apps/desktop/android` into the generated project: the share sheet, transfers in the background, Bluetooth, keys in the Android keystore, and the permissions they need. Without it the app builds, but has none of that.
 
 ---
 
@@ -111,13 +107,7 @@ bunx tauri ios init
 bunx tauri ios build
 ```
 
-### Share-extension plan on iOS
-
-Because iOS extensions run in a separate process:
-
-1. Add an iOS Share Extension target (`ShareExtension`) and an App Group (`group.io.fileshare.desktop`) in the generated Xcode project.
-2. Have the Share Extension copy shared items into the shared App Group container and open `fileshare://share` via `extensionContext.open(...)`.
-3. Handle `fileshare://share` in `apps/desktop/src-tauri/src/lib.rs` (via `on_open_url`), enqueueing the staged file paths into `BackendService::push_shared_paths` so the Send modal opens pre-populated.
+This project has none of the Swift parts in `apps/desktop/ios` (share sheet, transfers in the background, answering offers from a notification). The app with all of it is built with `xtool`, as below.
 
 ---
 

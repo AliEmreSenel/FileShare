@@ -14,12 +14,10 @@ http_bind = "0.0.0.0:8080"
 data_dir = "data"
 
 [rendezvous]
-# Enable the v2 rendezvous/signalling/relay/mailbox WebSocket endpoint at /v2/ws.
+# Enable the v2 rendezvous/signalling/relay WebSocket endpoint at /v2/ws.
 enabled = true
 # Enable relay channels over /v2/ws.
 relay_enabled = true
-# Enable opt-in sealed mailbox storage over /v2/ws.
-mailbox_enabled = true
 # Also accept QUIC rendezvous/relay connections (`quic://<host>:4433`) over UDP.
 quic_enabled = false
 quic_bind = "0.0.0.0:4433"
@@ -27,7 +25,6 @@ quic_bind = "0.0.0.0:4433"
 # identity_path = "data/server_identity.key"
 max_connections_per_peer = 16
 max_total_records = 100000
-max_total_mailbox_bytes = 268435456
 # Open WebSocket sessions, counted from the first byte (before auth). 0 = unlimited.
 max_total_connections = 10000
 # Per client IP (IPv6 per /64).
@@ -40,8 +37,6 @@ trust_proxy_headers = false
 max_signal_bytes = 16384
 relay_bytes_per_sec = 5242880
 relay_max_channels = 8
-mailbox_max_bytes = 1048576
-mailbox_max_items = 32
 nameplate_ttl_secs = 600
 record_ttl_secs = 3600
 # Optional explicit STUN/TURN URIs advertised in the rendezvous challenge.
@@ -61,8 +56,6 @@ access = "open"
 require = "either"
 # Peer ids whose passes are accepted; "self" is this server's identity.
 trusted_issuers = []
-# Optional operator group names advertised to peers and usable in v2 group passes.
-groups = []
 # Totals across all peers. 0 = unlimited.
 global_bytes_per_sec = 0
 max_total_channels = 0
@@ -98,6 +91,10 @@ urls = []
 # advertise_ip = "203.0.113.10"
 # UDP ports for relayed sockets (publish the same range from a container).
 # relay_ports = [49160, 49200]
+# Relayed sockets at once: one for each of these ports unless it's set. And for
+# one address, which may be that of a whole mobile network: at most half of all.
+# max_allocations = 41
+max_allocations_per_ip = 64
 # TURN REST shared secret (>= 16 bytes) and/or static users. With a secret,
 # every client that may use the relay gets its own TURN login after it
 # authenticates (`turn:<public_host>:<bind port>` unless `urls` is set),

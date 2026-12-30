@@ -1,16 +1,20 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import Sheet from './Sheet.svelte';
   import Avatar from './Avatar.svelte';
+  import CopyButton from './CopyButton.svelte';
   import ModuleSettings from './ModuleSettings.svelte';
-  import { api, baseName, isMac, isMobile, isWeb, pickDestinationFolder } from '../lib/api';
-  import { modules, waysToConnect } from '../lib/via';
+  import { follow } from '../lib/page';
+  import { api, askToNotify, baseName, isMobile, isWeb, mayNotify, pickDestinationFolder } from '../lib/api';
+  import type { MayNotify } from '../lib/host';
+  import Toggle from './Toggle.svelte';
+  import { PASS_ON_MEANS, passesOn, passOn } from '../lib/relay';
+  import { unnamed } from '../lib/via';
   import { formatBytes, formatLimit, LIMIT_PRESETS } from '../lib/format';
   import type {
     AppConfig,
+    Blocked,
     GuiStatus,
-    IdentityInfo,
-    PeerEntry,
     QrPayload,
   } from '../lib/types';
 
@@ -24,111 +28,105 @@
 
   let cfg: AppConfig | null = null;
   let name = status?.name ?? '';
+  let known = name;
+  $: [name, known] = follow(name, known, status?.name ?? '');
   let qr: QrPayload | null = null;
-  let restartNeeded = false;
-  let identities: IdentityInfo[] = [];
-  let newIdentityLabel = '';
-  let blocked: PeerEntry[] = [];
-  /** The identity waiting for "Delete" to be confirmed. */
-  let deleting: string | null = null;
+  let blocked: Blocked[] = [];
+  /** Nothing where there's no such thing. */
+  let atLogin: boolean | null = null;
 
   async function refreshBlocked() {
-    blocked = (await api.listPeers().catch(() => [])).filter((p) => p.blocked && p.peer);
+    blocked = await api.peopleBlocked().catch(() => []);
   }
 
-  async function unblock(peer: string) {
+  async function unblock(way: string) {
     try {
-      await api.blockPeer(peer, false);
+      await api.peopleBlock(way, false);
       await refreshBlocked();
     } catch (e) {
       onNotify('error', String(e));
     }
   }
 
-  async function refreshIdentities() {
-    const res = await api.identitiesList().catch(() => null);
-    identities = res?.identities ?? [];
+  let notifies: MayNotify = 'yes';
+  async function setNotify(key: 'gui.notify_offers' | 'gui.notify_completions', on: boolean) {
+    if (on && notifies === 'ask') notifies = await askToNotify().catch(() => 'no' as const);
+    await set(key, on);
+  }
+
+  async function setAtLogin(on: boolean) {
+    try {
+      atLogin = await api.startAtLogin(on);
+    } catch (e) {
+      onNotify('error', String(e));
+    }
   }
 
   onMount(async () => {
-    cfg = await api.getConfig().catch(() => null);
-    await Promise.all([refreshIdentities(), refreshBlocked()]);
+    void mayNotify().then((may) => (notifies = may), () => {});
+    void api.startAtLogin().then((is) => (atLogin = is), () => {});
+    cfg = await api.getConfig().catch((e) => {
+      onNotify('error', `Couldn't load all settings: ${String(e)}`);
+      return null;
+    });
+    await refreshBlocked();
   });
 
-  async function set(key: string, value: unknown, needsRestart = false) {
+  let advanced = false;
+  /** Choices and text start over when they couldn't be changed: they stay as
+   * they were put otherwise. */
+  let refused = 0;
+
+  const set = (key: string, value: unknown) => change(() => api.setConfig(key, value));
+  async function change(how: () => Promise<AppConfig>) {
     try {
-      cfg = await api.setConfig(key, value);
-      if (needsRestart) restartNeeded = true;
+      cfg = await how();
+      await onStatusChanged();
     } catch (e) {
+      refused++;
       onNotify('error', `Could not change setting: ${String(e)}`);
     }
   }
 
   const limitChoices = (cur?: number | null) => [...new Set([...LIMIT_PRESETS, ...(cur ? [cur] : [])])].sort((a, b) => a - b);
-  async function setLimit(key: 'node.upload_limit' | 'node.download_limit', v: string) {
-    await set(key, v ? Number(v) : null);
-    await onStatusChanged();
-  }
+  const setLimit = (key: 'node.upload_limit' | 'node.download_limit', v: string) => set(key, v ? Number(v) : null);
+
+  // Closed with the keyboard, say: the field doesn't lose the focus first.
+  onDestroy(saveName);
 
   async function saveName() {
     const n = name.trim();
-    if (n === (status?.name ?? '')) return;
-    await set('node.display_name', n || null, true);
-    await onStatusChanged();
+    if (n === known) return;
+    await set('node.display_name', n || null);
   }
 
   async function toggleQr() {
-    qr = qr ? null : await api.myQr().catch(() => null);
+    try {
+      qr = qr ? null : await api.myQr();
+    } catch (e) {
+      onNotify('error', String(e));
+    }
   }
 
   async function changeDownloads() {
     const picked = await pickDestinationFolder(status?.download_dir);
-    if (picked) {
-      await set('node.download_dir', picked);
-      await onStatusChanged();
-    }
+    if (picked) await set('node.download_dir', picked);
   }
 
-  let busy = false;
-
-  async function createIdentity(e: SubmitEvent) {
-    e.preventDefault();
-    const label = newIdentityLabel.trim();
-    if (!label) return;
-    busy = true;
+  let restarting = false;
+  async function restart() {
+    restarting = true;
     try {
-      await api.identitiesCreate(label);
-      newIdentityLabel = '';
-      await refreshIdentities();
-      onNotify('success', `Created identity "${label}".`);
-    } catch (err) {
-      onNotify('error', String(err));
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function setDefaultIdentity(slug: string) {
-    try {
-      await api.identitiesSetDefault(slug);
-      await refreshIdentities();
-      restartNeeded = true;
+      await api.restartApp();
     } catch (e) {
-      onNotify('error', String(e));
+      onNotify('error', `Couldn't start again: ${String(e)}`);
     }
+    restarting = false;
   }
 
-  async function deleteIdentity(slug: string) {
-    deleting = null;
-    try {
-      await api.identitiesDelete(slug);
-      await refreshIdentities();
-    } catch (e) {
-      onNotify('error', String(e));
-    }
-  }
+  $: relays = cfg ? passesOn(cfg) : '';
 
-  $: switches = cfg?.discovery && cfg?.transports ? waysToConnect($modules, cfg) : [];
+  const list = (text: string) => text.split(',').map((s) => s.trim()).filter(Boolean);
 </script>
 
 <Sheet title="Settings" {onClose}>
@@ -148,55 +146,28 @@
     </button>
     {#if qr}
       {#if qr.svg}<div class="qr">{@html qr.svg}</div>{/if}
-      <button type="button" class="btn plain" onclick={() => navigator.clipboard?.writeText(qr!.uri)}>
-        Copy link
-      </button>
+      <CopyButton text={qr.uri} label="Copy link" />
     {/if}
   </div>
 
-  {#if restartNeeded}
-    <p class="restart">Some changes apply the next time FileShare starts.</p>
-  {/if}
-
-  {#if identities.length > 0}
-    <h3 class="group-title">Identities ({identities.length})</h3>
-    <div class="group">
-      {#each identities as id (id.slug)}
-        {#if deleting === id.slug}
-          <div class="cell confirm">
-            <span class="cell-main">
-              <span class="cell-title">Delete {id.label}?</span>
-              <span class="cell-sub">Its key is erased for good. Contacts who know you as {id.label} can't reach you as it again.</span>
-            </span>
-            <button type="button" class="btn" onclick={() => (deleting = null)}>Keep</button>
-            <button type="button" class="btn danger" onclick={() => deleteIdentity(id.slug)}>Delete</button>
-          </div>
-        {:else}
-          <div class="cell">
-            <span class="cell-main">
-              <span class="cell-title">{id.label} {id.is_default ? '· Default' : ''}</span>
-              <span class="cell-sub mono">{id.slug} · {id.fingerprint}</span>
-            </span>
-            {#if !id.is_default}
-              <button type="button" class="btn plain" onclick={() => setDefaultIdentity(id.slug)}>
-                Default
-              </button>
-              <button type="button" class="btn plain" onclick={() => (deleting = id.slug)}>
-                Delete
-              </button>
-            {/if}
-          </div>
-        {/if}
-      {/each}
-      <form class="cell form" onsubmit={createIdentity}>
-        <input class="input" placeholder="New identity name (e.g. Work)" bind:value={newIdentityLabel} />
-        <button type="submit" class="btn" disabled={busy || !newIdentityLabel.trim()}>Add</button>
-      </form>
+  {#if status?.restart}
+    <div class="restart">
+      {#if isMobile && !isWeb}
+        Some changes only count once you close FileShare and open it again.
+      {:else}
+        <span>Some changes only count once FileShare has started again. Transfers go on after that.</span>
+        <button type="button" class="btn" disabled={restarting} onclick={restart}>{isWeb ? 'Reload' : 'Restart'}</button>
+      {/if}
     </div>
   {/if}
 
   <h3 class="group-title">This device</h3>
   <div class="group">
+    {#if cfg?.discovery}
+      <Toggle title="Visible to people nearby" on={cfg.discovery.discoverable} onSet={(on) => set('discovery.discoverable', on)}>
+        People you don't know can see this device and offer you files. Your contacts always can.
+      </Toggle>
+    {/if}
     {#if !isMobile && !isWeb && status}
       <button type="button" class="cell" onclick={changeDownloads}>
         <span class="cell-main">
@@ -206,206 +177,135 @@
         <span class="btn plain">Change</span>
       </button>
     {/if}
-    <button type="button" class="cell" onclick={onOpenRelays}>
-      <span class="cell-main">
-        <span class="cell-title">Relays & passes</span>
-        <span class="cell-sub">Discover relays, manage groups, star preferred relays, and issue passes</span>
-      </span>
-      <span class="btn plain">Open</span>
-    </button>
-    {#if cfg?.relay}
-      <label class="cell">
-        <span class="cell-main">
-          <span class="cell-title">Act as a relay</span>
-          <span class="cell-sub">Pass along transfers for people you trust when they can't connect directly</span>
-        </span>
-        <span class="switch">
-          <input
-            type="checkbox"
-            checked={cfg.relay.serve !== 'off'}
-            onchange={(e) => set('relay.serve', e.currentTarget.checked ? 'auto' : 'off', true)}
-          />
-          <span></span>
-        </span>
-      </label>
-    {/if}
-    {#if cfg?.mailbox}
-      <label class="cell">
-        <span class="cell-main">
-          <span class="cell-title">Deliver to people who are offline</span>
-          <span class="cell-sub">
-            {cfg.discovery.rendezvous_servers.length === 0
-              ? 'Needs a FileShare server (Advanced → Servers).'
-              : `Files up to ${formatBytes(cfg.mailbox.max_bytes)} wait on your FileShare server, sealed so only they can open them, until their device picks them up.`}
-          </span>
-        </span>
-        <span class="switch">
-          <input
-            type="checkbox"
-            disabled={cfg.discovery.rendezvous_servers.length === 0 && !cfg.mailbox.enabled}
-            checked={cfg.mailbox.enabled}
-            onchange={(e) => set('mailbox.enabled', e.currentTarget.checked)}
-          />
-          <span></span>
-        </span>
-      </label>
+    {#if atLogin !== null}
+      <Toggle title="Start at login" on={atLogin} onSet={setAtLogin}>
+        In the background, so that files arrive without opening FileShare first.
+      </Toggle>
     {/if}
     {#if cfg?.gui}
-      <label class="cell">
-        <span class="cell-main"><span class="cell-title">Notify me of incoming files</span></span>
-        <span class="switch">
-          <input type="checkbox" checked={cfg.gui.notify_offers} onchange={(e) => set('gui.notify_offers', e.currentTarget.checked)} />
-          <span></span>
-        </span>
-      </label>
-      <label class="cell">
-        <span class="cell-main"><span class="cell-title">Notify me about transfers</span></span>
-        <span class="switch">
-          <input type="checkbox" checked={cfg.gui.notify_completions} onchange={(e) => set('gui.notify_completions', e.currentTarget.checked)} />
-          <span></span>
-        </span>
-      </label>
+      {#snippet cannot()}
+        {isWeb && !('Notification' in window)
+          ? 'This browser only shows them for FileShare on the Home Screen.'
+          : `${isWeb ? 'This browser' : 'Your device'} doesn't let FileShare show them.`}
+      {/snippet}
+      {#each [['gui.notify_offers', 'Notify me of incoming files', cfg.gui.notify_offers], ['gui.notify_completions', 'Notify me about transfers', cfg.gui.notify_completions]] as const as [key, title, on] (key)}
+        <Toggle
+          {title}
+          on={on && notifies === 'yes'}
+          disabled={notifies === 'no'}
+          onSet={(on) => setNotify(key, on)}
+          children={notifies === 'no' && key === 'gui.notify_offers' ? cannot : null}
+        />
+      {/each}
     {/if}
   </div>
-
-  <ModuleSettings onChanged={onModulesChanged} {onNotify} />
-
-  {#if blocked.length > 0}
-    <h3 class="group-title">Blocked devices</h3>
-    <div class="group">
-      {#each blocked as p (p.peer)}
-        <div class="cell">
-          <span class="cell-main">
-            <span class="cell-title">{p.name?.trim() || `Device ${(p.peer ?? '').slice(0, 6)}`}</span>
-            <span class="cell-sub">Can't connect or send you anything</span>
-          </span>
-          <button type="button" class="btn plain" onclick={() => unblock(p.peer!)}>Unblock</button>
-        </div>
-      {/each}
-    </div>
-  {/if}
 
   {#if cfg?.node && cfg.node.pause_on_metered !== undefined}
     <h3 class="group-title">Network and speed</h3>
     <div class="group">
-      <label class="cell">
-        <span class="cell-main">
-          <span class="cell-title">Wait for Wi-Fi</span>
-          <span class="cell-sub">
-            Hold transfers on mobile data and other metered networks. You can still let one continue.
-            {#if status?.metered}<b>You're on a metered network now.</b>{/if}
-          </span>
-        </span>
-        <span class="switch">
-          <input type="checkbox" checked={cfg.node.pause_on_metered} onchange={(e) => set('node.pause_on_metered', e.currentTarget.checked)} />
-          <span></span>
-        </span>
-      </label>
-      <label class="cell">
-        <span class="cell-main">
-          <span class="cell-title">This network is metered</span>
-          <span class="cell-sub">Automatic asks your system{isMac ? ', which can’t tell on a Mac' : ''}</span>
-        </span>
-        <select class="input" style="width:auto" value={cfg.node.metered ?? 'auto'} onchange={(e) => set('node.metered', e.currentTarget.value)}>
-          <option value="auto">Automatic</option>
-          <option value="always">Always</option>
-          <option value="never">Never</option>
-        </select>
-      </label>
-      {#each [['node.upload_limit', 'Upload limit', cfg.node.upload_limit], ['node.download_limit', 'Download limit', cfg.node.download_limit]] as [key, title, cur]}
-        <label class="cell">
+      <Toggle title="Wait for Wi-Fi" on={cfg.node.pause_on_metered} onSet={(on) => set('node.pause_on_metered', on)}>
+        Hold transfers on mobile data and other metered networks. You can still let one continue.
+        {#if status?.metered}<b>You're on a metered network now.</b>{/if}
+      </Toggle>
+      {#key refused}
+        {#each [['node.upload_limit', 'Upload limit', cfg.node.upload_limit], ['node.download_limit', 'Download limit', cfg.node.download_limit]] as const as [key, title, cur] (key)}
+          <label class="cell">
+            <span class="cell-main">
+              <span class="cell-title">{title}</span>
+              <span class="cell-sub">For everything, across all devices</span>
+            </span>
+            <select class="input" value={cur ? String(cur) : ''} onchange={(e) => setLimit(key, e.currentTarget.value)}>
+              <option value="">No limit</option>
+              {#each limitChoices(cur) as l}<option value={String(l)}>{formatLimit(l)}</option>{/each}
+            </select>
+          </label>
+        {/each}
+      {/key}
+    </div>
+  {/if}
+
+  <ModuleSettings onChanged={onModulesChanged} onSet={set} {onNotify} />
+
+  {#if blocked.length > 0}
+    <h3 class="group-title">Blocked</h3>
+    <div class="group">
+      {#each blocked as p (p.to)}
+        <div class="cell">
           <span class="cell-main">
-            <span class="cell-title">{title}</span>
-            <span class="cell-sub">For everything, across all devices and identities</span>
+            <span class="cell-title">{p.name?.trim() || (p.to.includes('://') ? p.to : unnamed(p.to))}</span>
+            <span class="cell-sub">Can't connect or send you anything</span>
           </span>
-          <select class="input" style="width:auto" value={cur ? String(cur) : ''} onchange={(e) => setLimit(key as 'node.upload_limit', e.currentTarget.value)}>
-            <option value="">No limit</option>
-            {#each limitChoices(cur as number | null) as l}<option value={String(l)}>{formatLimit(l)}</option>{/each}
-          </select>
-        </label>
+          <button type="button" class="btn plain" onclick={() => unblock(p.to)}>Unblock</button>
+        </div>
       {/each}
     </div>
   {/if}
 
   {#if cfg?.discovery && cfg?.transports}
-    <details>
+    <details bind:open={advanced}>
       <summary class="group-title">Advanced</summary>
-      {#each switches as group}
+      {#key refused}
         <div class="group">
-          {#each group as { key, on, title, detail } (key)}
+          {#if cfg.node?.metered}
             <label class="cell">
               <span class="cell-main">
-                <span class="cell-title">{title}</span>
-                <span class="cell-sub">{detail}</span>
+                <span class="cell-title">This network is metered</span>
+                <span class="cell-sub">Automatic asks your system</span>
               </span>
-              <span class="switch">
-                <input type="checkbox" checked={on} onchange={(e) => set(key, e.currentTarget.checked, true)} />
-                <span></span>
-              </span>
+              <select class="input" value={cfg.node.metered} onchange={(e) => set('node.metered', e.currentTarget.value)}>
+                <option value="auto">Automatic</option>
+                <option value="always">Always</option>
+                <option value="never">Never</option>
+              </select>
             </label>
-          {/each}
+          {/if}
+          {#if cfg.relay && !isMobile && !isWeb}
+            <label class="cell column">
+              <span class="cell-main">
+                <span class="cell-title">Pass on other people's transfers</span>
+                <span class="cell-sub">{PASS_ON_MEANS}</span>
+              </span>
+              <select class="input" value={relays} onchange={(e) => change(() => passOn(cfg!, e.currentTarget.value))}>
+                <option value="">Nobody's</option>
+                <option value="pass">With a pass from me</option>
+                <option value="open">Everyone's</option>
+                {#if !['', 'pass', 'open'].includes(relays)}<option value={relays}>As in the settings file</option>{/if}
+              </select>
+            </label>
+          {/if}
+          <button type="button" class="cell" onclick={onOpenRelays}>
+            <span class="cell-main">
+              <span class="cell-title">Relays and passes</span>
+              <span class="cell-sub">What transfers go through when nothing else works, and who may use yours</span>
+            </span>
+            <span class="btn plain">Open</span>
+          </button>
         </div>
-      {/each}
-      <div class="group">
-        <label class="cell">
-          <span class="cell-main">
-            <span class="cell-title">Compress chunks (zstd)</span>
-            <span class="cell-sub">Shrink compressible data when both devices support it</span>
-          </span>
-          <span class="switch">
+        <div class="group">
+          <label class="cell column">
+            <span class="cell-main">
+              <span class="cell-title">Servers</span>
+              <span class="cell-sub">People find each other there, and connect through them when nothing else works.</span>
+            </span>
             <input
-              type="checkbox"
-              checked={cfg.node?.compress ?? true}
-              onchange={(e) => set('node.compress', e.currentTarget.checked, true)}
+              class="input mono"
+              value={cfg.discovery.rendezvous_servers.join(', ')}
+              onchange={(e) => set('discovery.rendezvous_servers', list(e.currentTarget.value))}
             />
-            <span></span>
-          </span>
-        </label>
-        <label class="cell">
-          <span class="cell-main">
-            <span class="cell-title">Deduplicate chunks</span>
-            <span class="cell-sub">Reuse identical chunks locally instead of sending twice</span>
-          </span>
-          <span class="switch">
+          </label>
+          <label class="cell column">
+            <span class="cell-main">
+              <span class="cell-title">STUN servers</span>
+              <span class="cell-sub">They tell this device its address on the internet, for direct connections. You can put your own here.</span>
+            </span>
             <input
-              type="checkbox"
-              checked={cfg.node?.dedup ?? true}
-              onchange={(e) => set('node.dedup', e.currentTarget.checked, true)}
+              class="input mono"
+              value={cfg.transports.stun_servers.join(', ')}
+              onchange={(e) => set('transports.stun_servers', list(e.currentTarget.value))}
             />
-            <span></span>
-          </span>
-        </label>
-        <label class="cell">
-          <span class="cell-main">
-            <span class="cell-title">Chunking mode</span>
-            <span class="cell-sub">FastCDC deduplicates shifted inserts</span>
-          </span>
-          <select
-            class="input"
-            style="width:auto"
-            value={cfg.node?.chunking ?? 'fixed'}
-            onchange={(e) => set('node.chunking', e.currentTarget.value, true)}
-          >
-            <option value="fixed">Fixed (v2)</option>
-            <option value="cdc">FastCDC (v3)</option>
-          </select>
-        </label>
-      </div>
-      <div class="group">
-        <div class="cell column">
-          <span class="cell-title">Servers</span>
-          <input
-            class="input mono"
-            value={cfg.discovery.rendezvous_servers.join(', ')}
-            onchange={(e) =>
-              set(
-                'discovery.rendezvous_servers',
-                e.currentTarget.value.split(',').map((s) => s.trim()).filter(Boolean),
-                true
-              )}
-          />
+          </label>
         </div>
-      </div>
+      {/key}
     </details>
   {/if}
 
@@ -419,6 +319,10 @@
 </Sheet>
 
 <style>
+  .cell-title {
+    white-space: normal;
+  }
+
   .me {
     display: flex;
     flex-direction: column;
@@ -463,28 +367,26 @@
   }
 
   .restart {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    gap: 12px;
     margin: 8px 0 0;
     padding: 10px 14px;
     border-radius: 12px;
-    background: var(--accent-soft);
+    background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--bg);
     font-size: 14px;
-  }
-
-  .confirm {
-    flex-wrap: wrap;
-  }
-
-  .form {
-    gap: 8px;
-  }
-
-  .form .input {
-    flex: 1;
   }
 
   .column {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .cell:not(.column) > select.input {
+    width: auto;
   }
 
   details {

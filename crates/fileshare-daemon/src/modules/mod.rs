@@ -10,8 +10,6 @@ mod changes;
 mod discovery;
 #[cfg(all(feature = "nat", feature = "rendezvous"))]
 mod ice;
-#[cfg(feature = "rendezvous")]
-mod mailbox;
 #[cfg(feature = "nat")]
 mod quic;
 #[cfg(feature = "rendezvous")]
@@ -23,8 +21,7 @@ mod tcp;
 #[cfg(feature = "webrtc")]
 mod webrtc;
 
-/// Reaching and finding other devices, for every identity. Some use what an
-/// earlier one shares.
+/// Reaching and finding other devices: each identity has its own. Some use what an earlier one shares.
 pub fn connections() -> Vec<Arc<dyn Module>> {
     vec![
         #[cfg(not(target_os = "wasi"))]
@@ -53,8 +50,7 @@ pub fn services() -> Vec<Arc<dyn Module>> {
     vec![
         Arc::new(changes::Compression),
         Arc::new(changes::Dedup),
-        #[cfg(feature = "rendezvous")]
-        Arc::new(mailbox::Mailbox),
+        Arc::new(crate::groups::AsModule),
         #[cfg(feature = "rendezvous")]
         Arc::new(relay::Relay),
         #[cfg(feature = "bluetooth")]
@@ -64,7 +60,7 @@ pub fn services() -> Vec<Arc<dyn Module>> {
 
 /// Warn of what the configuration has on and this build doesn't have.
 pub fn warn_of_missing(cfg: &DaemonConfig) {
-    let rendezvous = cfg.discovery.rendezvous || cfg.transports.relay || cfg.mailbox.enabled;
+    let rendezvous = cfg.discovery.rendezvous || cfg.transports.relay;
     for (on, built, setting) in [
         (
             cfg.transports.quic,
@@ -105,6 +101,41 @@ pub fn warn_of_missing(cfg: &DaemonConfig) {
     ] {
         if on && !built {
             tracing::warn!("{setting} is on, but this build doesn't have it");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "rendezvous"))]
+pub(crate) mod testing {
+    use axum::{serve, Router};
+    use fileshare_core::Identity;
+    use fileshare_rendezvous::server::{axum_handler, Hub, HubConfig};
+    use std::net::SocketAddr;
+    use tokio::{net::TcpListener, task::JoinHandle};
+
+    /// A server, without anything around it.
+    pub fn hub(at: TcpListener, config: HubConfig) -> JoinHandle<()> {
+        let hub = Hub::new(Identity::generate(), config);
+        let app = Router::new().route("/v2/ws", axum_handler(hub));
+        let app = app.into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { serve(at, app).await.unwrap() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What an app shows of them as switches is in the configuration.
+    #[test]
+    fn switches_are_settings() {
+        let all = serde_json::to_value(DaemonConfig::default()).unwrap();
+        for module in connections().iter().chain(&services()) {
+            let Some(key) = module.setting() else {
+                continue;
+            };
+            let at = format!("/{}", key.replace('.', "/"));
+            assert!(all.pointer(&at).unwrap().is_boolean(), "{key}");
         }
     }
 }

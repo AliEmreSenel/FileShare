@@ -1,18 +1,24 @@
 // What the app asks FileShare for. The program behind it is the same
 // everywhere; how it's reached, and what the system can do, is in `host`.
 import { host } from '$host';
+import { plain } from './format';
+import { parseScanned, type Scanned } from './qr';
 import type {
   ActivitySnapshot,
   AppConfig,
+  Blocked,
   Module,
   ModuleOffer,
   ModuleWords,
   CodeWithQr,
+  Group,
   GuiStatus,
-  IdentitiesListResponse,
   FilePriority,
-  IdentityInfo,
+  FileSummary,
+  Item,
+  Known,
   PeerEntry,
+  Ranges,
   RateLimits,
   PeerRecord,
   QrPayload,
@@ -24,7 +30,10 @@ import type {
   TransferSummary,
 } from './types';
 
-const { call } = host;
+const call = <T>(command: string, args?: Record<string, unknown>) =>
+  host.call<T>(command, args).catch((e) => {
+    throw plain(String(e));
+  });
 const callExt = <T = unknown>(method: string, params: Record<string, unknown> = {}) =>
   call<T>('call_ext', { method, params });
 
@@ -33,68 +42,106 @@ export const api = {
   listTransfers: () => call<TransferSummary[]>('list_transfers'),
   getTransfer: (id: string) => call<TransferSummary>('get_transfer', { id }),
   transferMap: (id: string) => call<TransferMap>('transfer_map', { id }),
-  /** `modules` are those that may change what's sent; `null` for the ones that always do. */
-  sendFiles: (to: string, paths: string[], message?: string | null, fromIdentity?: string | null, modules?: string[] | null) =>
-    call<string>('send_files', {
+  /** `modules` are those that may change what's sent; `null` for the ones that always do.
+   * Returns who of a group isn't sent it, and why. */
+  sendFiles: (to: string, paths: string[], message?: string | null, modules?: string[] | null) =>
+    call<string | null>('send_files', {
       to,
       paths,
       message: message ?? null,
-      fromIdentity: fromIdentity ?? null,
       modules: modules ?? null,
     }),
-  acceptTransfer: (id: string, files: number[] | null, destDir: string | null) =>
+  /** What's directly in a folder of it, from its file `from` on. */
+  browse: (id: string, folder: string, from: number, most: number) =>
+    call<Item[]>('browse_transfer', { id, folder, from, most }),
+  transferFiles: (id: string, from: number, most: number) => call<FileSummary[]>('transfer_files', { id, from, most }),
+  /** `files`: which of them, or null for all. */
+  acceptTransfer: (id: string, files: Ranges | null, destDir: string | null) =>
     call<void>('accept_transfer', { id, files, destDir }),
-  rejectTransfer: (id: string, reason?: string | null) =>
-    call<void>('reject_transfer', { id, reason: reason ?? null }),
+  rejectTransfer: (id: string) => call<void>('reject_transfer', { id }),
   pauseTransfer: (id: string) => call<void>('pause_transfer', { id }),
+  /** Also tries at once whatever it waits for. */
   resumeTransfer: (id: string) => call<void>('resume_transfer', { id }),
-  retryTransfer: (id: string) => call<void>('retry_transfer', { id }),
+  /** Send it once more: that's a new one, and this one is off the list. */
+  sendAgain: (id: string) => call<string>('retry_transfer', { id }),
+  /** Go on without the files that can't be had. */
+  finishWithout: (id: string) => call<void>('finish_without', { id }),
   /** This transfer's own speed limit in bytes/s; null lifts it. */
   setTransferLimit: (id: string, limit: number | null) => call<void>('set_transfer_limit', { id, limit }),
-  setFilePriority: (id: string, files: number[], priority: FilePriority) =>
+  setFilePriority: (id: string, files: Ranges, priority: FilePriority) =>
     call<void>('set_file_priority', { id, files, priority }),
   /** Let a transfer use mobile data / a metered network. */
   allowMetered: (id: string, allow: boolean) => call<void>('allow_metered', { id, allow }),
   getActivity: (seconds: number) => call<ActivitySnapshot>('get_activity', { seconds }),
-  cancelTransfer: (id: string, reason?: string | null) =>
-    call<void>('cancel_transfer', { id, reason: reason ?? null }),
+  /** `remove`: also delete the files that are here already. */
+  cancelTransfer: (id: string, remove = false) => call<void>('cancel_transfer', { id, delete: remove }),
   removeTransfer: (id: string) => call<void>('remove_transfer', { id }),
   listPeers: () => call<PeerEntry[]>('list_peers'),
   listNearbyPeers: () => call<PeerRecord[]>('list_nearby_peers'),
+  /** Strangers nearby may see this device for so many seconds. */
+  discoverable: (secs: number) => call<void>('discoverable', { secs }),
   updatePeer: (input: {
     peer: string;
     name?: string | null;
     verified?: boolean | null;
     auto_accept?: boolean | null;
     dest_dir?: string | null;
-    preferred_identity?: string | null;
     limits?: RateLimits | null;
   }) => call<void>('update_peer', { input }),
   addPeer: (peer: string, addresses: string[], name?: string | null) =>
     call<void>('add_peer', { peer, addresses, name: name ?? null }),
   removePeer: (peer: string) => call<void>('remove_peer', { peer }),
-  blockPeer: (peer: string, blocked: boolean) => call<void>('block_peer', { peer, blocked }),
   /** Withdraw a pairing code nobody used. */
   revokeCode: (code: string) => call<void>('revoke_code', { code }),
   /** Open a received file with its usual app. */
   openPath: host.openPath,
+  /** Only a browser: save all that came in with a transfer, again. */
+  save: host.save,
   /** Show a received file in the file manager. */
+  freeSpace: host.freeSpace,
   revealPath: host.revealPath,
   restartApp: host.restart,
+  startAtLogin: host.startAtLogin,
   takePendingDeepLinks: host.takeLinks,
   takePendingShare: host.takeShared,
   peerSas: (peer: string) => call<string>('peer_sas', { peer }),
   createCode: (ttlSecs?: number | null) =>
     call<CodeWithQr>('create_code', { ttlSecs: ttlSecs ?? null }),
-  pairCode: (code: string) => call<string>('pair_code', { code }),
+  /** Add who a link or code is from: opened, typed or scanned. */
+  addBy: async (from: string | Scanned) => {
+    const it = typeof from === 'string' ? parseScanned(from) : from;
+    if (!it) throw "That isn't a FileShare code or link.";
+    // A link with address hints pairs through them; a bare code through the
+    // rendezvous server.
+    return it.uri ? call<string>('import_qr', { uri: it.uri }) : call<string>('pair_code', { code: (it as { code: string }).code });
+  },
   myQr: () => call<QrPayload>('my_qr'),
-  importQr: (uri: string) => call<string>('import_qr', { uri }),
   getConfig: () => call<AppConfig>('get_config'),
   setConfig: (key: string, value: unknown) =>
     call<AppConfig>('set_config', { key, value }),
   previewOfferPaths: (destDir: string, relPaths: string[]) =>
     call<string[]>('preview_offer_paths', { destDir, relPaths }),
   callExt,
+  peopleList: () => callExt<Known[]>('people.list'),
+  /** They're one person, reached the first way. */
+  peopleJoin: (ways: string[]) => callExt<true>('people.join', { ways }),
+  /** This one is someone else. */
+  peopleSplit: (way: string) => callExt<true>('people.split', { way }),
+  /** Take nothing that comes this way, or do again. */
+  peopleBlock: (way: string, blocked: boolean) => callExt<true>('people.block', { way, blocked }),
+  peopleBlocked: () => callExt<Blocked[]>('people.blocked'),
+  /** Take their files without asking, or not. */
+  peopleAccept: (way: string, accept: boolean) => callExt<true>('people.accept', { way, accept }),
+  groupsList: () => callExt<Group[]>('groups.list'),
+  groupsCreate: (name: string, people: string[]) => callExt<{ to: string }>('groups.create', { name, people }),
+  /** Only one the user made. Who said no is asked again if they're added. */
+  groupsChange: (group: string, what: { name?: string; add?: string[]; remove?: string[] }) =>
+    callExt<true>('groups.change', { group, ...what }),
+  groupsAnswer: (group: string, yes: boolean) => callExt<true>('groups.answer', { group, yes }),
+  /** The user knows by now that these are in it: only then they're sent anything. */
+  groupsSeen: (group: string, people: string[]) => callExt<true>('groups.seen', { group, people }),
+  /** One the user made ends with that. */
+  groupsLeave: (group: string) => callExt<true>('groups.leave', { group }),
   moduleList: () => callExt<Module[]>('module.list'),
   moduleWords: () => callExt<ModuleWords>('module.interface'),
   /** Not in the App Store's version: Apple reviews what's in there. */
@@ -113,52 +160,27 @@ export const api = {
     callExt<null>('module.act', { id, action, ...how }),
   relayList: () => callExt<RelayListResponse>('relay.list'),
   relayDiscover: () => callExt<{ discovered: RelayInfo[] }>('relay.discover'),
-  relayStar: (url: string, starred: boolean) =>
-    callExt<{ url: string; starred: boolean }>('relay.star', { url, starred }),
-  relaySetGroups: (groups: string[]) =>
-    callExt<{ groups: string[] }>('relay.groups.set', { groups }),
   relayAdd: (spec: string) => callExt<{ spec: string; url: string }>('relay.add', { spec }),
   relayRemove: (url: string) => callExt<{ removed: boolean }>('relay.remove', { url }),
   relayStatus: () => callExt<RelayStatusResponse>('relay.status'),
   relayPassIssue: (params: {
     subject?: string | null;
     common?: boolean;
-    group?: string | null;
     days?: number;
     label?: string | null;
   }) => callExt<{ pass: string; info: RelayPassInfo }>('relay.pass.issue', params),
   relayPassAdd: (pass: string) => callExt<RelayPassInfo>('relay.pass.add', { pass }),
-  relayPassRemove: (index: number) => callExt<RelayPassInfo>('relay.pass.remove', { index }),
-  identitiesList: () => callExt<IdentitiesListResponse>('identities.list'),
-  identitiesCreate: (label: string, slug?: string | null) =>
-    callExt<IdentityInfo>('identities.create', { label, slug: slug ?? null }),
-  identitiesRename: (slug: string, label: string) =>
-    callExt<IdentityInfo>('identities.rename', { slug, label }),
-  identitiesDelete: (slug: string) => callExt<{ deleted: string }>('identities.delete', { slug }),
-  identitiesSetDefault: (slug: string) =>
-    callExt<{ default: string }>('identities.set_default', { slug }),
+  relayPassRemove: ({ index, id }: RelayPassInfo) =>
+    callExt<RelayPassInfo>('relay.pass.remove', { index, id }),
 };
 
 /** Built for the browser: a FileShare server's own page. */
 export const isWeb = import.meta.env.MODE === 'web';
 
-/** Last component of a path, for showing picked files by name. */
-export function baseName(path: string): string {
-  const trimmed = path.replace(/[\\/]+$/, '');
-  const i = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-  const name = i >= 0 ? trimmed.slice(i + 1) : trimmed;
-  // iOS hands out file:// URLs with percent-encoding.
-  try {
-    return decodeURIComponent(name);
-  } catch {
-    return name;
-  }
-}
-
+export { baseName } from './format';
 export const {
-  canNotify,
+  mayNotify,
   askToNotify,
-  isMac,
   isMobile,
   canPickFolder,
   pickFilesOrFolders,

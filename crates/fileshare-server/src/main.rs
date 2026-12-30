@@ -1,4 +1,5 @@
 mod config;
+mod listen;
 mod stun;
 
 use axum::{
@@ -6,18 +7,38 @@ use axum::{
     http::{header, HeaderName, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
+    serve::ListenerExt,
     Router,
 };
 use config::ServerConfig;
 use fileshare_core::Identity;
+use fileshare_nat::{datagram::NativeSocket, turn};
 use fileshare_rendezvous::server::{axum_handler, Hub, HubConfig};
-use std::{
-    net::SocketAddr,
-    path::{Path as StdPath, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{net::UdpSocket, sync::watch};
+
+/// Each connection is an open file. A program has few of them unless it asks.
+#[cfg(unix)]
+fn allow_connections(wanted: u64) {
+    let mut most = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: it only writes to `most`.
+    let known = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut most) } == 0;
+    if !known {
+        return;
+    }
+    most.rlim_cur = most.rlim_max;
+    // SAFETY: it only reads `most`.
+    let raised = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &most) } == 0;
+    if !raised || most.rlim_max < wanted {
+        tracing::warn!(
+            "this system lets a program have {} files open: too few for max_total_connections",
+            most.rlim_max
+        );
+    }
+}
 
 fn parse_config_arg() -> Option<PathBuf> {
     let mut args = std::env::args().skip(1);
@@ -53,6 +74,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         e
     })?;
 
+    #[cfg(unix)]
+    allow_connections(cfg.rendezvous.max_total_connections as u64 + 1024);
+    let turn = cfg.turn.enabled.then(|| bind_turn(&cfg.turn)).flatten();
     let mut hub_identity = None;
     let hub = if cfg.rendezvous.enabled {
         let id_path = cfg.identity_path();
@@ -83,16 +107,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             limits: cfg.effective_limits(),
             names: vec![cfg.public_host.clone().unwrap_or("*".into())],
             relay_enabled: cfg.rendezvous.relay_enabled,
-            mailbox_enabled: cfg.rendezvous.mailbox_enabled,
             max_connections_per_peer: cfg.rendezvous.max_connections_per_peer,
             max_total_records: cfg.rendezvous.max_total_records,
-            max_total_mailbox_bytes: cfg.rendezvous.max_total_mailbox_bytes,
             max_total_connections: cfg.rendezvous.max_total_connections,
             max_connections_per_ip: cfg.rendezvous.max_connections_per_ip,
             nameplate_misses_per_ip: cfg.rendezvous.nameplate_misses_per_ip,
             trust_proxy_headers: cfg.rendezvous.trust_proxy_headers,
             relay,
-            turn: cfg.turn_issuer(),
+            dir: Some(cfg.data_dir.clone()),
+            // Nobody is sent to one that isn't there.
+            turn: turn.as_ref().and_then(|_| cfg.turn_issuer()),
             ..HubConfig::default()
         };
         if let Some(t) = &hub_cfg.turn {
@@ -105,23 +129,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         hub_identity = Some(identity.clone());
         let hub = Hub::new(identity, hub_cfg);
-        let usage_path = cfg.data_dir.join("relay-usage.json");
-        if let Ok(bytes) = std::fs::read(&usage_path) {
-            match serde_json::from_slice::<Vec<fileshare_rendezvous::server::UsageRecord>>(&bytes) {
-                Ok(records) => hub.load_relay_usage(records),
-                Err(e) => tracing::warn!("ignoring unreadable {}: {e}", usage_path.display()),
-            }
-        }
+        tokio::spawn(hub.clone().maintain());
         Some(hub)
     } else {
         None
     };
 
-    let turn_handle = if cfg.turn.enabled {
-        start_turn(&cfg.turn)
-    } else {
-        None
-    };
+    let turn_handle = turn.map(|turn| serve_turn(turn, hub.clone()));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -172,30 +186,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // Purge expired hub state and persist relay quotas once a minute.
-    let hub_maint = hub.clone().map(|h| {
-        let path = cfg.data_dir.join("relay-usage.json");
-        let mut shut = shutdown_rx.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(60));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                let stop = tokio::select! {
-                    _ = shut.changed() => true,
-                    _ = ticker.tick() => false,
-                };
-                h.purge_expired();
-                save_relay_usage(&h, &path).await;
-                if stop {
-                    break;
-                }
-            }
-        })
-    });
-
     let app = build_app(hub.clone());
 
     let listener = tokio::net::TcpListener::bind(cfg.http_bind).await?;
+    // Small messages don't wait for the last one to have arrived.
+    let listener = listen::Alive(listener).tap_io(|c| drop(c.tcp.set_nodelay(true)));
     tracing::info!(bind = %cfg.http_bind, "HTTP/WebSocket server listening");
 
     let hub_shut = hub.clone();
@@ -216,9 +211,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(h) = turn_handle {
         h.abort();
     }
-    if let Some(h) = hub_maint {
-        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
-    }
     if let Some(h) = stun_handle {
         let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
     }
@@ -227,19 +219,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
-}
-
-async fn save_relay_usage(hub: &Hub, path: &StdPath) {
-    let records = hub.relay_usage_snapshot();
-    if records.is_empty() && !path.exists() {
-        return;
-    }
-    let Ok(json) = serde_json::to_vec(&records) else {
-        return;
-    };
-    if let Err(e) = fileshare_core::store::write_atomic(path, &json) {
-        tracing::warn!("could not save {}: {e}", path.display());
-    }
 }
 
 async fn shutdown_signal() {
@@ -366,10 +345,9 @@ async fn serve_app_root_file(Path(file): Path<String>) -> Response {
     }
 }
 
-/// Start the built-in TURN relay. Misconfiguration is logged, not fatal, so
-/// the HTTP and rendezvous services stay up.
-fn start_turn(t: &config::TurnConfig) -> Option<tokio::task::JoinHandle<()>> {
-    use fileshare_nat::{datagram::NativeSocket, turn};
+/// The built-in TURN relay, not running yet. Misconfiguration is logged, not
+/// fatal, so the HTTP and rendezvous services stay up.
+fn bind_turn(t: &config::TurnConfig) -> Option<(NativeSocket, turn::TurnConfig)> {
     let Some(relay_ip) = t.relay_ip else {
         tracing::error!("turn.enabled=true but turn.relay_ip is not set; TURN disabled");
         return None;
@@ -389,6 +367,7 @@ fn start_turn(t: &config::TurnConfig) -> Option<tokio::task::JoinHandle<()>> {
     }
     tc.allow_private_peers = t.allow_private_peers;
     tc.relay_ports = t.relay_ports.map(|[lo, hi]| (lo, hi));
+    tc.limits = t.limits();
     let socket = match NativeSocket::bind(bind) {
         Ok(s) => s,
         Err(e) => {
@@ -397,11 +376,20 @@ fn start_turn(t: &config::TurnConfig) -> Option<tokio::task::JoinHandle<()>> {
         }
     };
     tracing::info!(%bind, %relay_ip, "TURN relay listening");
-    Some(tokio::spawn(async move {
-        if let Err(e) = turn::serve(std::sync::Arc::new(socket), tc).await {
+    Some((socket, tc))
+}
+
+fn serve_turn(
+    (socket, mut config): (NativeSocket, turn::TurnConfig),
+    hub: Option<Arc<Hub>>,
+) -> tokio::task::JoinHandle<()> {
+    config.carry =
+        hub.map(|hub| Arc::new(move |who: &str, bytes| hub.carries(who, bytes)) as turn::Carry);
+    tokio::spawn(async move {
+        if let Err(e) = turn::serve(Arc::new(socket), config).await {
             tracing::error!("TURN relay stopped: {e}");
         }
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -521,7 +509,7 @@ public_host = "files.example.com"
 data_dir = "/var/lib/fileshare"
 
 [rendezvous]
-mailbox_enabled = false
+relay_enabled = false
 
 [rendezvous.limits]
 relay_max_channels = 4
@@ -535,7 +523,7 @@ bind = "0.0.0.0:3478"
 
         let mut cfg = ServerConfig::load(Some(&path)).unwrap();
         assert_eq!(cfg.http_bind, SocketAddr::from(([127, 0, 0, 1], 9090)));
-        assert!(!cfg.rendezvous.mailbox_enabled);
+        assert!(!cfg.rendezvous.relay_enabled);
         assert_eq!(cfg.rendezvous.limits.relay_max_channels, 4);
         assert_eq!(
             cfg.effective_limits().stun,

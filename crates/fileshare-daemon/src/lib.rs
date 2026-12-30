@@ -6,23 +6,27 @@
 #[cfg(not(target_os = "wasi"))]
 pub mod cli;
 pub mod config;
-pub mod identities;
+pub mod groups;
 pub mod identity;
-pub mod lock;
 pub mod metered;
 pub mod module;
 #[cfg_attr(target_os = "wasi", path = "module_host/none.rs")]
 pub mod module_host;
 pub mod modules;
 pub mod notify;
+pub mod people;
 
 use crate::{
     config::{DaemonConfig, DaemonConfigHandler},
-    lock::InstanceLock,
+    groups::Groups,
     module::{Module, Setup},
 };
-use fileshare_core::engine::NodeBuilder;
-use fileshare_ipc::{endpoint::default_endpoint_with_state, Backend, EmbeddedBackend, Endpoint};
+use fileshare_core::engine::{NodeBuilder, SharedPolicy};
+use fileshare_ipc::{
+    endpoint::default_endpoint_with_state,
+    lock::{self, InstanceLock},
+    Backend, EmbeddedBackend, Endpoint,
+};
 use std::{
     path::PathBuf,
     sync::{Arc, RwLock},
@@ -43,14 +47,6 @@ pub struct DaemonOptions {
     pub bundled_modules: Option<PathBuf>,
 }
 
-/// Start the daemon and block until shutdown (SIGTERM, SIGINT, or IPC `shutdown`).
-#[cfg(any(unix, windows))]
-pub async fn run_daemon(
-    opts: DaemonOptions,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    run_daemon_with(opts, Vec::new()).await
-}
-
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// A daemon running inside another process (the apps), with every
@@ -61,7 +57,8 @@ pub struct EmbeddedDaemon {
     pub node: fileshare_core::engine::Node,
     endpoint: Endpoint,
     shut_tx: watch::Sender<bool>,
-    _lock: InstanceLock,
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+    lock: InstanceLock,
 }
 
 impl EmbeddedDaemon {
@@ -82,6 +79,7 @@ impl EmbeddedDaemon {
     pub async fn serve_ipc(&self) -> Result<(), BoxError> {
         let server =
             fileshare_ipc::IpcServer::bind(self.endpoint.clone(), self.backend.clone()).await?;
+        self.lock.listens_at(&self.endpoint);
         tracing::info!(endpoint = %self.endpoint, "IPC server listening in the app");
         let shut_rx = self.shut_tx.subscribe();
         tokio::spawn(async move {
@@ -109,7 +107,7 @@ pub async fn start_embedded_with(
         node: started.node,
         endpoint: started.endpoint,
         shut_tx: started.shut_tx,
-        _lock: started.lock,
+        lock: started.lock,
     })
 }
 
@@ -124,7 +122,8 @@ struct Started {
     cfg: Arc<RwLock<DaemonConfig>>,
 }
 
-/// [`run_daemon`] with more modules than the built-in ones.
+/// Start the daemon, with more modules than the built-in ones if there are any
+/// `extra`, and block until shutdown (SIGTERM, SIGINT, or IPC `shutdown`).
 #[cfg(any(unix, windows))]
 pub async fn run_daemon_with(
     opts: DaemonOptions,
@@ -138,10 +137,11 @@ pub async fn run_daemon_with(
         shut_rx,
         #[allow(unused_mut)]
         mut tasks,
-        lock: _lock,
+        lock,
         cfg,
     } = start(opts, extra).await?;
     let server = fileshare_ipc::IpcServer::bind(endpoint.clone(), backend.clone()).await?;
+    lock.listens_at(&endpoint);
     tracing::info!(%endpoint, "IPC server listening");
 
     #[cfg(target_os = "linux")]
@@ -193,8 +193,15 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut cfg = DaemonConfig::load_or_default(&opts.config_path)?;
+    // Another folder is another device, with a key of its own.
+    let keychain = opts.keychain && (opts.state_dir.is_some() || cfg.node.state_dir.is_none());
+    let own_folder = opts.state_dir.is_some();
     if let Some(s) = opts.state_dir {
         cfg.node.state_dir = Some(s);
+    }
+    if let Some(dir) = &mut cfg.node.state_dir {
+        // Others are told where it is, and may be somewhere else.
+        *dir = std::path::absolute(&*dir)?;
     }
     if let Some(d) = opts.download_dir {
         cfg.node.download_dir = Some(d);
@@ -209,22 +216,20 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     let (state_dir, _download_dir) = cfg.resolve_dirs();
     std::fs::create_dir_all(&state_dir)?;
 
-    let lock = InstanceLock::acquire(&state_dir).map_err(|e| {
-        format!(
-            "another fileshared instance is already running in {} ({e})",
-            state_dir.display()
-        )
+    let lock = InstanceLock::acquire(&state_dir).map_err(|e| match lock::is_taken(&e) {
+        true => format!("FileShare is already running in {}", state_dir.display()),
+        false => format!("{}: {e}", state_dir.display()),
     })?;
 
-    let (id_catalog, primary_slug, identity) =
-        identities::load_default_identity_for_daemon(&state_dir, opts.keychain)?;
+    let identity = identity::load(&state_dir, keychain)?;
     let node_cfg = cfg.to_node_config();
     let cfg_shared = Arc::new(RwLock::new(cfg));
     let endpoint = {
         let cfg_guard = cfg_shared.read().unwrap();
         if let Some(ref sock) = opts.socket {
             Endpoint::from_user_arg(sock)
-        } else if let Some(ref sock_path) = cfg_guard.ipc.socket_path {
+        } else if let Some(sock_path) = cfg_guard.ipc.socket_path.as_ref().filter(|_| !own_folder) {
+            // It's for the FileShare that has these settings.
             Endpoint::unix(sock_path.clone())
         } else {
             default_endpoint_with_state(&state_dir)
@@ -241,11 +246,23 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
         shut_rx.clone(),
     );
     setup.add(modules::connections()).await?;
+    let people = people::People::open(&state_dir, setup.backend.clone());
+    let people = Arc::new(people);
+    setup.methods("people.", people.clone());
+    let who = people.clone();
+    setup.run(move |node, shut| who.run(node, shut));
+    setup.share(people.clone());
     setup.add(modules::services()).await?;
     setup.add(extra).await?;
-    module_host::host(&mut setup, opts.bundled_modules.clone());
+    module_host::host(&mut setup, opts.bundled_modules.clone(), people.clone());
+    // There before anyone can offer something.
+    let policy = SharedPolicy::new(node_cfg.limits, node_cfg.pause_on_metered);
+    policy.set_trust(people.clone());
+    if let Some(groups) = setup.shared::<Arc<Groups>>() {
+        policy.set_groups(groups.together());
+    }
     let builder = NodeBuilder::new(identity, node_cfg);
-    let (node, tasks) = setup.start(builder).await?;
+    let (node, tasks) = setup.start(builder.policy(Arc::new(policy))).await?;
     tracing::info!(
         peer_id = %node.peer_id(),
         fingerprint = %node.peer_id().fingerprint(),
@@ -255,29 +272,18 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     );
 
     let shut_tx_ipc = shut_tx.clone();
+    config::spawn_metered_watch(cfg_shared.clone(), node.clone(), shut_rx.clone());
     let cfg_handler = Arc::new(
         DaemonConfigHandler::new(cfg_shared.clone(), Some(opts.config_path.clone()))
             .with_node(node.clone()),
     );
-    config::spawn_metered_watch(cfg_shared.clone(), node.clone(), shut_rx.clone());
-    let id_mgr = identities::IdentityManager::new(
-        id_catalog,
-        primary_slug,
-        node.clone(),
-        cfg_shared.clone(),
-        shut_rx.clone(),
-    );
-    let id_resume = id_mgr.clone();
-    tokio::spawn(async move {
-        id_resume.resume_secondary_transfers().await;
-    });
 
     let mut embedded = EmbeddedBackend::new(node.clone())
         .with_discovery(setup.discovery_set())
         .with_config_handler(cfg_handler)
-        .with_identity_backend(id_mgr.clone())
-        .with_method_handler("identities.", id_mgr)
         .with_version(env!("CARGO_PKG_VERSION"))
+        .with_folder(state_dir.clone())
+        .with_who(people.clone())
         .with_shutdown_hook(move || {
             let _ = shut_tx_ipc.send(true);
         });
@@ -292,6 +298,8 @@ async fn start(opts: DaemonOptions, extra: Vec<Arc<dyn Module>>) -> Result<Start
     let backend = Arc::new(embedded);
     let up: Arc<dyn Backend> = backend.clone();
     let _ = setup.backend.set(Arc::downgrade(&up));
+    // What's told from now on has the names the user knows.
+    tokio::spawn(async move { people.everyone(true).await.map(drop) });
     Ok(Started {
         backend,
         node,
@@ -321,8 +329,21 @@ async fn wait_for_shutdown_signal() {
             } => {}
         }
     }
-    #[cfg(not(unix))]
+    // Closing its window, logging off, and shutting down, too.
+    #[cfg(windows)]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        use tokio::signal::windows::{ctrl_close, ctrl_logoff, ctrl_shutdown};
+        let (Ok(mut close), Ok(mut logoff), Ok(mut shutdown)) =
+            (ctrl_close(), ctrl_logoff(), ctrl_shutdown())
+        else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = close.recv() => {}
+            _ = logoff.recv() => {}
+            _ = shutdown.recv() => {}
+        }
     }
 }

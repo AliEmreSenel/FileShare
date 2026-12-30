@@ -1,24 +1,25 @@
-//! Durable state: transfer records, progress bitmaps, chunk-hash lists and
-//! the peer book. Everything needed to resume after a crash, reboot or an
-//! arbitrarily long offline period lives here.
+//! What's kept on the disk: transfers, who is known, and a few small things. With it everything goes
+//! on after a crash, a restart, or however long nobody was there.
 //!
-//! Crash-safety invariant: a bit is set in a *persisted* bitmap only after the
-//! corresponding chunk data has been fsynced. So after any crash, the
-//! persisted bitmap is a subset of the chunks actually on disk.
+//! Of what was received, only what the disk has for sure is noted as being there.
 
 use crate::{
+    engine::{fsio, get::Got, list::Entry, ranges::Ranges, rules::Deal},
     id::PeerId,
-    manifest::{Hash, SignedManifest, TransferId},
+    manifest::{Share, TransferId},
     transport::Address,
-    wire::Role,
     Error, Result,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
+    collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
+    sync::{RwLock, RwLockReadGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+pub(crate) mod old;
 
 pub fn now_secs() -> u64 {
     SystemTime::now()
@@ -34,10 +35,15 @@ pub fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// Write via temp file + fsync + rename so readers never see a torn file.
+/// Write via temp file + fsync + rename so readers never see a torn file, and
+/// other users of the computer see none of it.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
+    if !path.exists() {
+        // The folders it's in may be new as well.
+        fsio::sync_dirs(dir)?;
+    }
     // A browser has a single program, without a number.
     let me = if cfg!(target_os = "wasi") {
         0
@@ -49,195 +55,214 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         path.file_name().and_then(|n| n.to_str()).unwrap_or("f"),
         me
     ));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
+    let mut how = std::fs::OpenOptions::new();
+    how.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+    let written = how.open(&tmp).and_then(|mut f| {
         f.write_all(data)?;
         f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
-    std::fs::rename(&tmp, path)?;
-    #[cfg(unix)]
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
-    Ok(())
+    Ok(fsio::sync_dir(dir)?)
 }
 
-/// A fixed-size bitset of verified chunks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Bitmap {
-    len: u64,
-    words: Vec<u64>,
-}
+/// Saves paths as they are. Most are text; the names of some files aren't.
+pub mod path {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::path::{Path, PathBuf};
 
-impl Bitmap {
-    pub fn new(len: u64) -> Self {
-        Self {
-            len,
-            words: vec![0; len.div_ceil(64) as usize],
+    pub fn serialize<S: Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+        #[cfg(any(unix, windows))]
+        if path.to_str().is_none() {
+            return path.as_os_str().serialize(s);
+        }
+        path.to_string_lossy().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Either {
+            Text(PathBuf),
+            #[cfg(any(unix, windows))]
+            Raw(std::ffi::OsString),
+        }
+        Ok(match Either::deserialize(d)? {
+            Either::Text(path) => path,
+            #[cfg(any(unix, windows))]
+            Either::Raw(path) => path.into(),
+        })
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct One(#[serde(with = "self")] pub PathBuf);
+
+    /// One, or none.
+    pub mod option {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(path: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+            path.clone().map(One).serialize(s)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PathBuf>, D::Error> {
+            Ok(Option::<One>::deserialize(d)?.map(|p| p.0))
         }
     }
-    pub fn len(&self) -> u64 {
-        self.len
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-    pub fn get(&self, i: u64) -> bool {
-        i < self.len && self.words[(i / 64) as usize] >> (i % 64) & 1 == 1
-    }
-    pub fn set(&mut self, i: u64) {
-        assert!(i < self.len, "bitmap index out of range");
-        self.words[(i / 64) as usize] |= 1 << (i % 64);
-    }
-    pub fn clear(&mut self, i: u64) {
-        if i < self.len {
-            self.words[(i / 64) as usize] &= !(1 << (i % 64));
+
+    /// Many of them.
+    pub mod all {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(paths: &[PathBuf], s: S) -> Result<S::Ok, S::Error> {
+            s.collect_seq(paths.iter().map(|p| One(p.clone())))
         }
-    }
-    /// Set indices, in order.
-    pub fn ones(&self) -> impl Iterator<Item = u64> + '_ {
-        (0..self.len).filter(|&i| self.get(i))
-    }
-    /// Set all from `start` up to, not including, `end`.
-    pub fn set_range(&mut self, start: u64, end: u64) {
-        let mut next = start;
-        while let Some(i) = self.next_missing(next).filter(|i| *i < end) {
-            self.set(i);
-            next = i + 1;
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
+            let all = Vec::<One>::deserialize(d)?;
+            Ok(all.into_iter().map(|p| p.0).collect())
         }
-    }
-    pub fn count(&self) -> u64 {
-        self.words.iter().map(|w| w.count_ones() as u64).sum()
-    }
-    pub fn is_full(&self) -> bool {
-        self.count() == self.len
-    }
-    /// First unset index at or after `from`.
-    pub fn next_missing(&self, from: u64) -> Option<u64> {
-        let mut i = from;
-        while i < self.len {
-            let ones = (self.words[(i / 64) as usize] >> (i % 64)).trailing_ones() as u64;
-            if ones == 0 {
-                return Some(i);
-            }
-            i += ones;
-        }
-        None
-    }
-    pub fn to_bytes(&self) -> Vec<u8> {
-        postcard::to_stdvec(self).expect("bitmap encodes")
-    }
-    pub fn from_bytes(b: &[u8], expect_len: u64) -> Result<Self> {
-        let bm: Bitmap = postcard::from_bytes(b)?;
-        if bm.len != expect_len || bm.words.len() as u64 != expect_len.div_ceil(64) {
-            return Err(Error::malformed("bitmap length mismatch"));
-        }
-        // Clear any stray bits past `len` so count() stays truthful.
-        let mut bm = bm;
-        if !bm.len.is_multiple_of(64) {
-            let last = bm.words.len() - 1;
-            bm.words[last] &= (1u64 << (bm.len % 64)) - 1;
-        }
-        Ok(bm)
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Status {
-    /// Sender: offer sent (or queued), waiting for the receiver's decision.
-    Offered,
-    /// Receiver: waiting for the local user to accept or reject.
-    AwaitingDecision,
-    Active,
-    Completed,
-    Rejected {
-        reason: String,
-    },
-    Cancelled {
-        by_local: bool,
-        reason: String,
-    },
-    Failed {
-        reason: String,
-    },
+fn is_default<T: Default + PartialEq>(it: &T) -> bool {
+    *it == T::default()
 }
 
-impl TransferRecord {
-    /// The receiver said yes to this file. `accepted` is in order.
-    pub fn wants(&self, file: u32) -> bool {
-        self.accepted.binary_search(&file).is_ok()
-    }
-}
-
-impl Status {
-    pub fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Status::Completed
-                | Status::Rejected { .. }
-                | Status::Cancelled { .. }
-                | Status::Failed { .. }
-        )
-    }
-
-    /// Over for good. One that failed can still be retried.
-    pub fn is_final(&self) -> bool {
-        self.is_terminal() && !matches!(self, Status::Failed { .. })
-    }
-}
-
-/// Persisted per-transfer record (everything except bitmaps and hashes).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TransferRecord {
+/// A transfer, but for the list of its files and what's here of them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Record {
     pub id: TransferId,
-    pub role: Role,
     pub peer: PeerId,
-    pub status: Status,
-    pub paused_local: bool,
-    pub paused_remote: bool,
-    /// Why the peer paused, when it said so.
-    #[serde(default)]
-    pub remote_pause: Option<crate::wire::PauseWhy>,
-    /// Sender: absolute source path for each manifest file.
-    pub sources: Vec<PathBuf>,
-    /// Receiver: directory files are placed under.
-    pub dest_dir: Option<PathBuf>,
-    /// Receiver: accepted file indices.
-    pub accepted: Vec<u32>,
-    /// Receiver: final path of each finished file (index-aligned with manifest).
-    pub finished: Vec<Option<PathBuf>>,
-    /// Files that could not be sent, with the reason. They no longer hold
-    /// up the rest of the transfer.
-    #[serde(default)]
-    pub failed: std::collections::BTreeMap<u32, String>,
-    /// It ended here, and the peer may not know how yet.
-    pub notify_pending: bool,
-    /// The user took it off the list. It's kept until the peer knows.
-    #[serde(default)]
-    pub removed: bool,
+    pub deal: Deal,
     pub created_at: u64,
     pub updated_at: u64,
-    /// Why the transfer paused itself (disk full, folder gone ...), shown
-    /// to the user until it is resumed.
+    pub note: Option<String>,
+    /// How many files there are and their bytes, and the first of them.
+    pub files: u64,
+    pub bytes: u64,
+    pub first: Vec<Entry>,
+    /// Others are sent the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paused_reason: Option<String>,
-    /// This transfer's own speed limit in bytes per second (upload for a
-    /// sender, download for a receiver).
+    pub share: Option<Share>,
+    /// What it's called among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub common: Option<TransferId>,
+    /// The user took it off the list. It's kept until the other side knows how it ended.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub removed: bool,
+    /// Its own speed limit, in bytes per second.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<u64>,
-    /// Keep going on a metered network (mobile data) even when transfers
-    /// are set to wait for an unmetered one.
-    #[serde(default)]
+    /// It goes on over mobile data, whatever others do.
+    #[serde(default, skip_serializing_if = "is_default")]
     pub allow_metered: bool,
-    /// Receiver: per-file download priority (files not listed are Normal).
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub priority: std::collections::BTreeMap<u32, FilePriority>,
-    /// Sender: the modules that change its chunks on their way.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub modules: Vec<String>,
-    /// Sender: the folder of files that modules made for this transfer.
+    /// Why this side waits, in words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+
+    /// Sender: what was picked.
+    #[serde(default, with = "path::all", skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<PathBuf>,
+    /// Receiver: so many pages the list of files has.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub pages: u64,
+    /// All files in it are known, and their list is saved.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub listed: bool,
+    /// Sender: goes on without what can't be read.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub anyway: bool,
+    /// Sender: the modules that were chosen, and of them those that change its pieces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modules: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packs: Vec<String>,
+    /// Sender: see [`Walk::real`](crate::engine::walk::Walk::real).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub real: BTreeMap<String, path::One>,
+    /// Sender: the folder of files that modules made for it.
+    #[serde(
+        default,
+        with = "path::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub made: Option<PathBuf>,
+    /// Those it waits for when they're away.
+    #[serde(default, with = "path::all", skip_serializing_if = "Vec::is_empty")]
+    pub drives: Vec<PathBuf>,
+    /// Sender: what of it isn't sent, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed: Option<String>,
+    /// Sender: files it goes on without.
+    #[serde(default, skip_serializing_if = "Ranges::is_empty")]
+    pub left: Ranges,
+
+    /// Receiver: where it goes.
+    #[serde(
+        default,
+        with = "path::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dest: Option<PathBuf>,
+    /// Receiver: that was there. If it isn't, its drive is away.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub there: bool,
+    /// There may be a folder with what isn't done, to be deleted once it's over.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub staged: bool,
+    /// Receiver: modules that are still to have the files that arrived, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed: Vec<String>,
+
+    /// How many files and bytes were there when this was saved.
+    #[serde(default)]
+    pub done: (u64, u64),
+}
+
+impl Record {
+    pub fn new(id: TransferId, peer: PeerId, deal: Deal) -> Self {
+        Self {
+            id,
+            peer,
+            deal,
+            created_at: now_secs(),
+            updated_at: now_secs(),
+            note: None,
+            files: 0,
+            bytes: 0,
+            first: Vec::new(),
+            share: None,
+            common: None,
+            removed: false,
+            rate_limit: None,
+            allow_metered: false,
+            why: None,
+            paths: Vec::new(),
+            pages: 0,
+            listed: false,
+            anyway: false,
+            modules: None,
+            packs: Vec::new(),
+            real: BTreeMap::new(),
+            made: None,
+            drives: Vec::new(),
+            passed: None,
+            left: Ranges::default(),
+            dest: None,
+            there: false,
+            staged: false,
+            owed: Vec::new(),
+            done: (0, 0),
+        }
+    }
 }
 
 /// Bytes per second each way; `None` means no limit.
@@ -270,7 +295,7 @@ pub enum FilePriority {
     High,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PeerEntry {
     pub peer: Option<PeerId>,
     pub name: Option<String>,
@@ -283,18 +308,24 @@ pub struct PeerEntry {
     pub verified: bool,
     /// Offers from this peer are accepted without prompting.
     pub auto_accept: bool,
+    /// The user wants to be asked about this one, also if all other contacts'
+    /// offers are accepted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asks: bool,
     /// Where auto-accepted files go (default: download dir).
+    #[serde(default, with = "crate::store::path::option")]
     pub dest_dir: Option<PathBuf>,
-    /// Preferred local identity slug for outbound sends to this contact.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preferred_identity: Option<String>,
     /// Speed limits for everything exchanged with this device.
     #[serde(default, skip_serializing_if = "RateLimits::is_unlimited")]
     pub limits: RateLimits,
     #[serde(deserialize_with = "good_addresses")]
     pub addresses: Vec<Address>,
     pub last_seen: u64,
-    /// Refuse every connection, offer and mailbox delivery from this device.
+    /// The user added it, or dealt with it. None in what older versions saved,
+    /// which listed everyone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<bool>,
+    /// Refuse every connection and offer from this device.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
 }
@@ -307,75 +338,37 @@ fn good_addresses<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Ad
 }
 
 impl PeerEntry {
-    /// It came by itself, and the user has decided nothing about it. One that
-    /// was never here, the user added.
+    /// It came by itself, and the user has decided nothing about it.
     pub fn is_stranger(&self) -> bool {
-        self.last_seen != 0
+        self.added != Some(true)
             && !self.verified
             && !self.nickname
             && !self.blocked
             && !self.auto_accept
+            && !self.asks
             && self.dest_dir.is_none()
-            && self.preferred_identity.is_none()
             && self.limits.is_unlimited()
     }
-}
 
-pub trait StateStore: Send + Sync + 'static {
-    fn save_transfer(&self, rec: &TransferRecord) -> Result<()>;
-    fn save_manifest(&self, id: &TransferId, m: &SignedManifest) -> Result<()>;
-    fn load_all(&self) -> Result<Vec<(TransferRecord, SignedManifest)>>;
-    fn save_hashes(&self, id: &TransferId, file: u32, hashes: &[Hash]) -> Result<()>;
-    fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>>;
-    fn save_chunk_map(&self, id: &TransferId, file: u32, chunks: &[(u32, Hash)]) -> Result<()>;
-    fn load_chunk_map(&self, id: &TransferId, file: u32) -> Result<Option<Vec<(u32, Hash)>>>;
-    fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()>;
-    fn load_bitmap(&self, id: &TransferId, file: u32, len: u64) -> Result<Option<Bitmap>>;
-    fn delete_transfer(&self, id: &TransferId) -> Result<()>;
-    fn save_peers(&self, peers: &[PeerEntry]) -> Result<()>;
-    fn load_peers(&self) -> Result<Vec<PeerEntry>>;
-    /// A send whose files are still being hashed, so it can start over
-    /// after a restart.
-    fn save_pending_send(&self, _p: &PendingSend) -> Result<()> {
-        Ok(())
+    /// What it sends is accepted without asking. Only from one that's sure to be
+    /// who it says.
+    pub fn accepts(&self) -> bool {
+        self.verified && self.auto_accept
     }
-    fn load_pending_sends(&self) -> Result<Vec<PendingSend>> {
-        Ok(Vec::new())
-    }
-    fn delete_pending_send(&self, _id: &TransferId) -> Result<()> {
-        Ok(())
+
+    /// The user decided it for this one.
+    pub fn set_accepts(&mut self, on: bool) {
+        self.auto_accept = on;
+        self.asks = !on;
     }
 }
 
-/// What the user asked to send, before it becomes a transfer.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PendingSend {
-    pub id: TransferId,
-    pub peer: PeerId,
-    pub paths: Vec<PathBuf>,
-    pub message: Option<String>,
-    pub chunk_size: Option<u32>,
-    pub created_at: u64,
-    /// The modules that change what's sent. `None`, from an older version:
-    /// those that always do.
-    #[serde(default)]
-    pub modules: Option<Vec<String>>,
-}
+pub const PEERS_FILE: &str = "peers.json";
 
-/// Directory-backed store: `<root>/transfers/<id>/...`, `<root>/peers.json`.
+/// All of it in one folder: `transfers/<id>/...`, `peers.json` and so on.
 pub struct FsStore {
     root: PathBuf,
-}
-
-impl FsStore {
-    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let root = root.into();
-        std::fs::create_dir_all(root.join("transfers"))?;
-        Ok(Self { root })
-    }
-    fn dir(&self, id: &TransferId) -> PathBuf {
-        self.root.join("transfers").join(id.to_string())
-    }
+    closed: RwLock<bool>,
 }
 
 fn read_opt(p: &Path) -> Result<Option<Vec<u8>>> {
@@ -386,94 +379,107 @@ fn read_opt(p: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-impl StateStore for FsStore {
-    fn save_transfer(&self, rec: &TransferRecord) -> Result<()> {
-        let j = serde_json::to_vec_pretty(rec).map_err(|e| Error::Other(e.to_string()))?;
-        write_atomic(&self.dir(&rec.id).join("record.json"), &j)
+fn from_json<T: for<'a> Deserialize<'a>>(all: &[u8]) -> Result<T> {
+    serde_json::from_slice(all).map_err(|e| Error::Other(e.to_string()))
+}
+
+fn to_json<T: Serialize + ?Sized>(it: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec(it).map_err(|e| Error::Other(e.to_string()))
+}
+
+const RECORD: &str = "record.json";
+
+impl FsStore {
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        std::fs::create_dir_all(root.join("transfers"))?;
+        Ok(Self {
+            root,
+            closed: RwLock::new(false),
+        })
     }
-    fn save_manifest(&self, id: &TransferId, m: &SignedManifest) -> Result<()> {
-        write_atomic(&self.dir(id).join("manifest.bin"), &postcard::to_stdvec(m)?)
+
+    fn dir(&self, id: &TransferId) -> PathBuf {
+        self.root.join("transfers").join(id.to_string())
     }
-    fn load_all(&self) -> Result<Vec<(TransferRecord, SignedManifest)>> {
+
+    /// Where the list of its files is.
+    pub fn list(&self, id: &TransferId) -> PathBuf {
+        self.dir(id).join("list")
+    }
+
+    /// While this is held it isn't closed. Then someone else may have the
+    /// folder, or it's deleted.
+    fn open_still(&self) -> Result<RwLockReadGuard<'_, bool>> {
+        let closed = self.closed.read().unwrap();
+        (!*closed).then_some(closed).ok_or(Error::Closed)
+    }
+
+    /// Nothing is written from now on.
+    pub fn close(&self) {
+        *self.closed.write().unwrap() = true;
+    }
+
+    fn write(&self, path: &Path, data: &[u8]) -> Result<()> {
+        let _open = self.open_still()?;
+        write_atomic(path, data)
+    }
+
+    pub fn save(&self, rec: &Record) -> Result<()> {
+        self.write(&self.dir(&rec.id).join(RECORD), &to_json(rec)?)
+    }
+
+    pub fn save_got(&self, id: &TransferId, got: &Got) -> Result<()> {
+        let at = self.dir(id).join("got");
+        self.write(&at, &to_json(got)?)
+    }
+
+    pub fn load_got(&self, id: &TransferId) -> Result<Got> {
+        let got = read_opt(&self.dir(id).join("got"))?;
+        got.map_or_else(|| Ok(Got::default()), |got| from_json(&got))
+    }
+
+    pub fn load_all(&self) -> Result<Vec<Record>> {
         let mut out = Vec::new();
-        for e in std::fs::read_dir(self.root.join("transfers"))? {
-            let d = e?.path();
-            let (Some(r), Some(m)) = (
-                read_opt(&d.join("record.json"))?,
-                read_opt(&d.join("manifest.bin"))?,
-            ) else {
-                continue;
+        for d in std::fs::read_dir(self.root.join("transfers"))?.flatten() {
+            let d = d.path();
+            let read = || match d.join("manifest.bin").exists() {
+                true => old::take_over(self, &d),
+                false => {
+                    let rec = read_opt(&d.join(RECORD))?;
+                    rec.map(|rec| from_json(&rec)).transpose()
+                }
             };
-            let (Ok(r), Ok(m)) = (
-                serde_json::from_slice::<TransferRecord>(&r),
-                postcard::from_bytes::<SignedManifest>(&m),
-            ) else {
-                tracing::warn!("skipping corrupt transfer state in {}", d.display());
-                continue;
-            };
-            out.push((r, m));
+            // Whatever is in there, and whatever became of one: the others go on.
+            match read() {
+                Ok(Some(one)) => out.push(one),
+                // It never got that far, or was about to be deleted.
+                Ok(None) => _ = std::fs::remove_dir_all(&d),
+                Err(e) => tracing::warn!("a transfer can't be read, in {}: {e}", d.display()),
+            }
         }
+        out.extend(old::unsent(self));
         Ok(out)
     }
-    fn save_hashes(&self, id: &TransferId, file: u32, hashes: &[Hash]) -> Result<()> {
-        write_atomic(
-            &self.dir(id).join(format!("hashes-{file}.bin")),
-            &hashes.concat(),
-        )
-    }
-    fn load_hashes(&self, id: &TransferId, file: u32) -> Result<Option<Vec<Hash>>> {
-        Ok(
-            read_opt(&self.dir(id).join(format!("hashes-{file}.bin")))?.and_then(|b| {
-                (b.len() % 32 == 0).then(|| b.chunks(32).map(|c| c.try_into().unwrap()).collect())
-            }),
-        )
-    }
-    fn save_chunk_map(&self, id: &TransferId, file: u32, chunks: &[(u32, Hash)]) -> Result<()> {
-        let mut raw = Vec::with_capacity(chunks.len() * 36);
-        for (len, hash) in chunks {
-            raw.extend_from_slice(&len.to_le_bytes());
-            raw.extend_from_slice(hash);
-        }
-        write_atomic(&self.dir(id).join(format!("chunkmap-{file}.bin")), &raw)
-    }
-    fn load_chunk_map(&self, id: &TransferId, file: u32) -> Result<Option<Vec<(u32, Hash)>>> {
-        Ok(
-            read_opt(&self.dir(id).join(format!("chunkmap-{file}.bin")))?.and_then(|b| {
-                if b.len() % 36 != 0 {
-                    return None;
-                }
-                let mut out = Vec::with_capacity(b.len() / 36);
-                for rec in b.as_chunks::<36>().0 {
-                    let len = u32::from_le_bytes(rec[..4].try_into().unwrap());
-                    let hash: Hash = rec[4..36].try_into().unwrap();
-                    out.push((len, hash));
-                }
-                Some(out)
-            }),
-        )
-    }
-    fn save_bitmap(&self, id: &TransferId, file: u32, bm: &Bitmap) -> Result<()> {
-        write_atomic(
-            &self.dir(id).join(format!("bitmap-{file}.bin")),
-            &bm.to_bytes(),
-        )
-    }
-    fn load_bitmap(&self, id: &TransferId, file: u32, len: u64) -> Result<Option<Bitmap>> {
-        Ok(read_opt(&self.dir(id).join(format!("bitmap-{file}.bin")))?
-            .and_then(|b| Bitmap::from_bytes(&b, len).ok()))
-    }
-    fn delete_transfer(&self, id: &TransferId) -> Result<()> {
-        match std::fs::remove_dir_all(self.dir(id)) {
+
+    pub fn delete_transfer(&self, id: &TransferId) -> Result<()> {
+        let _open = self.open_still()?;
+        let dir = self.dir(id);
+        // First, or it would be there again without the rest after a crash.
+        let _ = std::fs::remove_file(dir.join(RECORD));
+        match std::fs::remove_dir_all(dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
     }
-    fn save_peers(&self, peers: &[PeerEntry]) -> Result<()> {
+
+    pub fn save_peers(&self, peers: &[PeerEntry]) -> Result<()> {
         let j = serde_json::to_vec_pretty(peers).map_err(|e| Error::Other(e.to_string()))?;
-        write_atomic(&self.root.join("peers.json"), &j)
+        self.write(&self.root.join(PEERS_FILE), &j)
     }
-    fn load_peers(&self) -> Result<Vec<PeerEntry>> {
-        let at = self.root.join("peers.json");
+
+    pub fn load_peers(&self) -> Result<Vec<PeerEntry>> {
+        let at = self.root.join(PEERS_FILE);
         let Some(b) = read_opt(&at)? else {
             return Ok(Vec::new());
         };
@@ -489,99 +495,56 @@ impl StateStore for FsStore {
         }
         Ok(peers)
     }
-    fn save_pending_send(&self, p: &PendingSend) -> Result<()> {
-        let j = serde_json::to_vec_pretty(p).map_err(|e| Error::Other(e.to_string()))?;
-        write_atomic(
-            &self.root.join("sending").join(format!("{}.json", p.id)),
-            &j,
-        )
-    }
-    fn load_pending_sends(&self) -> Result<Vec<PendingSend>> {
-        let dir = self.root.join("sending");
-        let rd = match std::fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut out = Vec::new();
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|x| x == "json") {
-                match std::fs::read(&p)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice(&b).ok())
-                {
-                    Some(s) => out.push(s),
-                    None => tracing::warn!("skipping unreadable pending send {}", p.display()),
-                }
-            }
-        }
-        Ok(out)
-    }
-    fn delete_pending_send(&self, id: &TransferId) -> Result<()> {
-        match std::fs::remove_file(self.root.join("sending").join(format!("{id}.json"))) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
-        }
-    }
-}
 
-/// What's proven of [`Bitmap`]: see `formal/README.md`.
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    /// Any of 65 to 128 chunks.
-    fn any() -> Bitmap {
-        let len = kani::any_where(|len: &u64| (65..=128).contains(len));
-        let (first, mut last): (u64, u64) = kani::any();
-        last &= u64::MAX >> (128 - len);
-        let words = vec![first, last];
-        Bitmap { len, words }
+    /// The number of the last [record](crate::discovery::PeerRecord) others
+    /// may have.
+    pub fn save_said(&self, seq: u64) -> Result<()> {
+        let seq = seq.to_string();
+        self.write(&self.root.join("said"), seq.as_bytes())
     }
 
-    /// Setting and clearing one changes that one only.
-    #[kani::proof]
-    #[kani::unwind(3)]
-    fn a_bitmap_is_a_set() {
-        let (mut b, i, other): (_, u64, u64) = (any(), kani::any(), kani::any());
-        let (was, there) = (b.get(other), b.get(i));
-        assert!(!there || i < b.len());
-        if kani::any() {
-            kani::assume(i < b.len());
-            b.set(i);
-            assert_eq!(b.get(other), was || other == i);
-        } else {
-            b.clear(i);
-            assert_eq!(b.get(other), was && other != i);
-        }
+    pub fn load_said(&self) -> u64 {
+        let said = std::fs::read_to_string(self.root.join("said"));
+        said.ok().and_then(|s| s.parse().ok()).unwrap_or(0)
     }
 
-    /// The next missing one is missing, and there's none before it.
-    #[kani::proof]
-    #[kani::unwind(4)]
-    fn no_missing_chunk_is_passed_over() {
-        let (b, from, other): (_, u64, u64) = (any(), kani::any(), kani::any());
-        let next = b.next_missing(from);
-        if let Some(i) = next {
-            assert!(from <= i && i < b.len() && !b.get(i));
-        }
-        kani::assume(from <= other && other < next.unwrap_or(b.len()));
-        assert!(b.get(other));
+    /// See [`Drives`](crate::drives::Drives).
+    pub fn save_drives(&self, all: &[(PathBuf, bool)]) -> Result<()> {
+        let one = |(at, waits): &(PathBuf, bool)| (path::One(at.clone()), *waits);
+        let all: Vec<_> = all.iter().map(one).collect();
+        self.write(&self.root.join("drives.json"), &to_json(&all)?)
     }
 
-    #[kani::proof]
-    #[kani::unwind(4)]
-    fn full_is_when_none_is_missing() {
-        let b = any();
-        assert_eq!(b.is_full(), b.next_missing(0).is_none());
+    pub fn load_drives(&self) -> Result<Vec<(PathBuf, bool)>> {
+        let all = read_opt(&self.root.join("drives.json"))?.unwrap_or_default();
+        let all: Vec<(path::One, bool)> = serde_json::from_slice(&all).unwrap_or_default();
+        Ok(all.into_iter().map(|(p, waits)| (p.0, waits)).collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
+
+    /// Once it's shut down, someone else may use the folder, or delete it.
+    #[test]
+    fn nothing_is_written_once_it_is_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsStore::open(tmp.path().join("state")).unwrap();
+        let id = TransferId([1; 16]);
+        let write = || -> Vec<Result<()>> {
+            vec![
+                store.save_got(&id, &Got::default()),
+                store.save_peers(&[]),
+                store.delete_transfer(&id),
+            ]
+        };
+        assert!(write().iter().all(|r| r.is_ok()));
+        store.close();
+        std::fs::remove_dir_all(tmp.path().join("state")).unwrap();
+        assert!(write().iter().all(|r| r.is_err()));
+        assert!(!tmp.path().join("state").exists());
+    }
 
     /// Whatever happens to the list of devices on disk, we start, forget none
     /// that can still be read, and keep the rest for whoever looks into it.
@@ -631,34 +594,116 @@ mod tests {
         }
     }
 
-    proptest! {
-        #[test]
-        fn bitmap_model(
-            len in 0u64..700,
-            sets in proptest::collection::vec(0u64..700, 0..300),
-            ranges in proptest::collection::vec((0u64..800, 0u64..800), 0..3),
-        ) {
-            let mut bm = Bitmap::new(len);
-            let mut model = std::collections::BTreeSet::new();
-            for s in sets {
-                if s < len { bm.set(s); model.insert(s); }
-            }
-            for (start, end) in ranges {
-                bm.set_range(start, end);
-                model.extend(start..end.min(len));
-            }
-            prop_assert_eq!(bm.count(), model.len() as u64);
-            prop_assert_eq!(bm.is_full(), model.len() as u64 == len);
-            let first_missing = (0..len).find(|i| !model.contains(i));
-            prop_assert_eq!(bm.next_missing(0), first_missing);
-            let rt = Bitmap::from_bytes(&bm.to_bytes(), len).unwrap();
-            prop_assert_eq!(&rt, &bm);
-            // Bits beyond the end don't count.
-            let mut stray = bm.clone();
-            if let Some(last) = stray.words.last_mut().filter(|_| len % 64 != 0) {
-                *last |= u64::MAX << (len % 64);
-            }
-            prop_assert_eq!(Bitmap::from_bytes(&stray.to_bytes(), len).unwrap(), bm);
+    /// Whatever else is among the transfers, and whatever became of one, we
+    /// start, and those that can be read are there.
+    #[test]
+    fn a_transfer_that_cant_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsStore::open(tmp.path()).unwrap();
+        let all = tmp.path().join("transfers");
+        let peer = crate::Identity::generate().peer_id();
+        let [good, cut, unreadable] = [0, 1, 2].map(|n| {
+            let rec = Record::new(TransferId([n; 16]), peer, Deal::give());
+            store.save(&rec).unwrap();
+            rec
+        });
+        let at = |rec: &Record| store.dir(&rec.id).join(RECORD);
+        std::fs::write(all.join(".DS_Store"), "x").unwrap();
+        std::fs::create_dir(all.join("empty")).unwrap();
+        std::fs::write(at(&cut), "x").unwrap();
+        // Reading that is an error, whoever we are.
+        std::fs::remove_file(at(&unreadable)).unwrap();
+        std::fs::create_dir(at(&unreadable)).unwrap();
+        assert_eq!(store.load_all().unwrap(), [good]);
+        assert!(!all.join("empty").exists() && at(&cut).exists());
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::engine::crash::{self, disk, files, how, Its, Name, TORN};
+
+    const ROOT: usize = 0;
+    const STATE: usize = 1;
+    const DIR: usize = 2;
+    const AT: usize = 3;
+    const TMP: usize = 4;
+    /// What was at `AT` before that, and may be there again.
+    const OLDER: usize = 5;
+    const NEW: u8 = 9;
+
+    /// Whatever happened to it before, as long as only `write_atomic` wrote there.
+    fn any() {
+        let d = disk();
+        how().called = &[
+            ("/", 9),
+            ("/s", ROOT),
+            ("/s/t", STATE),
+            ("/s/t/r", DIR),
+            ("/s/t/.tmp", DIR),
+        ];
+        how().text = ".tmp";
+        let one = |n: usize| kani::any::<bool>().then_some(n);
+        for n in 0..5 {
+            d.names[n] = Name {
+                now: one(n),
+                kept: one(n),
+            };
+            files()[n] = Its {
+                has: kani::any(),
+                synced: kani::any(),
+                len: 0,
+                tells: false,
+                ours: true,
+            };
         }
+        files()[OLDER] = files()[AT];
+        files()[OLDER].has = kani::any();
+        d.names[ROOT] = Name {
+            now: Some(ROOT),
+            kept: Some(ROOT),
+        };
+        if kani::any() {
+            d.names[AT].kept = Some(OLDER);
+            // It was renamed, and nobody knows whether that stays.
+            d.names[TMP].kept = one(AT);
+        }
+        kani::assume(valid());
+    }
+
+    fn valid() -> bool {
+        let d = disk();
+        let [_, state, dir, at, tmp, ..] = d.names;
+        let whole =
+            |n: Option<usize>| n.is_none_or(|n| files()[n].synced && files()[n].has != TORN);
+        let stays = |of: Name| of.now.is_some() && of.now == of.kept;
+        // Its folders are there for good before it is. One that's deleted isn't made again.
+        let there = at.now.or(at.kept).is_none() || stays(state) && stays(dir);
+        let below = (at.now.or(tmp.now).is_none() || dir.now.is_some())
+            && (dir.now.is_none() || state.now.is_some());
+        let its = tmp
+            .now
+            .is_none_or(|n| at.now != Some(n) && at.kept != Some(n));
+        whole(at.now) && whole(at.kept) && there && below && its
+    }
+
+    crash::on_disk! {
+    /// Whenever it stops: what's there is what was there before, or the new, and all of it.
+    #[kani::unwind(11)]
+    fn it_is_the_old_or_the_new() {
+        any();
+        let (was, stays) = (disk().has(AT), disk().after(AT));
+        let done = write_atomic(Path::new("/s/t/r"), &[TORN, NEW]).is_ok();
+        assert!(valid());
+        let (is, after) = (disk().has(AT), disk().after(AT));
+        assert!(is == was || is == Some(NEW));
+        assert!(after == was || after == stays || after == Some(NEW));
+        assert!(!done || is == Some(NEW) && after == Some(NEW));
+        kani::cover!(done && was.is_none());
+        kani::cover!(done && was.is_some());
+        kani::cover!(disk().stopped && is == Some(NEW) && after == stays && after != was);
+        kani::cover!(!done && !disk().stopped && is == Some(NEW));
+    }
     }
 }

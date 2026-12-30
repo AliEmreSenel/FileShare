@@ -25,9 +25,12 @@ use tokio::{
 };
 use tokio_util::sync::PollSender;
 
-use crate::stun::codec::{looks_like_stun, TransactionId, DATA, HEADER};
+use crate::stun::codec::{looks_like_stun, Class, Message, TransactionId, DATA, HEADER};
 
 const QUEUE_SIZE: usize = 256;
+/// Packets come in bursts, and one without room is lost: QUIC then slows down,
+/// as if the network couldn't take more.
+const BURST: usize = 2048;
 const MAX_TRANSACTIONS: usize = 256;
 const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -94,6 +97,9 @@ impl NativeSocket {
             socket.set_only_v6(!dual_stack)?;
         }
         socket.set_nonblocking(true)?;
+        // As much of it as the system allows.
+        let _ = socket.set_recv_buffer_size(BURST * 2048);
+        let _ = socket.set_send_buffer_size(BURST * 2048);
         socket.bind(&addr.into())?;
         Self::new(socket, dual_stack)
     }
@@ -208,6 +214,33 @@ fn mapped(addr: SocketAddr) -> SocketAddr {
 pub(crate) const PUNCH_MAGIC: &[u8; 8] = b"\0FSPNCH\x02";
 pub(crate) const PUNCH_LEN: usize = PUNCH_MAGIC.len() + 16 + 1 + 16;
 
+/// Who a packet is for, of all those that share a socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Stun(TransactionId),
+    Punch([u8; 16]),
+    Quic,
+    Nobody,
+}
+
+fn kind(data: &[u8]) -> Kind {
+    if looks_like_stun(data) {
+        let mut id = [0; 12];
+        id.copy_from_slice(&data[8..HEADER]);
+        Kind::Stun(id)
+    } else if data.starts_with(PUNCH_MAGIC) {
+        let id = data.get(PUNCH_MAGIC.len()..PUNCH_MAGIC.len() + 16);
+        match id.and_then(|id| id.try_into().ok()) {
+            Some(id) if data.len() == PUNCH_LEN => Kind::Punch(id),
+            _ => Kind::Nobody,
+        }
+    } else if data.is_empty() {
+        Kind::Nobody
+    } else {
+        Kind::Quic
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Packet {
     pub meta: Received,
@@ -280,7 +313,7 @@ impl Drop for Hub {
 impl Hub {
     pub fn new(socket: Arc<dyn DatagramSocket>) -> (Arc<Self>, mpsc::Receiver<Packet>) {
         let routing = Arc::<Routing>::default();
-        let (quic, receiver) = mpsc::channel(QUEUE_SIZE);
+        let (quic, receiver) = mpsc::channel(BURST);
         let recv_task = tokio::spawn(receive(socket.clone(), routing.clone(), quic));
         (
             Arc::new(Self {
@@ -392,50 +425,43 @@ async fn receive(
             continue;
         };
         meta.source = canonical(meta.source);
-        if looks_like_stun(data) {
-            let mut id = [0; 12];
-            id.copy_from_slice(&data[8..HEADER]);
-            let mut pending = routing.stun.lock().expect("STUN routing lock");
-            // Changed-origin tests still receive error responses from the
-            // original server. A success must come from the requested origin.
-            if let Some(transaction) = pending.get_mut(&id) {
-                if (meta.source == transaction.expected || meta.source == transaction.server)
-                    && crate::stun::codec::Message::parse(data).is_ok_and(|msg| match msg.class {
-                        crate::stun::codec::Class::Success => meta.source == transaction.expected,
-                        crate::stun::codec::Class::Error => meta.source == transaction.server,
-                        _ => false,
-                    })
-                {
-                    if let Some(tx) = transaction.sender.take() {
-                        let _ = tx.send(Packet {
-                            meta,
-                            data: data.to_vec(),
-                        });
+        match kind(data) {
+            Kind::Stun(id) => {
+                let mut pending = routing.stun.lock().expect("STUN routing lock");
+                // Changed-origin tests still receive error responses from the
+                // original server. A success must come from the requested origin.
+                if let Some(transaction) = pending.get_mut(&id) {
+                    if (meta.source == transaction.expected || meta.source == transaction.server)
+                        && Message::parse(data).is_ok_and(|msg| match msg.class {
+                            Class::Success => meta.source == transaction.expected,
+                            Class::Error => meta.source == transaction.server,
+                            _ => false,
+                        })
+                    {
+                        if let Some(tx) = transaction.sender.take() {
+                            let _ = tx.send(Packet {
+                                meta,
+                                data: data.to_vec(),
+                            });
+                        }
+                        continue;
                     }
-                    continue;
+                }
+                drop(pending);
+                if data[0..2] == (DATA | 0x0010).to_be_bytes() {
+                    let relays = routing.turn.lock().expect("TURN routing lock");
+                    if let Some(relay) = relays.get(&meta.source) {
+                        enqueue(relay, meta, data);
+                    }
                 }
             }
-            drop(pending);
-            if data[0..2] == (DATA | 0x0010).to_be_bytes() {
-                if let Some(relay) = routing
-                    .turn
-                    .lock()
-                    .expect("TURN routing lock")
-                    .get(&meta.source)
-                {
-                    enqueue(relay, meta, data);
-                }
-            }
-        } else if data.starts_with(PUNCH_MAGIC) {
-            if data.len() == PUNCH_LEN {
-                let mut id = [0; 16];
-                id.copy_from_slice(&data[PUNCH_MAGIC.len()..PUNCH_MAGIC.len() + 16]);
+            Kind::Punch(id) => {
                 if let Some(tx) = routing.punch.lock().expect("punch routing lock").get(&id) {
                     enqueue(tx, meta, data);
                 }
             }
-        } else if !data.is_empty() {
-            enqueue(&quic, meta, data);
+            Kind::Quic => enqueue(&quic, meta, data),
+            Kind::Nobody => {}
         }
     }
 }
@@ -645,5 +671,27 @@ impl AsyncUdpSocket for QuinnSocket {
 
     fn may_fragment(&self) -> bool {
         self.hub.socket.may_fragment()
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::stun::codec::Builder;
+
+    /// Each packet gets to the one it's for, whatever is in it. Those of QUIC say so in their first
+    /// byte (RFC 9000, 17.2 and 17.3).
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn what_is_sent_gets_to_the_right_one() {
+        let all: [u8; PUNCH_LEN + 1] = kani::any();
+        let some = &all[..kani::any_where(|n| *n <= all.len())];
+        let is = kind(some);
+        if some.first().is_some_and(|first| first & 0xc0 != 0) {
+            assert!(is == Kind::Quic);
+        }
+        if some.starts_with(PUNCH_MAGIC) {
+            assert!(!matches!(is, Kind::Quic | Kind::Stun(_)));
+        }
     }
 }

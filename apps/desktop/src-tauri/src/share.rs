@@ -9,7 +9,7 @@
 //! ```text
 //! <inbox>/<batch>/            one directory per share
 //! <inbox>/<batch>/<items…>    the shared files and folders
-//! <inbox>/<batch>/.fileshare-share.json   optional: {"to": "<contact key>"}
+//! <inbox>/<batch>/.fileshare-share.json   optional: {"to": "<contact key>", "failed": 2}
 //! <inbox>/<batch>/.ready      written last; batches without it are still being copied
 //! ```
 //!
@@ -31,6 +31,8 @@ pub const META_FILE: &str = ".fileshare-share.json";
 pub const INBOX_ENV: &str = "FILESHARE_SHARE_INBOX";
 /// Staged copies older than this are removed on startup.
 const STAGED_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+/// A share that isn't finished, and nothing was added to for so long, was cut off.
+const UNFINISHED_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
 /// One share: its items and, when the user picked a contact in the share
 /// sheet (iOS/Android direct share), that contact's key.
@@ -39,12 +41,16 @@ pub struct SharedBatch {
     pub paths: Vec<String>,
     #[serde(default)]
     pub to: Option<String>,
+    /// How many more there were that couldn't be read.
+    #[serde(default)]
+    pub failed: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct BatchMeta {
-    #[serde(default)]
     to: Option<String>,
+    failed: u32,
 }
 
 /// Arguments from a launcher, split into `fileshare://` links and local paths.
@@ -90,22 +96,22 @@ pub fn classify_args<I: IntoIterator<Item = String>>(args: I) -> LaunchArgs {
 }
 
 /// Move every finished batch from `inbox` into `staging` and return them,
-/// oldest first. Unfinished batches are left for the next call.
+/// oldest first. Unfinished batches are left for the next call, unless
+/// nothing was added for a day: then the share was cut off.
 pub fn drain_inbox(inbox: &Path, staging: &Path) -> Vec<SharedBatch> {
     let Ok(rd) = std::fs::read_dir(inbox) else {
         return Vec::new();
     };
-    let mut batches: Vec<(SystemTime, PathBuf)> = rd
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.join(READY_MARKER).is_file())
-        .map(|p| {
-            let t = std::fs::metadata(p.join(READY_MARKER))
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            (t, p)
-        })
-        .collect();
+    let changed = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified());
+    let mut batches: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for dir in rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        let ready = dir.join(READY_MARKER);
+        if ready.is_file() {
+            batches.push((changed(&ready).unwrap_or(SystemTime::UNIX_EPOCH), dir));
+        } else if changed(&dir).is_ok_and(|t| is_older(t, UNFINISHED_MAX_AGE)) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
     batches.sort();
 
     let mut out = Vec::new();
@@ -133,12 +139,10 @@ pub fn drain_inbox(inbox: &Path, staging: &Path) -> Vec<SharedBatch> {
 
 /// The items of a staged batch directory.
 fn read_batch(dir: &Path) -> Option<SharedBatch> {
-    let to = std::fs::read(dir.join(META_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<BatchMeta>(&b).ok())
-        .and_then(|m| m.to)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let meta = std::fs::read(dir.join(META_FILE)).ok();
+    let meta = meta.and_then(|b| serde_json::from_slice::<BatchMeta>(&b).ok());
+    let BatchMeta { to, failed } = meta.unwrap_or_default();
+    let to = to.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let mut paths: Vec<String> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok())
@@ -151,9 +155,11 @@ fn read_batch(dir: &Path) -> Option<SharedBatch> {
     paths.sort();
     if paths.is_empty() {
         let _ = std::fs::remove_dir_all(dir);
-        return None;
+        if failed == 0 {
+            return None;
+        }
     }
-    Some(SharedBatch { paths, to })
+    Some(SharedBatch { paths, to, failed })
 }
 
 /// File next to the inbox listing contacts for direct-share suggestions
@@ -192,18 +198,16 @@ pub fn prune_staging(staging: &Path) {
     let Ok(rd) = std::fs::read_dir(staging) else {
         return;
     };
-    let now = SystemTime::now();
     for e in rd.filter_map(|e| e.ok()) {
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| now.duration_since(t).ok())
-            .is_some_and(|age| age > STAGED_MAX_AGE);
-        if old {
+        let changed = e.metadata().and_then(|m| m.modified());
+        if changed.is_ok_and(|t| is_older(t, STAGED_MAX_AGE)) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
+}
+
+fn is_older(t: SystemTime, than: Duration) -> bool {
+    t.elapsed().is_ok_and(|age| age > than)
 }
 
 fn unique_suffix() -> u128 {
@@ -276,8 +280,25 @@ mod tests {
         std::fs::create_dir_all(&pending).unwrap();
         std::fs::write(pending.join("half.bin"), b"..").unwrap();
 
-        let got = drain_inbox(&inbox, &staging);
-        assert_eq!(got.len(), 1);
+        // One that was cut off, two days ago.
+        let cut_off = inbox.join("b0");
+        std::fs::create_dir_all(&cut_off).unwrap();
+        std::fs::write(cut_off.join("half.bin"), b"..").unwrap();
+        let then = SystemTime::now() - 2 * UNFINISHED_MAX_AGE;
+        let dir = std::fs::File::open(&cut_off).unwrap();
+        dir.set_modified(then).unwrap();
+
+        // One where nothing could be read: that's to be said.
+        let failed = inbox.join("b3");
+        std::fs::create_dir_all(&failed).unwrap();
+        std::fs::write(failed.join(META_FILE), br#"{"failed":2}"#).unwrap();
+        std::fs::write(failed.join(READY_MARKER), b"").unwrap();
+
+        let mut got = drain_inbox(&inbox, &staging);
+        got.sort_by_key(|b| b.failed);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[1].failed, got[1].paths.len()), (2, 0));
+        assert!(!staging.join("b3").exists());
         assert_eq!(got[0].to.as_deref(), Some("peer-key"));
         assert_eq!(
             got[0].paths,
@@ -287,7 +308,7 @@ mod tests {
             ]
         );
         assert!(!done.exists());
-        assert!(pending.exists());
+        assert!(pending.exists() && !cut_off.exists());
         assert!(drain_inbox(&inbox, &staging).is_empty());
         assert_eq!(
             std::fs::read(staging.join("b1").join("photo.jpg")).unwrap(),

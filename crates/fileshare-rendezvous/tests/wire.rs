@@ -4,11 +4,11 @@
 
 use fileshare_core::{
     discovery::PeerRecord,
-    manifest::{chunk_hash, file_root, FileEntry, Manifest, TransferId},
-    wire::{ChunkRange, Control, ErrorCode, Msg, OfferReply, Role},
-    Identity, PROTOCOL_VERSION,
+    engine::rules::{End, Said, Says, Waits, Wanted},
+    manifest::{chunk_hash, Share, TransferId},
+    wire::{Msg, Not, Region, Sharing, Why},
+    Identity, Purpose,
 };
-use fileshare_rendezvous::proto::auth_signing_input;
 use serde_json::{json, Value};
 
 #[test]
@@ -29,7 +29,7 @@ fn wire() -> Value {
 
     let nonce = [0x33u8; 32];
     let host = "fileshare.example.com:8443";
-    let auth_sig = alice.sign(&auth_signing_input(&nonce, host));
+    let auth_sig = alice.sign(Purpose::LoginByName, &[&nonce, host.as_bytes()]);
 
     let peer_record = PeerRecord {
         peer: alice.peer_id(),
@@ -50,171 +50,145 @@ fn wire() -> Value {
     let signed_record = peer_record.sign(&alice).unwrap();
     let signed_record_wire = postcard::to_stdvec(&signed_record).unwrap();
 
-    let chunk_size = 4096u32;
-    let file_data: Vec<u8> = (0..5000u32).map(|i| ((i * 37) % 256) as u8).collect();
-    let h0 = chunk_hash(&file_data[..4096]);
-    let h1 = chunk_hash(&file_data[4096..]);
-    let root0 = file_root(chunk_size, file_data.len() as u64, &[h0, h1]);
-    let root1 = file_root(chunk_size, 0, &[]);
-
-    let manifest = Manifest {
-        version: PROTOCOL_VERSION,
-        transfer_id: TransferId([0x44; 16]),
-        sender: alice.peer_id(),
-        recipient: Some(bob.peer_id()),
-        created_at: 1_700_000_000,
-        chunk_size,
-        files: vec![
-            FileEntry {
-                path: "folder/hello.bin".into(),
-                size: file_data.len() as u64,
-                root: root0,
-                mode: Some(0o644),
-                mtime: Some(1_700_000_000),
-                mime: Some("application/octet-stream".into()),
-            },
-            FileEntry {
-                path: "empty.txt".into(),
-                size: 0,
-                root: root1,
-                mode: None,
-                mtime: None,
-                mime: Some("text/plain".into()),
-            },
-        ],
-        message: Some("golden test bundle".into()),
+    let id = TransferId([0x44; 16]);
+    let data: Vec<u8> = (0..904u32).map(|i| ((i * 37) % 256) as u8).collect();
+    let hash = chunk_hash(&data);
+    let of = Region {
+        files: 0..2,
+        bytes: 0..5000,
     };
-    let signed_manifest = manifest.sign(&alice).unwrap();
-    let manifest_digest = signed_manifest.digest();
-
-    let tid = manifest.transfer_id;
+    let said = Said {
+        n: 3,
+        says: Says::Takes,
+        waits: Waits::PAUSED,
+        wanted: Wanted {
+            files: 2,
+            bytes: 5000,
+            without: 1,
+        },
+    };
+    let not = vec![Not {
+        files: 1..2,
+        why: Why::Changed,
+        said: 2,
+    }];
+    let shares = |what| Msg::Shares { id, what };
     let msgs = vec![
         (
             "Hello",
             Msg::Hello {
-                version: 2,
-                agent: "fileshare/0.2.0".into(),
-                features: vec!["resume".into(), "pause".into()],
-            },
-        ),
-        (
-            "Offer",
-            Msg::Offer {
-                manifest: signed_manifest.clone(),
-            },
-        ),
-        (
-            "OfferReplyAccept",
-            Msg::OfferReply {
-                id: tid,
-                reply: OfferReply::Accept { files: vec![0, 1] },
-            },
-        ),
-        (
-            "OfferReplyReject",
-            Msg::OfferReply {
-                id: tid,
-                reply: OfferReply::Reject {
-                    reason: "no thanks".into(),
-                },
-            },
-        ),
-        (
-            "OfferReplyPending",
-            Msg::OfferReply {
-                id: tid,
-                reply: OfferReply::Pending,
-            },
-        ),
-        (
-            "GetHashes",
-            Msg::GetHashes {
-                id: tid,
-                file: 0,
-                start: 0,
-                count: 16,
-            },
-        ),
-        (
-            "Hashes",
-            Msg::Hashes {
-                id: tid,
-                file: 0,
-                start: 0,
-                hashes: vec![h0, h1],
-            },
-        ),
-        (
-            "Request",
-            Msg::Request {
-                id: tid,
-                file: 0,
-                ranges: vec![
-                    ChunkRange { start: 0, count: 2 },
-                    ChunkRange { start: 5, count: 1 },
-                ],
-            },
-        ),
-        (
-            "Chunk",
-            Msg::Chunk {
-                id: tid,
-                file: 0,
-                index: 1,
-                data: file_data[4096..].to_vec(),
-            },
-        ),
-        (
-            "ControlPause",
-            Msg::Control {
-                id: tid,
-                control: Control::Pause,
-            },
-        ),
-        (
-            "ControlResume",
-            Msg::Control {
-                id: tid,
-                control: Control::Resume,
-            },
-        ),
-        (
-            "ControlCancel",
-            Msg::Control {
-                id: tid,
-                control: Control::Cancel {
-                    reason: "aborted".into(),
-                },
-            },
-        ),
-        (
-            "Resume",
-            Msg::Resume {
-                id: tid,
-                role: Role::Receiver,
-                manifest_digest,
-                paused: false,
-            },
-        ),
-        ("Done", Msg::Done { id: tid }),
-        (
-            "ErrorSourceChanged",
-            Msg::Error {
-                id: Some(tid),
-                code: ErrorCode::SourceChanged,
-                message: "modified".into(),
-            },
-        ),
-        (
-            "ErrorGlobal",
-            Msg::Error {
-                id: None,
-                code: ErrorCode::Internal,
-                message: "oops".into(),
+                version: 5,
+                agent: "fileshare/0.3.0".into(),
+                features: vec!["pack:zstd=1".into()],
+                oldest: 5,
             },
         ),
         ("Ping", Msg::Ping { n: 42 }),
         ("Pong", Msg::Pong { n: 42 }),
+        (
+            "Profile",
+            Msg::Profile {
+                name: Some("Alice".into()),
+            },
+        ),
+        ("Signal", Msg::Signal { data: b"{}".into() }),
+        (
+            "Offer",
+            Msg::Offer {
+                id,
+                said,
+                note: Some("golden test bundle".into()),
+                share: Some(Share {
+                    id: TransferId([0x55; 16]),
+                    with: vec![alice.peer_id(), bob.peer_id()],
+                }),
+                pages: 2,
+                page: data.clone(),
+            },
+        ),
+        ("Say", Msg::Say { id, said, heard: 7 }),
+        (
+            "Over",
+            Msg::Over {
+                id,
+                how: Some(End::Declined),
+            },
+        ),
+        ("GetList", Msg::GetList { id, page: 1 }),
+        (
+            "List",
+            Msg::List {
+                id,
+                page: 1,
+                data: data.clone(),
+            },
+        ),
+        ("GetCuts", Msg::GetCuts { id, of: of.clone() }),
+        (
+            "Cuts",
+            Msg::Cuts {
+                id,
+                of,
+                cuts: vec![(904, hash)],
+                not: not.clone(),
+            },
+        ),
+        (
+            "Get",
+            Msg::Get {
+                id,
+                what: vec![(0, 904), (4096, 904)],
+            },
+        ),
+        (
+            "Pieces",
+            Msg::Pieces {
+                id,
+                what: vec![(0, 904)],
+                by: vec!["zstd".into()],
+                data,
+            },
+        ),
+        (
+            "Without",
+            Msg::Without {
+                id,
+                what: vec![(4096, 904)],
+                not,
+            },
+        ),
+        (
+            "Got",
+            Msg::Got {
+                id,
+                files: 1,
+                bytes: 904,
+                new: vec![0..904, 4096..5000],
+            },
+        ),
+        (
+            "SharesTurn",
+            shares(Sharing::Turn {
+                nth: 1,
+                of: 3,
+                near: vec![bob.peer_id()],
+            }),
+        ),
+        ("SharesHere", shares(Sharing::Here { new: true })),
+        (
+            "SharesHas",
+            shares(Sharing::Has {
+                ranges: vec![0..904, 4096..5000],
+            }),
+        ),
+        (
+            "SharesAsked",
+            shares(Sharing::Asked {
+                ranges: vec![904..4096, 5000..6000],
+            }),
+        ),
+        ("SharesGone", shares(Sharing::Gone)),
+        ("Waiting", Msg::Waiting { files: 3 }),
     ];
 
     let encoded_msgs: serde_json::Map<String, Value> = msgs
@@ -236,14 +210,6 @@ fn wire() -> Value {
         },
         "peerRecord": {
             "signedWire": hex::encode(&signed_record_wire),
-        },
-        "manifest": {
-            "chunkHashes": [hex::encode(h0), hex::encode(h1)],
-            "fileRoot": hex::encode(root0),
-            "emptyRoot": hex::encode(root1),
-            "signedBytes": hex::encode(&signed_manifest.bytes),
-            "signedSig": hex::encode(&signed_manifest.sig),
-            "digest": hex::encode(manifest_digest),
         },
         "messages": encoded_msgs,
     })

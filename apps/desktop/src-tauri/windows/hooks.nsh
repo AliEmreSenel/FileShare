@@ -5,5 +5,7 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  ; "Start at login" in the settings.
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "FileShare"
   Delete "$SENDTO\FileShare.lnk"
 !macroend

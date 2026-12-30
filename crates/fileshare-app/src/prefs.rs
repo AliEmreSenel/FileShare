@@ -11,23 +11,22 @@ pub struct GuiPrefs {
     /// the daemon (`peers.remove`) on start, then empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_peers: Vec<String>,
-    /// Older versions: the offline mailbox switch, which never reached the
-    /// daemon. Moved to its `mailbox.enabled` on start.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub mailbox_opt_in: bool,
     /// Show OS notification on incoming transfer offers.
     pub notify_offers: bool,
     /// Show OS notification when a transfer finishes.
     pub notify_completions: bool,
+    /// The service knows of these two: it shows notifications itself.
+    #[serde(default)]
+    pub notify_shared: bool,
 }
 
 impl Default for GuiPrefs {
     fn default() -> Self {
         Self {
             hidden_peers: Vec::new(),
-            mailbox_opt_in: false,
             notify_offers: true,
             notify_completions: true,
+            notify_shared: false,
         }
     }
 }

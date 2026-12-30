@@ -307,6 +307,9 @@ impl AsyncWrite for QuicStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let path = self._conn.stats().path;
+        self._conn
+            .set_send_window(fileshare_core::quic::room(path.cwnd, path.rtt, 16 << 20));
         Pin::new(&mut self.send)
             .poll_write(cx, buf)
             .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))
@@ -331,6 +334,7 @@ fn build_transport_config(cfg: &SimQuicConfig) -> Arc<TransportConfig> {
         t.max_idle_timeout(None);
     }
     t.keep_alive_interval(cfg.keep_alive_interval);
+    t.congestion_controller_factory(fileshare_core::quic::pace());
     t.initial_rtt(cfg.initial_rtt);
     t.initial_mtu(cfg.initial_mtu);
     t.min_mtu(cfg.min_mtu);

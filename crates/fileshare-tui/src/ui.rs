@@ -1,15 +1,19 @@
 //! Pure ratatui rendering for `fileshare-tui`.
 
 use crate::app::{
-    format_bytes, format_eta, format_speed, qr_lines, App, CodePairState, CodeTab, DeviceRowKind,
-    IdentitiesModalState, Modal, OfferModalState, Pane, RelaysModalState, SendFlowState, SendStep,
+    format_eta, format_speed, qr_lines, App, CodePairState, CodeTab, DeviceRowKind, Modal,
+    OfferModalState, Pane, RelaysModalState, SendFlowState, SendStep,
 };
-use fileshare_core::{store::Status, wire::Role};
+use fileshare_cli::format::{human_bytes, transfer_state};
+use fileshare_core::{
+    engine::{Reason, Status, TransferSummary},
+    wire::Role,
+};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
 
@@ -33,7 +37,6 @@ pub fn render(frame: &mut Frame, app: &App) {
             Modal::Send(s) => render_send_modal(frame, app, s),
             Modal::CodePair(c) => render_code_modal(frame, c),
             Modal::Relays(r) => render_relays_modal(frame, r),
-            Modal::Identities(id) => render_identities_modal(frame, id),
             Modal::Help => render_help_modal(frame),
         }
     }
@@ -104,6 +107,12 @@ fn render_body(frame: &mut Frame, app: &App, area: Rect) {
     render_transfers(frame, app, cols[1]);
 }
 
+/// The row with the cursor is always there to see.
+fn render_list(frame: &mut Frame, items: Vec<ListItem>, block: Block, at: usize, area: Rect) {
+    let mut at = ListState::default().with_selected(Some(at));
+    frame.render_stateful_widget(List::new(items).block(block), area, &mut at);
+}
+
 fn render_devices(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Pane::Devices;
     let border_style = if focused {
@@ -123,7 +132,15 @@ fn render_devices(frame: &mut Frame, app: &App, area: Rect) {
             .enumerate()
             .map(|(i, d)| {
                 let selected = i == app.device_idx;
-                let badge = if d.verified {
+                let badge = if let DeviceRowKind::Group { asks } = d.kind {
+                    match asks {
+                        false => Span::raw(""),
+                        true => Span::styled(
+                            "Join? [v] yes  [x] no",
+                            Style::default().fg(Color::Yellow),
+                        ),
+                    }
+                } else if d.verified {
                     Span::styled(
                         "✓ Verified",
                         Style::default()
@@ -138,11 +155,13 @@ fn render_devices(frame: &mut Frame, app: &App, area: Rect) {
                 } else {
                     Span::raw("")
                 };
-                let kind = if d.kind == DeviceRowKind::Nearby {
-                    Span::styled(" [Nearby]", Style::default().fg(Color::Blue))
-                } else {
-                    Span::raw("")
+                let kind = match d.kind {
+                    _ if d.blocked => " [Blocked]",
+                    DeviceRowKind::Nearby => " [Nearby]",
+                    DeviceRowKind::Group { .. } => " [Group]",
+                    DeviceRowKind::Contact => "",
                 };
+                let kind = Span::styled(kind, Style::default().fg(Color::Blue));
                 let label = d.name.as_deref().unwrap_or("<unnamed>");
                 let line1 = Line::from(vec![
                     Span::styled(
@@ -177,7 +196,7 @@ fn render_devices(frame: &mut Frame, app: &App, area: Rect) {
         .borders(Borders::ALL)
         .border_style(border_style)
         .title(format!("Devices / Contacts ({})", devices.len()));
-    frame.render_widget(List::new(items).block(block), area);
+    render_list(frame, items, block, app.device_idx, area);
 }
 
 fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
@@ -222,42 +241,14 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
                 let speed = stats
                     .map(|s| format_speed(s.bytes_per_sec))
                     .unwrap_or_else(|| "—".into());
-                let eta = if t.status == Status::Active && !t.paused_local && !t.paused_remote {
+                let eta = if t.is_running() {
                     let rem = t.bytes_total.saturating_sub(t.bytes_done);
                     format_eta(stats.and_then(|s| s.eta_secs(rem)))
                 } else {
                     "—".into()
                 };
                 let path_str = format_path_summary(t);
-                let (mut st_label, st_color) =
-                    status_badge(&t.status, t.paused_local, t.paused_remote);
-                if let Some(h) = t.preparing.as_ref().or(t.checking_progress.as_ref()) {
-                    let pct = (h.bytes_done * 100)
-                        .checked_div(h.bytes_total)
-                        .unwrap_or(100);
-                    st_label = format!(
-                        "{} {pct}%",
-                        if t.preparing.is_some() {
-                            "Hashing"
-                        } else {
-                            "Checking"
-                        }
-                    );
-                }
-                if t.paused_remote && !t.paused_local && !t.status.is_terminal() {
-                    match t.remote_pause {
-                        Some(fileshare_core::wire::PauseWhy::Metered) => {
-                            st_label = "Peer waits for Wi-Fi".into()
-                        }
-                        Some(fileshare_core::wire::PauseWhy::CantSave) => {
-                            st_label = "Peer can't save".into()
-                        }
-                        Some(fileshare_core::wire::PauseWhy::Failed) => {
-                            st_label = "Failed on peer".into()
-                        }
-                        _ => {}
-                    }
-                }
+                let (st_label, st_color) = status_badge(t);
 
                 let line1 = Line::from(vec![
                     Span::styled(
@@ -276,8 +267,8 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
                 let line2 = Line::from(vec![Span::raw(format!(
                     "    [{bar}] {:>5.1}%  {}/{}  {}  ETA {}",
                     pct,
-                    format_bytes(t.bytes_done),
-                    format_bytes(t.bytes_total),
+                    human_bytes(t.bytes_done),
+                    human_bytes(t.bytes_total),
                     speed,
                     eta
                 ))]);
@@ -290,11 +281,15 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
             .collect()
     };
 
+    let asks = match app.offers().count() {
+        0 => String::new(),
+        n => format!(" · {n} to answer: [o]"),
+    };
     let list_block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style)
-        .title(format!("Transfers ({})", app.transfers.len()));
-    frame.render_widget(List::new(items).block(list_block), chunks[0]);
+        .title(format!("Transfers ({}){asks}", app.transfers.len()));
+    render_list(frame, items, list_block, app.transfer_idx, chunks[0]);
 
     // Selected transfer inspector
     let detail_block = Block::default()
@@ -323,14 +318,16 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
             .ratio(ratio)
             .label(format!(
                 "{} / {} ({:.1}%)",
-                format_bytes(t.bytes_done),
-                format_bytes(t.bytes_total),
+                human_bytes(t.bytes_done),
+                human_bytes(t.bytes_total),
                 ratio * 100.0
             ));
         frame.render_widget(gauge, dchunks[0]);
 
         let verified = if t.peer_verified {
             "Verified"
+        } else if t.stranger {
+            "Not a contact"
         } else {
             "Unverified"
         };
@@ -340,13 +337,14 @@ fn render_transfers(frame: &mut Frame, app: &App, area: Rect) {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "—".into());
         let mut lines = vec![
+            Line::from(transfer_state(t)),
             Line::from(format!(
                 "ID: {}  |  Peer: {} ({})  |  SAS: {}",
                 t.id, t.peer_fingerprint, verified, t.sas
             )),
             Line::from(format!(
                 "Files: {}  |  Path: {}  |  Dest: {}",
-                t.files.len(),
+                t.counts.files,
                 format_path_summary(t),
                 dest
             )),
@@ -382,7 +380,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn footer_keys() -> &'static str {
-    "[Tab] Switch pane  [s] Send  [c] Code/QR  [L] Relays  [I] Identities  [a] Accept  [x] Reject  [p] Pause  [u] Resume  [r] Retry  [K] Cancel  [?] Help  [q] Quit"
+    "[Tab] Switch pane  [s] Send  [c] Code/QR  [L] Relays  [o] Look at an offer  [x] Reject  [p] Pause  [u] Resume  [r] Send again  [K] Cancel  [?] Help  [q] Quit"
 }
 
 fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
@@ -415,13 +413,17 @@ fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
         )
     } else {
         Span::styled(
-            "⚠ UNVERIFIED — compare SAS words with sender!",
+            match m.transfer.stranger {
+                true => "⚠ NOT A CONTACT — compare SAS words with sender!",
+                false => "⚠ UNVERIFIED — compare SAS words with sender!",
+            },
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         )
     };
 
+    let (files, bytes) = m.selected();
     let info_lines = vec![
         Line::from(vec![
             Span::raw("Sender:      "),
@@ -453,10 +455,10 @@ fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
         )),
         Line::from(format!(
             "Selected:    {} / {} files ({} / {})",
-            m.selected_indices().len(),
-            m.transfer.files.len(),
-            format_bytes(m.selected_bytes()),
-            format_bytes(m.transfer.bytes_total),
+            files,
+            m.transfer.counts.files,
+            human_bytes(bytes),
+            human_bytes(m.transfer.bytes_total),
         )),
     ];
     frame.render_widget(Paragraph::new(info_lines), parts[0]);
@@ -487,15 +489,13 @@ fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
         .iter()
         .enumerate()
         .map(|(i, f)| {
-            let checked = m.selected.get(i).copied().unwrap_or(false);
-            let box_str = if checked { "[x]" } else { "[ ]" };
+            let box_str = if m.is_selected(f) { "[x]" } else { "[ ]" };
             let cursor = if i == m.cursor { "▸" } else { " " };
-            let hash_pfx = &f.root[..f.root.len().min(12)];
             let dest = m.resolved_dest_for(&f.path);
             let l1 = Line::from(format!(
-                "{cursor} {box_str} {}  ({})  blake3:{hash_pfx}…",
+                "{cursor} {box_str} {}  ({})",
                 f.path,
-                format_bytes(f.size)
+                human_bytes(f.size)
             ));
             let l2 = Line::from(Span::styled(
                 format!("      -> {dest}"),
@@ -511,7 +511,7 @@ fn render_offer_modal(frame: &mut Frame, m: &OfferModalState) {
     let files_block = Block::default()
         .borders(Borders::ALL)
         .title("Files to Receive");
-    frame.render_widget(List::new(items).block(files_block), parts[2]);
+    render_list(frame, items, files_block, m.cursor, parts[2]);
 
     frame.render_widget(
         Paragraph::new("[Space] Toggle file  [A] All  [N] None  [d] Edit destination  [Enter/y] Accept  [x/n] Reject  [Esc] Close")
@@ -599,7 +599,7 @@ fn render_send_modal(frame: &mut Frame, app: &App, s: &SendFlowState) {
             let sz = if e.is_dir {
                 "".into()
             } else {
-                format!(" ({})", format_bytes(e.size))
+                format!(" ({})", human_bytes(e.size))
             };
             let cursor = if i == s.file_cursor && s.step == SendStep::PickFiles {
                 "▸"
@@ -613,19 +613,15 @@ fn render_send_modal(frame: &mut Frame, app: &App, s: &SendFlowState) {
             item
         })
         .collect();
-    frame.render_widget(
-        List::new(file_items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(if s.step == SendStep::PickFiles {
-                    Style::default().fg(Color::Cyan)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                })
-                .title("Browse Files ([Space] toggle, [Enter] open/next)"),
-        ),
-        cols[0],
-    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(if s.step == SendStep::PickFiles {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        })
+        .title("Browse Files ([Space] toggle, [Enter] open/next)");
+    render_list(frame, file_items, block, s.file_cursor, cols[0]);
 
     // Right: Peer picker + manual target
     let right_chunks = Layout::default()
@@ -633,7 +629,7 @@ fn render_send_modal(frame: &mut Frame, app: &App, s: &SendFlowState) {
         .constraints([Constraint::Min(4), Constraint::Length(3)])
         .split(cols[1]);
 
-    let devs = app.devices();
+    let devs = app.targets();
     let peer_items: Vec<ListItem> = if devs.is_empty() {
         vec![ListItem::new(
             "No contacts yet — press [i] below to enter Peer ID / handle / code",
@@ -647,7 +643,11 @@ fn render_send_modal(frame: &mut Frame, app: &App, s: &SendFlowState) {
                 } else {
                     "  "
                 };
-                let badge = if d.verified { "✓" } else { "?" };
+                let badge = match d.kind {
+                    DeviceRowKind::Group { .. } => "group",
+                    _ if d.verified => "✓",
+                    _ => "?",
+                };
                 let label = d.name.as_deref().unwrap_or("<unnamed>");
                 let mut item =
                     ListItem::new(format!("{cursor}[{badge}] {label} ({})", d.fingerprint));
@@ -658,19 +658,15 @@ fn render_send_modal(frame: &mut Frame, app: &App, s: &SendFlowState) {
             })
             .collect()
     };
-    frame.render_widget(
-        List::new(peer_items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(if s.step == SendStep::PickPeer {
-                    Style::default().fg(Color::Cyan)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                })
-                .title("Pick Recipient"),
-        ),
-        right_chunks[0],
-    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(if s.step == SendStep::PickPeer {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        })
+        .title("Pick Recipient");
+    render_list(frame, peer_items, block, s.peer_cursor, right_chunks[0]);
 
     frame.render_widget(
         Paragraph::new(if s.manual_target.is_empty() {
@@ -827,34 +823,26 @@ fn render_relays_modal(frame: &mut Frame, r: &RelaysModalState) {
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
-        .title(" Relays & Operator Groups ");
+        .title(" Relays ");
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
     let parts = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(2),
             Constraint::Min(6),
             Constraint::Length(2),
         ])
         .split(inner);
 
-    let group_str = if r.groups.is_empty() {
-        "(none)".to_string()
-    } else {
-        r.groups.join(", ")
-    };
     let status_note = if r.loading {
         r.status_line.as_deref().unwrap_or("Loading...")
     } else {
         r.status_line.as_deref().unwrap_or("Ready")
     };
-    let hdr = Paragraph::new(vec![
-        Line::from(format!("Subscribed groups: {group_str}")),
-        Line::from(Span::styled(status_note, Style::default().fg(Color::Gray))),
-    ])
-    .block(Block::default().borders(Borders::BOTTOM));
+    let hdr = Paragraph::new(Span::styled(status_note, Style::default().fg(Color::Gray)))
+        .block(Block::default().borders(Borders::BOTTOM));
     frame.render_widget(hdr, parts[0]);
 
     let items: Vec<ListItem> = if r.relays.is_empty() {
@@ -872,7 +860,6 @@ fn render_relays_modal(frame: &mut Frame, r: &RelaysModalState) {
             .enumerate()
             .map(|(i, rel)| {
                 let selected = i == r.cursor;
-                let starred = rel["starred"].as_bool().unwrap_or(false);
                 let connected = rel["connected"].as_bool().unwrap_or(false);
                 let quarantined = rel["quarantined"].as_bool().unwrap_or(false);
                 let (state_str, state_color) = if quarantined {
@@ -887,29 +874,16 @@ fn render_relays_modal(frame: &mut Frame, r: &RelaysModalState) {
                     .map(|ms| format!("{ms}ms"))
                     .unwrap_or_else(|| "—".into());
                 let access = rel["access"].as_str().unwrap_or("open");
-                let groups: Vec<&str> = rel["groups"]
-                    .as_array()
-                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-                    .unwrap_or_default();
-                let group_badge = if groups.is_empty() {
-                    "".into()
-                } else {
-                    format!("  [{}]", groups.join(","))
-                };
                 let url = rel["url"].as_str().unwrap_or("?");
                 let line = Line::from(vec![
                     Span::styled(
                         if selected { "▸ " } else { "  " },
                         Style::default().fg(Color::Cyan),
                     ),
-                    Span::styled(
-                        if starred { "★ " } else { "  " },
-                        Style::default().fg(Color::Yellow),
-                    ),
                     Span::styled(url, Style::default().add_modifier(Modifier::BOLD)),
                     Span::raw("  "),
                     Span::styled(state_str, Style::default().fg(state_color)),
-                    Span::raw(format!("  rtt:{rtt}  {access}{group_badge}")),
+                    Span::raw(format!("  rtt:{rtt}  {access}")),
                 ]);
                 let mut item = ListItem::new(line);
                 if selected {
@@ -919,106 +893,11 @@ fn render_relays_modal(frame: &mut Frame, r: &RelaysModalState) {
             })
             .collect()
     };
-    frame.render_widget(
-        List::new(items).block(Block::default().borders(Borders::ALL).title("Relays")),
-        parts[1],
-    );
+    let block = Block::default().borders(Borders::ALL).title("Relays");
+    render_list(frame, items, block, r.cursor, parts[1]);
 
     frame.render_widget(
-        Paragraph::new("[j/k] Navigate  [s] Star/Unstar  [d] Discover  [r] Refresh  [Esc/q] Close")
-            .style(Style::default().fg(Color::Gray)),
-        parts[2],
-    );
-}
-
-fn render_identities_modal(frame: &mut Frame, st: &IdentitiesModalState) {
-    let area = centered_rect(76, 72, frame.area());
-    frame.render_widget(Clear, area);
-
-    let outer = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(" Device Identities ");
-    let inner = outer.inner(area);
-    frame.render_widget(outer, area);
-
-    let parts = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(6),
-            Constraint::Length(2),
-        ])
-        .split(inner);
-
-    let top = if st.creating {
-        vec![
-            Line::from(Span::styled(
-                format!("New identity label: {}_", st.input),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from("Press Enter to create or Esc to cancel."),
-        ]
-    } else {
-        vec![
-            Line::from(format!("Active default slug: {}", st.default_slug)),
-            Line::from(Span::styled(
-                st.status_line.as_deref().unwrap_or("Ready"),
-                Style::default().fg(Color::Gray),
-            )),
-        ]
-    };
-    frame.render_widget(
-        Paragraph::new(top).block(Block::default().borders(Borders::BOTTOM)),
-        parts[0],
-    );
-
-    let items: Vec<ListItem> = if st.identities.is_empty() {
-        vec![ListItem::new(Span::styled(
-            "No identities loaded.",
-            Style::default().fg(Color::DarkGray),
-        ))]
-    } else {
-        st.identities
-            .iter()
-            .enumerate()
-            .map(|(i, id)| {
-                let selected = i == st.cursor;
-                let slug = id["slug"].as_str().unwrap_or("?");
-                let label = id["label"].as_str().unwrap_or("");
-                let fp = id["fingerprint"].as_str().unwrap_or("");
-                let is_def = id["is_default"].as_bool().unwrap_or(false) || slug == st.default_slug;
-                let line = Line::from(vec![
-                    Span::styled(
-                        if selected { "▸ " } else { "  " },
-                        Style::default().fg(Color::Cyan),
-                    ),
-                    Span::styled(
-                        if is_def { "* " } else { "  " },
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(label, Style::default().add_modifier(Modifier::BOLD)),
-                    Span::raw(format!("  ({slug})  [{fp}]")),
-                ]);
-                let mut item = ListItem::new(line);
-                if selected {
-                    item = item.style(Style::default().bg(Color::Rgb(30, 38, 48)));
-                }
-                item
-            })
-            .collect()
-    };
-    frame.render_widget(
-        List::new(items).block(Block::default().borders(Borders::ALL).title("Identities")),
-        parts[1],
-    );
-
-    frame.render_widget(
-        Paragraph::new("[j/k] Navigate  [c] Create  [d] Set Default  [x] Delete  [Esc/q] Close")
+        Paragraph::new("[j/k] Navigate  [d] Discover  [r] Refresh  [Esc/q] Close")
             .style(Style::default().fg(Color::Gray)),
         parts[2],
     );
@@ -1030,12 +909,12 @@ fn render_help_modal(frame: &mut Frame) {
     let lines = vec![
         Line::from(Span::styled("FileShare TUI Keybindings", Style::default().add_modifier(Modifier::BOLD))),
         Line::from(""),
-        Line::from("Global:   Tab switch pane | s Send | c Code/QR | L Relays | I Identities | R Refresh | ? Help | q Quit"),
-        Line::from("Devices:  j/k Navigate | v Verify/Unverify | A Toggle auto-accept | s Send to peer"),
-        Line::from("Transfer: j/k Navigate | a Open Offer | x Reject | p Pause | u Resume | r Retry | K Cancel | d Remove"),
+        Line::from("Global:   Tab switch pane | s Send | c Code/QR | L Relays | o Newest offer | R Refresh | ? Help | q Quit"),
+        Line::from("Devices:  j/k Navigate | v Verify/Unverify | A Toggle auto-accept | s Send | v/x Join a group or not"),
+        Line::from("Transfer: j/k Navigate | a Open Offer | x Reject | p Pause | u Resume | r Send again | d Remove"),
+        Line::from("          K Cancel | D Cancel and delete what's there | f Finish without what can't be had"),
         Line::from("Offer:    Space Toggle file | A/N All/None | d Edit dest | Enter/y Accept | x/n Reject"),
-        Line::from("Relays:   j/k Navigate | s Star/Unstar | d Discover | r Refresh | Esc Close"),
-        Line::from("Identity: j/k Navigate | c Create | d Set Default | x Delete | Esc Close"),
+        Line::from("Relays:   j/k Navigate | d Discover | r Refresh | Esc Close"),
         Line::from(""),
         Line::from("Press Esc or Enter to close."),
     ];
@@ -1063,7 +942,7 @@ fn tab_span(label: &str, active: bool) -> Span<'_> {
     }
 }
 
-fn format_path_summary(t: &fileshare_core::engine::TransferSummary) -> String {
+fn format_path_summary(t: &TransferSummary) -> String {
     if t.paths.is_empty() {
         return "offline".to_string();
     }
@@ -1077,25 +956,31 @@ fn format_path_summary(t: &fileshare_core::engine::TransferSummary) -> String {
         .join(", ")
 }
 
-fn status_badge(s: &Status, paused_local: bool, paused_remote: bool) -> (String, Color) {
-    if paused_local || paused_remote {
-        let who = match (paused_local, paused_remote) {
-            (true, true) => "Paused (both)",
-            (true, false) => "Paused (local)",
-            (false, true) => "Paused (remote)",
-            _ => unreachable!(),
+fn status_badge(t: &TransferSummary) -> (String, Color) {
+    if let Some(wait) = t.waits.first() {
+        let what = match wait.reason {
+            Reason::Paused => "Paused",
+            Reason::Metered => "Waits for Wi-Fi",
+            Reason::Place => "Can't save",
+            Reason::Full => "Disk full",
+            Reason::Files => "Files missing",
+            Reason::Changed => "Files changed",
+            Reason::Module => "Module missing",
         };
-        return (who.to_string(), Color::Yellow);
+        let whose = if wait.mine { "" } else { " (other side)" };
+        return (format!("{what}{whose}"), Color::Yellow);
     }
-    match s {
-        Status::Offered => ("Offered".into(), Color::Blue),
-        Status::AwaitingDecision => ("Awaiting Decision".into(), Color::Yellow),
-        Status::Active => ("Active".into(), Color::Cyan),
-        Status::Completed => ("Completed".into(), Color::Green),
-        Status::Rejected { .. } => ("Rejected".into(), Color::Red),
-        Status::Cancelled { .. } => ("Cancelled".into(), Color::Red),
-        Status::Failed { .. } => ("Failed".into(), Color::Red),
-    }
+    let (what, color) = match &t.status {
+        _ if t.version.is_some() => ("Needs an update", Color::Yellow),
+        _ if t.listing.is_some() => ("Looking for files", Color::Blue),
+        Status::Offered => ("Offered", Color::Blue),
+        Status::AwaitingDecision => ("Awaiting Decision", Color::Yellow),
+        Status::Active => ("Active", Color::Cyan),
+        Status::Completed => ("Completed", Color::Green),
+        Status::Rejected { .. } => ("Rejected", Color::Red),
+        Status::Cancelled { .. } => ("Cancelled", Color::Red),
+    };
+    (what.into(), color)
 }
 
 fn ascii_bar(pct: f64, width: usize) -> String {

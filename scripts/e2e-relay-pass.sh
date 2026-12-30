@@ -15,9 +15,15 @@ head -c 2000000 /dev/urandom > src/f.bin
 for n in a b c; do cat > $n/config.toml <<T
 [transports]
 tcp = false
+quic = false
+ice = false
+webrtc = false
 relay = true
 [discovery]
 lan = false
+mainline = false
+kad = false
+nostr = false
 bluetooth = false
 rendezvous = true
 rendezvous_servers = ["ws://127.0.0.1:$PORT/v2/ws"]
@@ -58,8 +64,8 @@ assert s["day_bytes"] >= 2000000, s; print("B charged", s["day_bytes"], "of", s[
 
 echo "== stranger C -> A (nobody authorized) is refused"
 fsh a receive --yes > /dev/null 2>&1 & pids+=($!)
-ID=$(fsh c --json send --no-wait --to "$AID" src/f.bin | grep -oE '[0-9a-f]{32}')
+fsh c send --to "$AID" src/f.bin > c/send.out 2>&1 & pids+=($!)
 sleep 10
 [ ! -e a/dl/f.bin ] || { echo "FAIL: relayed without authorization"; exit 1; }
-grep -q "relay_forbidden" c/log && echo "refused as expected (relay_forbidden)"
+grep "takes a pass" c/send.out || { echo "FAIL: it doesn't say why"; exit 1; }
 echo "PASS"

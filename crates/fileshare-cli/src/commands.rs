@@ -2,36 +2,45 @@
 
 use crate::{
     format::{
-        format_full_offer, format_interface, format_module, format_module_details, format_modules,
-        format_nearby, format_peers, format_status, format_transfer_row, peer_entry_to_json,
-        peer_record_to_json, render_qr_unicode, status_to_json, transfer_to_json,
+        format_full_offer, format_group, format_interface, format_module, format_module_details,
+        format_modules, format_nearby, format_peers, format_person, format_status,
+        format_transfer_row, peer_entry_to_json, peer_record_to_json, render_qr_unicode,
+        status_to_json, transfer_to_json,
     },
     session::connect_or_embedded,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use fileshare_core::{
-    engine::{Event, TransferSummary},
+    engine::{Event, FileSummary, Ranges, Status, TransferSummary},
     id::PeerId,
     manifest::TransferId,
-    store::Status,
     transport::Address,
+    wire::Role,
 };
-use fileshare_ipc::{Backend, Endpoint, IpcBackend, PeersUpdateParams, SendParams};
+use fileshare_ipc::{
+    error::codes,
+    lock::{self, endpoint_of},
+    Backend, Endpoint, Group, IpcBackend, IpcError, Known, PeersUpdateParams, SendParams, Sent,
+};
+use futures::future::join_all;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
-    process::Stdio,
+    pin::pin,
+    process::{ExitCode, Stdio},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "fileshare",
     version,
-    about = "FileShare v2 encrypted peer-to-peer file transfer CLI"
+    about = "FileShare v2 encrypted peer-to-peer file transfer CLI",
+    after_help = "Ends with 0 if what you asked for is done, 130 if you stopped it, 3 if the service \
+                  isn't running (`daemon status`), and 1 otherwise."
 )]
 pub struct Cli {
     /// Emit machine-readable JSON on stdout.
@@ -69,15 +78,12 @@ pub enum Command {
         /// Paths to files or directories to send.
         #[arg(required = true)]
         paths: Vec<PathBuf>,
-        /// Target peer ID, handle, contact name, QR URI, or transfer code.
+        /// Target peer ID, handle, contact or group name, QR URI, or transfer code.
         #[arg(long)]
         to: String,
         /// Optional message shown to the receiver.
         #[arg(short, long)]
         message: Option<String>,
-        /// Local identity slug to send from (default: contact's preferred or active default).
-        #[arg(long)]
-        from: Option<String>,
         /// Have this module change what's sent, besides those that always do.
         #[arg(long, value_name = "MODULE")]
         with: Vec<String>,
@@ -104,23 +110,24 @@ pub enum Command {
     #[command(alias = "list")]
     Ls,
     /// Show detailed status and file list for a transfer.
-    Show { id: String },
+    Show {
+        id: String,
+        /// List all of its files, and not only the first 100.
+        #[arg(long)]
+        all: bool,
+    },
     /// Accept an incoming transfer offer (displays full offer and confirms unless --yes).
     Accept {
         id: String,
         /// Comma-separated 0-based file indices to accept (e.g. 0,2).
         #[arg(long, value_delimiter = ',')]
-        only: Option<Vec<u32>>,
+        only: Option<Vec<u64>>,
         /// Destination directory override.
         #[arg(long, value_name = "DIR")]
         to: Option<PathBuf>,
     },
     /// Reject an incoming transfer offer.
-    Reject {
-        id: String,
-        #[arg(long)]
-        reason: Option<String>,
-    },
+    Reject { id: String },
     /// Pause an active transfer.
     Pause { id: String },
     /// Resume a paused transfer.
@@ -133,11 +140,15 @@ pub enum Command {
     /// Cancel a transfer.
     Cancel {
         id: String,
+        /// Delete the files that arrived already, too.
         #[arg(long)]
-        reason: Option<String>,
+        delete: bool,
     },
-    /// Retry a failed transfer.
+    /// Send what was declined, cancelled or complete once more.
+    #[command(alias = "send-again")]
     Retry { id: String },
+    /// Go on without the files that can't be had any more.
+    FinishWithout { id: String },
     /// Limit one transfer's speed, e.g. `fsh limit <id> 2MB/s` (`off` lifts it).
     /// Device and app-wide limits also apply; the lowest one wins.
     Limit { id: String, rate: String },
@@ -181,6 +192,8 @@ pub enum Command {
     Rm { id: String },
     /// Manage known and nearby peers.
     Peers(PeersCmd),
+    /// Send to several people at once, who pass on to each other what they have.
+    Groups(GroupsCmd),
     /// Mark a peer as trusted/verified (optionally enabling auto-accept).
     Trust {
         peer: String,
@@ -215,33 +228,6 @@ pub enum Command {
     /// What FileShare is made of, and other ways to send and receive: list,
     /// install, use or remove modules.
     Module(ModuleCmd),
-    /// Manage multiple local device identities (`fsh id list|create|rename|delete|default`).
-    #[command(visible_alias = "identity")]
-    Id(IdCmd),
-}
-
-#[derive(Debug, Args)]
-pub struct IdCmd {
-    #[command(subcommand)]
-    pub sub: Option<IdSub>,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum IdSub {
-    /// List configured device identities.
-    List,
-    /// Create a new device identity keypair.
-    Create {
-        label: String,
-        #[arg(long)]
-        slug: Option<String>,
-    },
-    /// Rename an identity label.
-    Rename { slug: String, label: String },
-    /// Delete a non-default identity and its keypair.
-    Delete { slug: String },
-    /// Set the default identity slug for future sessions and outbound sends.
-    Default { slug: String },
 }
 
 #[derive(Debug, Args)]
@@ -264,6 +250,31 @@ pub enum PeersSub {
     },
     /// Show nearby peers seen on LAN / discovery.
     Nearby,
+    /// List people with every way to reach them; the first is the one used.
+    People,
+    /// Make several ways to reach someone one person: `fsh send` then uses the
+    /// first, whichever of their names it's given.
+    Join {
+        /// Contact names, peer IDs, or a module's addresses (blah://...).
+        #[arg(required = true)]
+        ways: Vec<String>,
+    },
+    /// Make one way to reach someone a person of its own again.
+    Split { way: String },
+    /// Take nothing from a device any more, and end what's going on with it. It
+    /// isn't told.
+    Block { peer: String },
+    /// Take connections from a blocked device again.
+    Unblock { peer: String },
+    /// Forget a contact, with its name and settings. It can still offer files,
+    /// as a stranger.
+    Remove { peer: String },
+    /// Accept files from this contact without asking, or ask again.
+    Accept {
+        who: String,
+        #[arg(value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+        on: bool,
+    },
     /// Update peer metadata.
     Update {
         peer: String,
@@ -275,15 +286,56 @@ pub enum PeersSub {
         auto_accept: Option<bool>,
         #[arg(long)]
         dest_dir: Option<PathBuf>,
-        /// Preferred local identity slug for outbound transfers to this peer (empty clears).
-        #[arg(long)]
-        identity: Option<String>,
         /// Speed limit sending to this device, e.g. 1MB/s (off lifts it).
         #[arg(long)]
         upload_limit: Option<String>,
         /// Speed limit receiving from this device.
         #[arg(long)]
         download_limit: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct GroupsCmd {
+    #[command(subcommand)]
+    pub sub: Option<GroupsSub>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GroupsSub {
+    /// List the groups you're in, and those you're asked to join.
+    List,
+    /// Make a group. Everyone in it is asked whether they want to be.
+    Create {
+        name: String,
+        /// Contact names, peer IDs, or a module's addresses (blah://...).
+        #[arg(required = true)]
+        people: Vec<String>,
+    },
+    /// Add people to a group of yours, or ask those again who said no.
+    Add {
+        group: String,
+        #[arg(required = true)]
+        people: Vec<String>,
+    },
+    /// Remove people from a group of yours.
+    Remove {
+        group: String,
+        #[arg(required = true)]
+        people: Vec<String>,
+    },
+    Rename {
+        group: String,
+        name: String,
+    },
+    /// Say yes to being in a group: what's sent to it is passed on by everyone
+    /// who did, and they see that you're in it.
+    Join {
+        group: String,
+    },
+    /// Leave a group, or say no to being in it. One you made is gone for all.
+    Leave {
+        group: String,
     },
 }
 
@@ -400,6 +452,9 @@ pub enum ModuleSub {
     /// Whether a module that changes files does so with all you send and
     /// receive, or only when it's picked (`fsh send --with`).
     Always { id: String, on: Switch },
+    /// Whether newer versions of a module are installed by themselves, if they
+    /// want no more than the one that's here.
+    UpdateByItself { id: String, on: Switch },
     /// Set up a module's helper, the part of it that runs outside FileShare
     /// as administrator, or remove it.
     Helper { id: String, on: Switch },
@@ -426,22 +481,59 @@ pub enum Switch {
     Off,
 }
 
-pub async fn run(cli: Cli) -> Result<(), String> {
+/// Why it isn't done, and what to end with.
+struct Undone {
+    code: u8,
+    /// Nothing, if that has been said.
+    why: String,
+}
+
+impl<S: Into<String>> From<S> for Undone {
+    fn from(why: S) -> Self {
+        let why = why.into();
+        Self { code: 1, why }
+    }
+}
+
+/// The user changed their mind.
+const DECLINED: Undone = Undone {
+    code: 1,
+    why: String::new(),
+};
+/// Ctrl-C, as the shell has it.
+const STOPPED: Undone = Undone {
+    code: 130,
+    why: String::new(),
+};
+/// As `systemctl status` has it.
+const NOT_RUNNING: Undone = Undone {
+    code: 3,
+    why: String::new(),
+};
+
+pub async fn run(cli: Cli) -> ExitCode {
+    // `fsh ls | head` ends quietly once nobody reads on.
+    #[cfg(unix)]
+    // SAFETY: restores the default action; no handler of ours is involved.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let json_mode = cli.json;
     match execute(cli).await {
-        Ok(()) => Ok(()),
-        Err(msg) => {
-            if json_mode {
-                eprintln!("{}", serde_json::json!({ "error": msg }));
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Undone { code, why }) => {
+            if why.is_empty() {
+            } else if json_mode {
+                eprintln!("{}", serde_json::json!({ "error": why }));
             } else {
-                eprintln!("error: {msg}");
+                eprintln!("error: {why}");
             }
-            Err(msg)
+            code.into()
         }
     }
 }
 
-async fn execute(cli: Cli) -> Result<(), String> {
+async fn execute(cli: Cli) -> Result<(), Undone> {
     if let Command::Daemon(d) = cli.command {
         return handle_daemon(
             d,
@@ -487,9 +579,12 @@ async fn execute(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Show { id } => {
+        Command::Show { id, all } => {
             let tid = parse_transfer_id(&id)?;
-            let t = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
+            let mut t = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
+            if all {
+                t.files = some_files(&*b, tid, &all_files()).await?;
+            }
             if cli.json {
                 print_json(&transfer_to_json(&t))?;
             } else {
@@ -501,24 +596,36 @@ async fn execute(cli: Cli) -> Result<(), String> {
             paths,
             to,
             message,
-            from,
             with,
             without,
             no_wait,
         } => {
             let p = SendParams {
-                to,
+                to: to.clone(),
                 paths: resolve_abs_paths(&paths)?,
                 message,
-                from_identity: from,
                 modules: picked(&*b, with, without).await?,
+                share: None,
             };
+            if let Some(g) = group_called(&*b, &to).await? {
+                let how = (!no_wait, session.embedded, cli.json);
+                return send_to_group(b.clone(), SendParams { to: g.to, ..p }, how).await;
+            }
             let tid = b.send_as(p).await.map_err(|e| e.to_string())?;
+            if !cli.json {
+                // Someone may be reached another way than by the one named.
+                if let Ok(t) = b.transfers_get(tid).await {
+                    let by = &t.peer_fingerprint;
+                    if *by != to {
+                        println!("To {} ({by})", t.peer_name.as_deref().unwrap_or(&to));
+                    }
+                }
+            }
             let wait_for_done = !no_wait;
             if !wait_for_done && session.embedded {
-                // Without a daemon nothing runs after we exit: hash the
+                // Without a daemon nothing runs after we exit: find the
                 // files now, so the offer is saved and goes out later.
-                wait_prepared(b.clone(), tid, cli.json).await?;
+                wait_listed(&MultiProgress::new(), b.clone(), tid, cli.json).await?;
             }
             if !wait_for_done {
                 if cli.json {
@@ -545,13 +652,19 @@ async fn execute(cli: Cli) -> Result<(), String> {
         }
         Command::Accept { id, only, to } => {
             let tid = parse_transfer_id(&id)?;
-            let summary = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
+            let mut summary = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
+            let one = |i: &u64| *i..i.saturating_add(1);
+            let only: Option<Ranges> = only.map(|all| all.iter().map(one).collect());
+            if let Some(only) = &only {
+                summary.files = some_files(&*b, tid, only).await?;
+                if summary.files.len() as u64 != only.count() {
+                    return Err(format!("There's no such file in {tid} (see `fsh show`).").into());
+                }
+            }
 
             if !cli.json {
-                print!(
-                    "{}",
-                    format_full_offer(&summary, only.as_deref(), to.as_deref())
-                );
+                let offer = format_full_offer(&summary, only.as_ref(), to.as_deref());
+                print!("{offer}");
             }
             if !cli.yes {
                 if cli.json {
@@ -560,9 +673,9 @@ async fn execute(cli: Cli) -> Result<(), String> {
                             .into(),
                     );
                 }
-                if !prompt_confirm("Accept this transfer? [y/N] ")? {
+                if !prompt_confirm("Accept this transfer? [y/N] ").await? {
                     println!("Aborted.");
-                    return Ok(());
+                    return Err(DECLINED);
                 }
             }
 
@@ -581,9 +694,9 @@ async fn execute(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Reject { id, reason } => {
+        Command::Reject { id } => {
             let tid = parse_transfer_id(&id)?;
-            b.reject(tid, reason).await.map_err(|e| e.to_string())?;
+            b.reject(tid).await.map_err(|e| e.to_string())?;
             print_ok(
                 cli.json,
                 &serde_json::json!({ "ok": true, "id": tid.to_string() }),
@@ -612,9 +725,9 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 )
             }
         }
-        Command::Cancel { id, reason } => {
+        Command::Cancel { id, delete } => {
             let tid = parse_transfer_id(&id)?;
-            b.cancel(tid, reason).await.map_err(|e| e.to_string())?;
+            b.cancel(tid, delete).await.map_err(|e| e.to_string())?;
             print_ok(
                 cli.json,
                 &serde_json::json!({ "ok": true, "id": tid.to_string() }),
@@ -623,11 +736,26 @@ async fn execute(cli: Cli) -> Result<(), String> {
         }
         Command::Retry { id } => {
             let tid = parse_transfer_id(&id)?;
-            b.retry(tid).await.map_err(|e| e.to_string())?;
+            let new = b.retry(tid).await.map_err(|e| e.to_string())?;
+            if session.embedded {
+                return wait_one_shot_transfer(b.clone(), new, cli.json, false).await;
+            }
+            print_ok(
+                cli.json,
+                &serde_json::json!({ "ok": true, "id": new.to_string() }),
+                &format!("Sent again: {new}"),
+            )
+        }
+        Command::FinishWithout { id } => {
+            let tid = parse_transfer_id(&id)?;
+            b.finish_without(tid).await.map_err(|e| e.to_string())?;
+            if session.embedded {
+                return wait_one_shot_transfer(b.clone(), tid, cli.json, false).await;
+            }
             print_ok(
                 cli.json,
                 &serde_json::json!({ "ok": true, "id": tid.to_string() }),
-                &format!("Retrying {tid}."),
+                &format!("{tid} goes on without what can't be had."),
             )
         }
         Command::Limit { id, rate } => {
@@ -655,17 +783,20 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 serde_json::json!(priority.to_lowercase()),
             )
             .map_err(|_| format!("unknown priority {priority:?}: use high, normal, low or skip"))?;
-            let t = b.transfers_get(tid).await.map_err(|e| e.to_string())?;
-            let indices = pick_files(&t, &files)?;
-            b.transfers_set_priority(tid, indices.clone(), prio)
+            let which = pick_files(&*b, tid, &files).await?;
+            let picked = (!files.is_empty()).then(|| which.clone());
+            b.transfers_set_priority(tid, which, prio)
                 .await
                 .map_err(|e| e.to_string())?;
             print_ok(
                 cli.json,
-                &serde_json::json!({ "ok": true, "id": tid.to_string(), "files": indices, "priority": prio }),
+                &serde_json::json!({ "ok": true, "id": tid.to_string(), "files": picked, "priority": prio }),
                 &format!(
-                    "Set {} file(s) of {tid} to {}.",
-                    indices.len(),
+                    "Set {} of {tid} to {}.",
+                    match &picked {
+                        None => "all files".into(),
+                        Some(some) => format!("{} file(s)", some.count()),
+                    },
                     priority.to_lowercase()
                 ),
             )
@@ -707,7 +838,9 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 let on = match p.to_lowercase().as_str() {
                     "on" | "yes" | "true" => true,
                     "off" | "no" | "false" => false,
-                    _ => return Err(format!("--pause-on-metered takes on or off, not {p:?}")),
+                    _ => {
+                        return Err(format!("--pause-on-metered takes on or off, not {p:?}").into())
+                    }
                 };
                 b.config_set("node.pause_on_metered".into(), serde_json::json!(on))
                     .await
@@ -762,6 +895,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             )
         }
         Command::Peers(cmd) => handle_peers(b.clone(), cmd, cli.json).await,
+        Command::Groups(cmd) => handle_groups(b.clone(), cmd, cli.json).await,
         Command::Trust {
             peer,
             auto_accept,
@@ -788,8 +922,8 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 verified: Some(!unverify),
                 auto_accept: auto,
                 dest_dir,
-                preferred_identity: None,
                 limits: None,
+                asks: None,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -810,9 +944,8 @@ async fn execute(cli: Cli) -> Result<(), String> {
             handle_watch(b.clone(), filter_id, cli.json).await
         }
         Command::Config(cmd) => handle_config(b.clone(), cmd, cli.json).await,
-        Command::Relay(cmd) => crate::relay::handle_relay(b.clone(), cmd, cli.json).await,
+        Command::Relay(cmd) => Ok(crate::relay::handle_relay(b.clone(), cmd, cli.json).await?),
         Command::Module(cmd) => handle_module(b.clone(), cmd, cli.json).await,
-        Command::Id(cmd) => handle_id(b.clone(), cmd, cli.json).await,
         Command::Daemon(_) => unreachable!(),
     };
 
@@ -870,7 +1003,7 @@ async fn picked(
 }
 
 /// Wait until a module's helper is set up, or gone with the module.
-async fn helper_done(b: &dyn Backend, id: &str) -> Result<(), String> {
+async fn helper_done(b: &dyn Backend, id: &str) -> Result<(), Undone> {
     println!("Your computer asks for your password.");
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -882,7 +1015,7 @@ async fn helper_done(b: &dyn Backend, id: &str) -> Result<(), String> {
         };
         if helper["busy"] != true {
             return match helper["note"].as_str() {
-                Some(note) => Err(note.to_string()),
+                Some(note) => Err(note.to_string().into()),
                 None => Ok(()),
             };
         }
@@ -915,7 +1048,7 @@ fn print_offer(offer: &serde_json::Value) {
     }
 }
 
-async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Result<(), String> {
+async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Result<(), Undone> {
     let call = |method: &'static str, params: serde_json::Value| {
         let b = b.clone();
         async move { b.call_ext(method, params).await.map_err(|e| e.to_string()) }
@@ -964,7 +1097,7 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
                     print_offer(other);
                 }
             }
-            if !yes && !prompt_confirm("Install it? [y/N] ")? {
+            if !yes && !prompt_confirm("Install it? [y/N] ").await? {
                 return Err("not installed".into());
             }
             let token = serde_json::json!({ "token": offer["token"] });
@@ -1000,7 +1133,7 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
             let on = on == Switch::On;
             let ask = "It can then see and change all your files, run programs and use your \
                        network, and so can newer versions of it. Trust it fully? [y/N] ";
-            if on && !yes && !prompt_confirm(ask)? {
+            if on && !yes && !prompt_confirm(ask).await? {
                 return Err("not trusted".into());
             }
             let what = serde_json::json!({ "id": id, "trusted": on });
@@ -1018,6 +1151,10 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
             let what = serde_json::json!({ "id": id, "always": on == Switch::On });
             call("module.choose", what).await?;
         }
+        ModuleSub::UpdateByItself { id, on } => {
+            let what = serde_json::json!({ "id": id, "update": on == Switch::On });
+            call("module.choose", what).await?;
+        }
         ModuleSub::Helper { id, on } => {
             let what = serde_json::json!({ "id": id, "on": on == Switch::On });
             call("module.helper", what).await?;
@@ -1028,8 +1165,10 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
                 Some(v) => Some(v),
                 None => {
                     let all = call("module.list", nothing.clone()).await?;
-                    let hint = needs_text(&all, &id, &action);
-                    hint.map(|h| prompt_line(&format!("{h}: "))).transpose()?
+                    match needs_text(&all, &id, &action) {
+                        Some(hint) => Some(typed(&format!("{hint}: ")).await?.unwrap_or_default()),
+                        None => None,
+                    }
                 }
             };
             let on = match text.as_deref() {
@@ -1067,15 +1206,270 @@ async fn handle_module(b: Arc<dyn Backend>, cmd: ModuleCmd, json: bool) -> Resul
     Ok(())
 }
 
-async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<(), String> {
+/// The one way that `who` means: one itself, or the only one with that name.
+fn the_way(all: &[Known], who: &str) -> Result<String, String> {
+    let ways = || all.iter().flat_map(|p| &p.ways);
+    if ways().any(|w| w.to == who) {
+        return Ok(who.into());
+    }
+    let named = Known::ways_called(all, who).into_iter();
+    match named.map(|w| w.to.as_str()).collect::<Vec<_>>()[..] {
+        [] => Err(format!("no contact {who:?}; see `fsh peers people`")),
+        [one] => Ok(one.into()),
+        ref all => Err(format!(
+            "{who:?} may be any of {}; say which",
+            all.join(", ")
+        )),
+    }
+}
+
+/// None, where there's no such thing: with `--one-shot`.
+fn or_none<T>(all: fileshare_ipc::Result<Vec<T>>) -> Result<Vec<T>, String> {
+    match all {
+        Err(IpcError::Rpc { code, .. }) if code == codes::METHOD_NOT_FOUND => Ok(Vec::new()),
+        all => all.map_err(|e| e.to_string()),
+    }
+}
+
+/// The group `to` means, if that's not what a contact is called.
+async fn group_called(b: &dyn Backend, to: &str) -> Result<Option<Group>, String> {
+    let known = or_none(Known::all(b).await)?;
+    if !Known::called(&known, to).is_empty() {
+        return Ok(None);
+    }
+    let mut all = or_none(Group::all(b).await)?;
+    all.retain(|g| !g.asks);
+    match the_groups(&all, to)[..] {
+        [] => Ok(None),
+        _ => the_group(&all, to).cloned().map(Some),
+    }
+}
+
+fn the_groups<'a>(all: &'a [Group], called: &str) -> Vec<&'a Group> {
+    let is = |g: &&Group| g.name == called || g.to == called;
+    all.iter().filter(is).collect()
+}
+
+/// Several people may each have one with that name.
+fn the_group<'a>(all: &'a [Group], called: &str) -> Result<&'a Group, String> {
+    match the_groups(all, called)[..] {
+        [] => Err(format!("no group {called:?}; see `fsh groups`")),
+        [one] => Ok(one),
+        ref more => {
+            let to: Vec<_> = more.iter().map(|g| g.to.as_str()).collect();
+            let to = to.join(", ");
+            Err(format!("{called:?} may be any of {to}; say which"))
+        }
+    }
+}
+
+/// The same to everyone in a group: `wait`, unless what's said is enough.
+async fn send_to_group(
+    b: Arc<dyn Backend>,
+    p: SendParams,
+    (wait, embedded, json): (bool, bool, bool),
+) -> Result<(), Undone> {
+    let sent = Group::send(&*b, p).await.map_err(|e| e.to_string())?;
+    let missed = Sent::missed(&sent);
+    let mut failed = missed.map(|why| {
+        eprintln!("{why}");
+        Undone::from("")
+    });
+    let ids: Vec<_> = sent.iter().filter_map(|s| s.id).collect();
+    match json && !wait {
+        true => print_json(&sent)?,
+        false if !json => println!("To {} people.", ids.len()),
+        false => {}
+    }
+    // Whoever's away holds up nobody.
+    let bars = &MultiProgress::new();
+    let all = ids.into_iter().map(|id| {
+        let b = b.clone();
+        async move {
+            let done = match wait {
+                true => wait_among(bars, b, id, json, !embedded).await,
+                // Without a daemon nothing runs after we exit.
+                false if embedded => wait_listed(bars, b, id, json).await,
+                false => Ok(()),
+            };
+            done.map_err(|e| {
+                if !e.why.is_empty() {
+                    bars.suspend(|| eprintln!("{}", e.why));
+                }
+                Undone {
+                    why: String::new(),
+                    ..e
+                }
+            })
+        }
+    });
+    for done in join_all(all).await {
+        failed = done.err().or(failed);
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+async fn handle_groups(b: Arc<dyn Backend>, cmd: GroupsCmd, json: bool) -> Result<(), Undone> {
+    let say = async |method: &str, params: serde_json::Value| {
+        let done = b.call_ext(&format!("groups.{method}"), params).await;
+        done.map_err(|e| e.to_string())
+    };
+    let all = Group::all(&*b).await.map_err(|e| match e {
+        IpcError::Rpc { code, .. } if code == codes::METHOD_NOT_FOUND => {
+            "Groups are off. Turn them on with `fsh config set node.groups true`, and start FileShare \
+             again."
+                .into()
+        }
+        e => e.to_string(),
+    })?;
+    let the = |called: &str| the_group(&all, called);
+    let known = Known::all(&*b).await.map_err(|e| e.to_string())?;
+    let everyone = |people: Vec<String>| -> Result<Vec<String>, String> {
+        let one = |who: String| {
+            let named = known.iter().filter(|p| p.name.as_ref() == Some(&who));
+            match named.collect::<Vec<_>>()[..] {
+                [one] => Ok(one.in_groups().unwrap_or(&who).to_string()),
+                _ => the_way(&known, &who),
+            }
+        };
+        people.into_iter().map(one).collect()
+    };
+    let ok = serde_json::json!({ "ok": true });
+    match cmd.sub.unwrap_or(GroupsSub::List) {
+        GroupsSub::List if json => print_json(&all),
+        GroupsSub::List => {
+            all.iter().for_each(|g| print!("{}", format_group(g)));
+            if all.is_empty() {
+                println!("No groups. Make one with `fsh groups create <name> <people>`.");
+            }
+            Ok(())
+        }
+        GroupsSub::Create { name, people } => {
+            let new = serde_json::json!({ "name": name, "people": everyone(people)? });
+            let made = say("create", new).await?;
+            print_ok(
+                json,
+                &made,
+                &format!("{name}: everyone in it is asked now."),
+            )
+        }
+        GroupsSub::Add { group, people } => {
+            let add = serde_json::json!({ "group": the(&group)?.to, "add": everyone(people)? });
+            say("change", add).await?;
+            print_ok(json, &ok, &format!("They're asked to join {group} now."))
+        }
+        GroupsSub::Remove { group, people } => {
+            let g = the(&group)?;
+            // Some may not be contacts any more.
+            let one = |who: &String| {
+                let mut them = g.people.iter();
+                let they = them.find(|p| p.to == *who || p.name.as_ref() == Some(who));
+                they.map(|p| p.to.clone())
+                    .ok_or_else(|| format!("{who:?} isn't in {group}"))
+            };
+            let remove: Result<Vec<_>, _> = people.iter().map(one).collect();
+            say(
+                "change",
+                serde_json::json!({ "group": g.to, "remove": remove? }),
+            )
+            .await?;
+            print_ok(json, &ok, &format!("They aren't in {group} any more."))
+        }
+        GroupsSub::Rename { group, name } => {
+            let new = serde_json::json!({ "group": the(&group)?.to, "name": name });
+            say("change", new).await?;
+            print_ok(json, &ok, &format!("{group} is {name} now."))
+        }
+        GroupsSub::Join { group } => {
+            let yes = serde_json::json!({ "group": the(&group)?.to, "yes": true });
+            say("answer", yes).await?;
+            print_ok(json, &ok, &format!("You're in {group}."))
+        }
+        GroupsSub::Leave { group } => {
+            let g = the(&group)?;
+            say("leave", serde_json::json!({ "group": g.to })).await?;
+            let what = match g.owner {
+                Some(_) => format!("You aren't in {group}."),
+                None => format!("{group} is gone, for everyone."),
+            };
+            print_ok(json, &ok, &what)
+        }
+    }
+}
+
+async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<(), Undone> {
+    let say = async |method: &str, params: serde_json::Value| {
+        let done = b.call_ext(method, params).await;
+        done.map(drop).map_err(|e| e.to_string())
+    };
+    let everyone = async || Known::all(&*b).await.map_err(|e| e.to_string());
     match cmd.sub.unwrap_or(PeersSub::List) {
+        PeersSub::People => {
+            let all = everyone().await?;
+            if json {
+                return print_json(&all);
+            }
+            all.iter().for_each(|p| println!("{}", format_person(p)));
+            Ok(())
+        }
+        PeersSub::Join { ways } => {
+            let all = everyone().await?;
+            let ways: Result<Vec<_>, _> = ways.iter().map(|w| the_way(&all, w)).collect();
+            let ways = ways?;
+            say("people.join", serde_json::json!({ "ways": ways })).await?;
+            let done = serde_json::json!({ "ok": true, "ways": ways });
+            print_ok(
+                json,
+                &done,
+                &format!("One person, reached through {}.", ways[0]),
+            )
+        }
+        PeersSub::Split { way } => {
+            let way = the_way(&everyone().await?, &way)?;
+            say("people.split", serde_json::json!({ "way": way })).await?;
+            let done = serde_json::json!({ "ok": true, "way": way });
+            print_ok(json, &done, &format!("{way} is a person of its own."))
+        }
+        PeersSub::Accept { who, on } => {
+            let way = the_way(&everyone().await?, &who)?;
+            let accept = serde_json::json!({ "way": way, "accept": on });
+            say("people.accept", accept).await?;
+            let done = serde_json::json!({ "ok": true, "way": way, "accept": on });
+            let how = if on {
+                "accepted without asking"
+            } else {
+                "asked about"
+            };
+            print_ok(json, &done, &format!("Files from {who} are {how}."))
+        }
+        PeersSub::Block { peer } => {
+            let peer = parse_peer_id(&peer)?;
+            let done = b.peers_block(peer, true).await;
+            done.map_err(|e| e.to_string())?;
+            let done = serde_json::json!({ "ok": true, "peer": peer, "blocked": true });
+            print_ok(json, &done, &format!("Blocked {peer}."))
+        }
+        PeersSub::Unblock { peer } => {
+            let peer = parse_peer_id(&peer)?;
+            let done = b.peers_block(peer, false).await;
+            done.map_err(|e| e.to_string())?;
+            let done = serde_json::json!({ "ok": true, "peer": peer, "blocked": false });
+            print_ok(json, &done, &format!("{peer} isn't blocked any more."))
+        }
+        PeersSub::Remove { peer } => {
+            let peer = parse_peer_id(&peer)?;
+            b.peers_remove(peer).await.map_err(|e| e.to_string())?;
+            let done = serde_json::json!({ "ok": true, "peer": peer, "removed": true });
+            print_ok(json, &done, &format!("Removed {peer}."))
+        }
         PeersSub::List => {
-            let list = b.peers_list().await.map_err(|e| e.to_string())?;
+            let list = Known::devices(&*b).await.map_err(|e| e.to_string())?;
             if json {
                 let mapped: Vec<_> = list.iter().map(peer_entry_to_json).collect();
                 print_json(&mapped)?;
             } else {
-                print!("{}", format_peers(&list));
+                let versions = b.status().await.map_err(|e| e.to_string())?.versions;
+                print!("{}", format_peers(&list, &versions));
             }
             Ok(())
         }
@@ -1114,7 +1508,6 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
             verified,
             auto_accept,
             dest_dir,
-            identity,
             upload_limit,
             download_limit,
         } => {
@@ -1146,22 +1539,14 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
                 Some(d) => Some(Some(absolutize_path(d)?)),
                 None => None,
             };
-            let preferred_identity = identity.map(|s| {
-                let t = s.trim().to_string();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(t)
-                }
-            });
             b.peers_update(PeersUpdateParams {
                 peer: peer_id,
                 name,
                 verified,
                 auto_accept,
                 dest_dir,
-                preferred_identity,
                 limits,
+                asks: None,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -1174,37 +1559,80 @@ async fn handle_peers(b: Arc<dyn Backend>, cmd: PeersCmd, json: bool) -> Result<
     }
 }
 
-/// File indices from `fsh show` numbers or path endings; none means all.
-fn pick_files(t: &TransferSummary, wanted: &[String]) -> Result<Vec<u32>, String> {
-    if wanted.is_empty() {
-        return Ok(t.files.iter().map(|f| f.index).collect());
+/// Tells of all these files of a transfer that there are, in their order.
+async fn each_file(
+    b: &dyn Backend,
+    id: TransferId,
+    which: &Ranges,
+    mut tell: impl FnMut(FileSummary),
+) -> Result<(), String> {
+    const PAGE: u64 = 1000;
+    for some in which.iter() {
+        let mut from = some.start;
+        while from < some.end {
+            let most = PAGE.min(some.end - from);
+            let files = b.transfers_files(id, from, most as usize).await;
+            let files = files.map_err(|e| e.to_string())?;
+            let last = (files.len() as u64) < most;
+            files.into_iter().for_each(&mut tell);
+            if last {
+                return Ok(());
+            }
+            from += most;
+        }
     }
-    let mut out = Vec::new();
-    for w in wanted {
-        if let Ok(i) = w.parse::<u32>() {
-            if t.files.iter().any(|f| f.index == i) {
-                out.push(i);
-                continue;
+    Ok(())
+}
+
+async fn some_files(
+    b: &dyn Backend,
+    id: TransferId,
+    which: &Ranges,
+) -> Result<Vec<FileSummary>, String> {
+    let mut all = Vec::new();
+    each_file(b, id, which, |f| all.push(f)).await?;
+    Ok(all)
+}
+
+fn all_files() -> Ranges {
+    Ranges::from(0..u64::MAX)
+}
+
+/// Files by their numbers in `fsh show`, or path endings; none means all.
+async fn pick_files(b: &dyn Backend, id: TransferId, wanted: &[String]) -> Result<Ranges, String> {
+    if wanted.is_empty() {
+        return Ok(all_files());
+    }
+    let mut out = Ranges::default();
+    // How many end so, and the first of them.
+    let mut hits = vec![(0, 0); wanted.len()];
+    each_file(b, id, &all_files(), |f| {
+        for (w, (n, first)) in wanted.iter().zip(&mut hits) {
+            // A number is one, whatever else is called so.
+            if w.parse() == Ok(f.index) {
+                out.insert(f.index..f.index + 1);
+            }
+            if f.path.ends_with(w.as_str()) {
+                *n += 1;
+                *first = if *n == 1 { f.index } else { *first };
             }
         }
-        let hits: Vec<u32> = t
-            .files
-            .iter()
-            .filter(|f| f.path.ends_with(w.as_str()))
-            .map(|f| f.index)
-            .collect();
-        match hits.len() {
+    })
+    .await?;
+    for (w, (n, first)) in wanted.iter().zip(hits) {
+        if w.parse().is_ok_and(|i: u64| out.has(i)) {
+            continue;
+        }
+        match n {
             0 => {
                 return Err(format!(
-                    "no file in {} matches {w:?} (see `fsh show {}`)",
-                    t.id, t.id
+                    "no file in {id} matches {w:?} (see `fsh show {id}`)"
                 ))
             }
-            1 => out.push(hits[0]),
+            1 => out.insert(first..first + 1),
             n => {
                 return Err(format!(
-                    "{w:?} matches {n} files; use the numbers from `fsh show {}`",
-                    t.id
+                    "{w:?} matches {n} files; use the numbers from `fsh show --all {id}`"
                 ))
             }
         }
@@ -1212,82 +1640,7 @@ fn pick_files(t: &TransferSummary, wanted: &[String]) -> Result<Vec<u32>, String
     Ok(out)
 }
 
-async fn handle_id(b: Arc<dyn Backend>, cmd: IdCmd, json: bool) -> Result<(), String> {
-    match cmd.sub.unwrap_or(IdSub::List) {
-        IdSub::List => {
-            let res = b
-                .call_ext("identities.list", serde_json::json!({}))
-                .await
-                .map_err(|e| e.to_string())?;
-            if json {
-                print_json(&res)?;
-            } else {
-                let def = res["default"].as_str().unwrap_or("default");
-                for r in res["identities"].as_array().cloned().unwrap_or_default() {
-                    let slug = r["slug"].as_str().unwrap_or("?");
-                    let star = if slug == def { "*" } else { " " };
-                    println!(
-                        "{star} {:<16} {} [{}] {}",
-                        slug,
-                        r["label"].as_str().unwrap_or(""),
-                        r["fingerprint"].as_str().unwrap_or(""),
-                        r["peer_id"].as_str().unwrap_or(""),
-                    );
-                }
-            }
-            Ok(())
-        }
-        IdSub::Create { label, slug } => {
-            let res = b
-                .call_ext(
-                    "identities.create",
-                    serde_json::json!({ "label": label, "slug": slug }),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            if json {
-                print_json(&res)?;
-            } else {
-                println!(
-                    "Created identity {} ({}) [{}]",
-                    res["slug"].as_str().unwrap_or("?"),
-                    res["label"].as_str().unwrap_or(""),
-                    res["fingerprint"].as_str().unwrap_or(""),
-                );
-            }
-            Ok(())
-        }
-        IdSub::Rename { slug, label } => {
-            let res = b
-                .call_ext(
-                    "identities.rename",
-                    serde_json::json!({ "slug": slug, "label": label }),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            print_ok(json, &res, &format!("Renamed identity {slug}."))
-        }
-        IdSub::Delete { slug } => {
-            let res = b
-                .call_ext("identities.delete", serde_json::json!({ "slug": slug }))
-                .await
-                .map_err(|e| e.to_string())?;
-            print_ok(json, &res, &format!("Deleted identity {slug}."))
-        }
-        IdSub::Default { slug } => {
-            let res = b
-                .call_ext(
-                    "identities.set_default",
-                    serde_json::json!({ "slug": slug }),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            print_ok(json, &res, &format!("Default identity set to {slug}."))
-        }
-    }
-}
-
-async fn handle_code(b: Arc<dyn Backend>, cmd: CodeCmd, json: bool) -> Result<(), String> {
+async fn handle_code(b: Arc<dyn Backend>, cmd: CodeCmd, json: bool) -> Result<(), Undone> {
     match cmd.sub.unwrap_or(CodeSub::Create { ttl: None }) {
         CodeSub::Create { ttl } => {
             let res = b.code_create(ttl).await.map_err(|e| e.to_string())?;
@@ -1304,16 +1657,17 @@ async fn handle_code(b: Arc<dyn Backend>, cmd: CodeCmd, json: bool) -> Result<()
         }
         CodeSub::Pair { code } => {
             let peer = b.code_pair(code).await.map_err(|e| e.to_string())?;
+            let print = peer.fingerprint();
             print_ok(
                 json,
                 &serde_json::json!({ "peer": peer.to_string() }),
-                &format!("Paired and verified peer {peer} ({}).", peer.fingerprint()),
+                &format!("Paired and verified peer {peer} ({print})."),
             )
         }
     }
 }
 
-async fn handle_qr(b: Arc<dyn Backend>, cmd: QrCmd, json: bool) -> Result<(), String> {
+async fn handle_qr(b: Arc<dyn Backend>, cmd: QrCmd, json: bool) -> Result<(), Undone> {
     match cmd.sub.unwrap_or(QrSub::Mine) {
         QrSub::Mine => {
             let uri = b.qr_mine().await.map_err(|e| e.to_string())?;
@@ -1330,17 +1684,14 @@ async fn handle_qr(b: Arc<dyn Backend>, cmd: QrCmd, json: bool) -> Result<(), St
             let peer = b.qr_import(uri).await.map_err(|e| e.to_string())?;
             print_ok(
                 json,
-                &serde_json::json!({ "peer": peer.to_string() }),
-                &format!(
-                    "Imported and verified peer {peer} ({}).",
-                    peer.fingerprint()
-                ),
+                &serde_json::json!({ "peer": peer }),
+                &format!("Added {peer}."),
             )
         }
     }
 }
 
-async fn handle_config(b: Arc<dyn Backend>, cmd: ConfigCmd, json: bool) -> Result<(), String> {
+async fn handle_config(b: Arc<dyn Backend>, cmd: ConfigCmd, json: bool) -> Result<(), Undone> {
     match cmd.sub {
         ConfigSub::Get { key } => {
             let val = b.config_get(key).await.map_err(|e| e.to_string())?;
@@ -1356,11 +1707,18 @@ async fn handle_config(b: Arc<dyn Backend>, cmd: ConfigCmd, json: bool) -> Resul
         }
         ConfigSub::Set { key, value } => {
             let parsed_val: serde_json::Value =
-                serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value));
-            let val = b
-                .config_set(key, parsed_val)
-                .await
-                .map_err(|e| e.to_string())?;
+                serde_json::from_str(&value).unwrap_or_else(|_| value.clone().into());
+            // A name may look like a number.
+            let val = match b.config_set(key.clone(), parsed_val.clone()).await {
+                Err(e)
+                    if e.to_rpc_code_and_message().0 == codes::INVALID_PARAMS
+                        && !parsed_val.is_string() =>
+                {
+                    b.config_set(key, value.into()).await
+                }
+                val => val,
+            };
+            let val = val.map_err(|e| e.to_string())?;
             if json {
                 print_json(&val)?;
             } else {
@@ -1368,6 +1726,9 @@ async fn handle_config(b: Arc<dyn Backend>, cmd: ConfigCmd, json: bool) -> Resul
                     "{}",
                     serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
                 );
+                if b.status().await.is_ok_and(|s| s.restart) {
+                    eprintln!("Some settings only count once FileShare was started again.");
+                }
             }
             Ok(())
         }
@@ -1382,8 +1743,9 @@ async fn handle_receive(
     yes: bool,
     json: bool,
     detach: bool,
-) -> Result<(), String> {
+) -> Result<(), Undone> {
     let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
+    let mut code = None;
     if with_code {
         let res = b.code_create(Some(ttl)).await.map_err(|e| e.to_string())?;
         if json {
@@ -1395,6 +1757,7 @@ async fn handle_receive(
                 println!("\n{art}");
             }
         }
+        code = Some(res.code);
     } else if !json {
         let st = b.status().await.map_err(|e| e.to_string())?;
         println!(
@@ -1405,50 +1768,59 @@ async fn handle_receive(
 
     let abs_dest = dir.map(absolutize_path).transpose()?;
 
-    // Check any already-pending offers first.
-    let existing = b.transfers_list().await.map_err(|e| e.to_string())?;
-    let mut pending: Option<TransferSummary> = existing
-        .into_iter()
-        .find(|t| t.status == Status::AwaitingDecision);
-
-    if pending.is_none() {
-        loop {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    if !json {
-                        println!("\nInterrupted.");
-                    }
-                    return Ok(());
+    // With a code it's for whoever used it, not for others who offer something.
+    let mut from = None;
+    let list = async || b.transfers_list().await.map_err(|e| e.to_string());
+    let mut known: Vec<TransferSummary> = list().await?;
+    let before: HashSet<TransferId> = known.iter().map(|t| t.id).collect();
+    let mut stop = pin!(tokio::signal::ctrl_c());
+    let offer = 'offer: loop {
+        for t in std::mem::take(&mut known) {
+            if t.role != Role::Receiver || code.is_some() && from != Some(t.peer) {
+                continue;
+            }
+            if t.status == Status::AwaitingDecision {
+                break 'offer t;
+            }
+            // Nobody's asked about it.
+            let runs = matches!(t.status, Status::Active | Status::Completed);
+            if runs && !before.contains(&t.id) {
+                if !json {
+                    let into = t.dest_dir.as_deref().map(|d| d.display().to_string());
+                    let into = into.map_or(String::new(), |d| format!(" into {d}"));
+                    println!("{} is taken without asking{into}.", t.id);
                 }
-                ev = ev_rx.recv() => {
-                    match ev {
-                        Ok(Event::OfferReceived { transfer }) => {
-                            pending = Some(transfer);
-                            break;
-                        }
-                        Ok(Event::TransferUpdated { transfer })
-                            if transfer.status == Status::Completed =>
-                        {
-                            // Auto-accepted transfer completed.
-                            if json {
-                                print_json(&transfer_to_json(&transfer))?;
-                            } else {
-                                println!("Auto-accepted transfer {} completed.", transfer.id);
-                            }
-                            return Ok(());
-                        }
-                        Ok(_) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            return Err("event stream closed".into());
-                        }
-                    }
-                }
+                return wait_one_shot_transfer(b, t.id, json, detach).await;
             }
         }
-    }
+        tokio::select! {
+            biased;
+            _ = &mut stop => {
+                if !json {
+                    println!("\nInterrupted.");
+                }
+                return Err(STOPPED);
+            }
+            ev = Event::next(&mut ev_rx) => match ev {
+                Some(Event::OfferReceived { transfer } | Event::TransferUpdated { transfer }) => {
+                    known = vec![transfer];
+                }
+                // Such as that someone would send something, but has another version.
+                Some(Event::Warning { message, .. }) if !json => eprintln!("{message}"),
+                Some(Event::CodeUsed { nameplate, peer })
+                    if code.as_ref().is_some_and(|c| c.starts_with(&nameplate)) =>
+                {
+                    from = Some(peer);
+                    known = list().await?;
+                }
+                // It may have come while the service was restarted.
+                Some(Event::Missed) => known = list().await?,
+                Some(_) => {}
+                None => return Err("event stream closed".into()),
+            }
+        }
+    };
 
-    let offer = pending.expect("offer set");
     if !json {
         print!("{}", format_full_offer(&offer, None, abs_dest.as_deref()));
     }
@@ -1457,17 +1829,15 @@ async fn handle_receive(
     } else if json {
         return Err("confirmation required before accepting (pass --yes)".into());
     } else {
-        prompt_confirm("Accept this transfer? [y/N] ")?
+        prompt_confirm("Accept this transfer? [y/N] ").await?
     };
 
     if !accepted {
-        b.reject(offer.id, Some("rejected by user".into()))
-            .await
-            .map_err(|e| e.to_string())?;
+        b.reject(offer.id).await.map_err(|e| e.to_string())?;
         if !json {
             println!("Rejected {}.", offer.id);
         }
-        return Ok(());
+        return Err(DECLINED);
     }
 
     b.accept(offer.id, None, abs_dest)
@@ -1475,6 +1845,20 @@ async fn handle_receive(
         .map_err(|e| e.to_string())?;
     wait_one_shot_transfer(b, offer.id, json, detach).await
 }
+
+/// The service is gone, or back.
+async fn connection_changes(up: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    let changed = match up {
+        Some(up) => up.changed().await.is_ok(),
+        None => false,
+    };
+    if !changed {
+        std::future::pending().await
+    }
+}
+
+/// How long to wait for a service that's gone.
+const GIVE_UP: Duration = Duration::from_secs(60);
 
 /// Follow a transfer until it reaches a terminal state. With a daemon
 /// (`detach`), Ctrl-C only stops watching and the transfer continues in the
@@ -1484,12 +1868,25 @@ async fn wait_one_shot_transfer(
     id: TransferId,
     json: bool,
     detach: bool,
-) -> Result<(), String> {
+) -> Result<(), Undone> {
+    wait_among(&MultiProgress::new(), b, id, json, detach).await
+}
+
+/// The same with its bar among others.
+async fn wait_among(
+    bars: &MultiProgress,
+    b: Arc<dyn Backend>,
+    id: TransferId,
+    json: bool,
+    detach: bool,
+) -> Result<(), Undone> {
+    let say = |what: String| bars.suspend(|| println!("{what}"));
+    let removed = || Undone::from(format!("{id} isn't there any more: it was removed."));
     let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
     let pb = if !json {
         let initial = b.transfers_get(id).await.map_err(|e| e.to_string())?;
         let (len, pos) = bar_position(&initial);
-        let pb = ProgressBar::new(len);
+        let pb = bars.add(ProgressBar::new(len));
         pb.set_style(progress_style());
         pb.set_message(transfer_pb_msg(&initial));
         pb.set_position(pos);
@@ -1499,17 +1896,25 @@ async fn wait_one_shot_transfer(
     };
 
     let mut poll = tokio::time::interval(Duration::from_millis(250));
+    // Events tell everything, unless some were missed.
+    let mut ask = true;
+    let mut up = b.connection_state();
+    let mut lost = None;
+    let mut told = Told::default();
+    // Also while it's at something else.
+    let mut stop = pin!(tokio::signal::ctrl_c());
     loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+        let t = tokio::select! {
+            biased;
+            _ = &mut stop => {
                 if detach {
                     if let Some(ref pb) = pb {
                         pb.abandon_with_message("detached; transfer continues in the daemon");
                     }
                     if !json {
-                        println!("Transfer {id} continues in the background (`fsh watch` to follow).");
+                        say(format!("Transfer {id} continues in the background (`fsh watch` to follow)."));
                     }
-                    return Ok(());
+                    return Err(STOPPED);
                 }
                 let _ = b.pause(id).await;
                 if let Some(ref pb) = pb {
@@ -1520,186 +1925,169 @@ async fn wait_one_shot_transfer(
                         print_json(&transfer_to_json(&t))?;
                     }
                 } else {
-                    println!("Transfer {id} paused; progress saved for next resume.");
+                    say(format!("Transfer {id} paused; progress saved for next resume."));
                 }
-                return Ok(());
+                return Err(STOPPED);
             }
-            _ = poll.tick() => {
-                if let Ok(t) = b.transfers_get(id).await {
+            _ = connection_changes(&mut up) => {
+                ask = true;
+                continue;
+            }
+            _ = poll.tick(), if ask => match b.transfers_get(id).await {
+                Ok(t) => {
+                    (lost, ask) = (None, false);
+                    t
+                }
+                Err(e) if e.to_rpc_code_and_message().0 == codes::NOT_FOUND => {
+                    return Err(removed());
+                }
+                // The service may be restarting.
+                Err(e) => {
+                    let since = *lost.get_or_insert_with(Instant::now);
+                    if since.elapsed() > GIVE_UP {
+                        return Err(e.to_string().into());
+                    }
+                    continue;
+                }
+            },
+            ev = Event::next(&mut ev_rx) => match ev {
+                Some(Event::Progress { id: eid, bytes_done, bytes_total }) if eid == id => {
                     if let Some(ref pb) = pb {
-                        let (len, pos) = bar_position(&t);
-                        pb.set_length(len);
-                        pb.set_position(pos);
-                        pb.set_message(transfer_pb_msg(&t));
+                        pb.set_length(bytes_total.max(1));
+                        pb.set_position(bytes_done);
                     }
-                    if t.status.is_terminal() {
-                        if let Some(ref pb) = pb {
-                            pb.finish_with_message(transfer_pb_msg(&t));
-                        }
-                        if json {
-                            print_json(&transfer_to_json(&t))?;
-                        } else {
-                            println!("\n{}", format_transfer_row(&t));
-                        }
-                        return match t.status {
-                            Status::Completed => Ok(()),
-                            Status::Failed { reason } => Err(format!("transfer failed: {reason}")),
-                            Status::Rejected { reason } => Err(format!("transfer rejected: {reason}")),
-                            Status::Cancelled { reason, .. } => Err(format!("transfer cancelled: {reason}")),
-                            _ => Ok(()),
-                        };
-                    }
+                    continue;
                 }
-            }
-            ev = ev_rx.recv() => {
-                match ev {
-                    Ok(Event::Progress { id: eid, bytes_done, bytes_total }) if eid == id => {
-                        if let Some(ref pb) = pb {
-                            pb.set_length(bytes_total.max(1));
-                            pb.set_position(bytes_done);
-                        }
-                    }
-                    Ok(Event::TransferUpdated { transfer }) if transfer.id == id => {
-                        if let Some(ref pb) = pb {
-                            pb.set_length(transfer.bytes_total.max(1));
-                            pb.set_position(transfer.bytes_done);
-                            pb.set_message(transfer_pb_msg(&transfer));
-                        }
-                        if transfer.status.is_terminal() {
-                            if let Some(ref pb) = pb {
-                                pb.finish_with_message(transfer_pb_msg(&transfer));
-                            }
-                            if json {
-                                print_json(&transfer_to_json(&transfer))?;
-                            } else {
-                                println!("\n{}", format_transfer_row(&transfer));
-                            }
-                            return match transfer.status {
-                                Status::Completed => Ok(()),
-                                Status::Failed { reason } => Err(format!("transfer failed: {reason}")),
-                                Status::Rejected { reason } => Err(format!("transfer rejected: {reason}")),
-                                Status::Cancelled { reason, .. } => Err(format!("transfer cancelled: {reason}")),
-                                _ => Ok(()),
-                            };
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        return Err("IPC event stream closed".into());
-                    }
+                Some(Event::TransferUpdated { transfer }) if transfer.id == id => transfer,
+                Some(Event::TransferRemoved { id: gone, .. }) if gone == id => return Err(removed()),
+                Some(Event::Missed) => {
+                    ask = true;
+                    continue;
                 }
+                Some(_) => continue,
+                None => return Err(IpcError::Closed.to_string().into()),
             }
+        };
+        if let Some(ref pb) = pb {
+            let (len, pos) = bar_position(&t);
+            pb.set_length(len);
+            pb.set_position(pos);
+            pb.set_message(transfer_pb_msg(&t));
+        }
+        if !t.status.is_final() {
+            told.say(&t, pb.as_ref());
+            continue;
+        }
+        if let Some(ref pb) = pb {
+            pb.finish_with_message(transfer_pb_msg(&t));
+        }
+        if json {
+            print_json(&transfer_to_json(&t))?;
+        } else {
+            say(format!("\n{}", format_transfer_row(&t)));
+        }
+        return match t.status {
+            Status::Completed if t.counts.without == 0 => Ok(()),
+            _ => Err(crate::format::transfer_state(&t).into()),
+        };
+    }
+}
+
+/// A line for each transfer, of those that are watched.
+struct Bars {
+    only: Option<TransferId>,
+    all: MultiProgress,
+    of: HashMap<TransferId, ProgressBar>,
+}
+
+impl Bars {
+    fn watched(&self, id: Option<TransferId>) -> bool {
+        self.only.is_none() || id == self.only
+    }
+
+    fn show(&mut self, t: &TransferSummary) {
+        let ended = t.status.is_final();
+        if !self.watched(Some(t.id)) || (ended && !self.of.contains_key(&t.id)) {
+            return;
+        }
+        let bar = self.of.entry(t.id).or_insert_with(|| {
+            let bar = self.all.add(ProgressBar::new(1));
+            bar.set_style(progress_style());
+            bar
+        });
+        let (len, pos) = bar_position(t);
+        bar.set_length(len);
+        bar.set_position(pos);
+        bar.set_message(transfer_pb_msg(t));
+        if ended {
+            bar.finish();
         }
     }
 }
 
 async fn handle_watch(
     b: Arc<dyn Backend>,
-    filter_id: Option<TransferId>,
+    only: Option<TransferId>,
     json: bool,
-) -> Result<(), String> {
-    let mut ev_rx = b.subscribe().await.map_err(|e| e.to_string())?;
-    if json {
-        loop {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => return Ok(()),
-                ev = ev_rx.recv() => {
-                    match ev {
-                        Ok(event) => {
-                            if let Some(fid) = filter_id {
-                                let matches = match &event {
-                                    Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => transfer.id == fid,
-                                    Event::Progress { id, .. } | Event::FileCompleted { id, .. } => *id == fid,
-                                    Event::Warning { id, .. } => *id == Some(fid),
-                                    _ => false,
-                                };
-                                if !matches {
-                                    continue;
-                                }
-                            }
-                            print_json(&event)?;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
-                    }
-                }
-            }
+) -> Result<(), Undone> {
+    let mut events = b.subscribe().await.map_err(|e| e.to_string())?;
+    let mut bars = Bars {
+        only,
+        all: MultiProgress::new(),
+        of: HashMap::new(),
+    };
+    if !json {
+        let all = b.transfers_list().await.map_err(|e| e.to_string())?;
+        all.iter().for_each(|t| bars.show(t));
+        if bars.of.is_empty() {
+            let _ = bars
+                .all
+                .println("Watching for transfer events (Ctrl-C to stop)...");
         }
     }
-
-    let mp = MultiProgress::new();
-    let mut bars: HashMap<TransferId, ProgressBar> = HashMap::new();
-    let initial = b.transfers_list().await.map_err(|e| e.to_string())?;
-    for t in initial {
-        if filter_id.is_some_and(|fid| fid != t.id) || t.status.is_terminal() {
+    let mut stop = pin!(tokio::signal::ctrl_c());
+    loop {
+        let event = tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            event = Event::next(&mut events) => event,
+        };
+        let Some(event) = event else { return Ok(()) };
+        if json {
+            if bars.watched(event.transfer()) || matches!(event, Event::Missed) {
+                print_json(&event)?;
+            }
             continue;
         }
-        let (len, pos) = bar_position(&t);
-        let pb = mp.add(ProgressBar::new(len));
-        pb.set_style(progress_style());
-        pb.set_position(pos);
-        pb.set_message(transfer_pb_msg(&t));
-        bars.insert(t.id, pb);
-    }
-
-    if bars.is_empty() {
-        let _ = mp.println("Watching for transfer events (Ctrl-C to stop)...");
-    }
-
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                for (_, pb) in bars {
-                    pb.finish();
-                }
-                return Ok(());
+        let known = bars.watched(event.transfer());
+        match event {
+            Event::Missed => {
+                let all = b.transfers_list().await.unwrap_or_default();
+                all.iter().for_each(|t| bars.show(t));
             }
-            ev = ev_rx.recv() => {
-                match ev {
-                    Ok(Event::OfferReceived { transfer }) | Ok(Event::TransferUpdated { transfer }) => {
-                        if filter_id.is_some_and(|fid| fid != transfer.id) {
-                            continue;
-                        }
-                        let pb = bars.entry(transfer.id).or_insert_with(|| {
-                            let pb = mp.add(ProgressBar::new(transfer.bytes_total.max(1)));
-                            pb.set_style(progress_style());
-                            pb
-                        });
-                        let (len, pos) = bar_position(&transfer);
-                        pb.set_length(len);
-                        pb.set_position(pos);
-                        pb.set_message(transfer_pb_msg(&transfer));
-                        if transfer.status.is_terminal() {
-                            pb.finish();
-                        }
-                    }
-                    Ok(Event::Progress { id, bytes_done, bytes_total }) => {
-                        if filter_id.is_some_and(|fid| fid != id) {
-                            continue;
-                        }
-                        if let Some(pb) = bars.get(&id) {
-                            pb.set_length(bytes_total.max(1));
-                            pb.set_position(bytes_done);
-                        }
-                    }
-                    Ok(Event::FileCompleted { id, path, .. }) => {
-                        if filter_id.is_some_and(|fid| fid != id) {
-                            continue;
-                        }
-                        let _ = mp.println(format!("completed: {}", path.display()));
-                    }
-                    Ok(Event::Warning { message, .. }) => {
-                        let _ = mp.println(format!("warning: {message}"));
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            _ if !known => {}
+            Event::OfferReceived { transfer } | Event::TransferUpdated { transfer } => {
+                bars.show(&transfer);
+            }
+            Event::Progress {
+                id,
+                bytes_done,
+                bytes_total,
+            } => {
+                if let Some(bar) = bars.of.get(&id) {
+                    bar.set_length(bytes_total.max(1));
+                    bar.set_position(bytes_done);
                 }
             }
+            Event::FileCompleted { path, .. } => {
+                let _ = bars.all.println(format!("completed: {}", path.display()));
+            }
+            Event::Warning { message, .. } => {
+                let _ = bars.all.println(format!("warning: {message}"));
+            }
+            _ => {}
         }
     }
-    Ok(())
 }
 
 async fn handle_daemon(
@@ -1708,8 +2096,27 @@ async fn handle_daemon(
     socket: Option<&str>,
     state_dir: Option<&Path>,
     download_dir: Option<&Path>,
-) -> Result<(), String> {
-    let endpoint = resolve_endpoint(socket, state_dir);
+) -> Result<(), Undone> {
+    // Where it is may be in the settings it's started with.
+    let config = match &cmd.sub {
+        DaemonSub::Start { config, .. } => config.as_deref(),
+        _ => None,
+    };
+    let folder = match state_dir {
+        Some(dir) => Ok(dir.to_path_buf()),
+        None => lock::state_dir(config),
+    };
+    let folder = match (folder, socket) {
+        // It's reached all the same.
+        (Err(_), Some(_)) => PathBuf::new(),
+        (folder, _) => folder.map_err(|e| e.to_string())?,
+    };
+    // That changes with each start.
+    let find = || match socket {
+        Some(s) => Endpoint::from_user_arg(s),
+        None => endpoint_of(&folder),
+    };
+    let endpoint = find();
     match cmd.sub {
         DaemonSub::Status => match IpcBackend::connect(endpoint.clone()).await {
             Ok(client) => {
@@ -1735,15 +2142,16 @@ async fn handle_daemon(
                 } else {
                     println!("Daemon is not running (endpoint: {endpoint}).");
                 }
-                Ok(())
+                Err(NOT_RUNNING)
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e.to_string().into()),
         },
         DaemonSub::Stop => {
             let client = IpcBackend::connect(endpoint.clone())
                 .await
                 .map_err(|e| format!("cannot connect to daemon at {endpoint}: {e}"))?;
-            client.shutdown().await.map_err(|e| e.to_string())?;
+            let stopped = lock::stop(&client, &folder).await;
+            stopped.map_err(|e| e.to_string())?;
             print_ok(
                 json,
                 &serde_json::json!({ "stopped": true, "endpoint": endpoint.to_string() }),
@@ -1779,7 +2187,7 @@ async fn handle_daemon(
                     .status()
                     .map_err(|e| format!("failed to launch {bin:?}: {e}"))?;
                 if !status.success() {
-                    return Err(format!("fileshared exited with status {status}"));
+                    return Err(format!("fileshared exited with status {status}").into());
                 }
                 return Ok(());
             }
@@ -1788,13 +2196,14 @@ async fn handle_daemon(
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            let child = proc_cmd
+            let mut child = proc_cmd
                 .spawn()
                 .map_err(|e| format!("failed to start {bin:?}: {e}"))?;
 
-            // Wait up to 3s for IPC socket to come up.
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            while tokio::time::Instant::now() < deadline {
+            // A long history takes a while to read.
+            let since = Instant::now();
+            while since.elapsed() < Duration::from_secs(60) {
+                let endpoint = find();
                 if IpcBackend::connect(endpoint.clone()).await.is_ok() {
                     return print_ok(
                         json,
@@ -1802,12 +2211,16 @@ async fn handle_daemon(
                         &format!("Started fileshared (pid {}) at {endpoint}.", child.id()),
                     );
                 }
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(format!(
+                        "fileshared ended at once ({status}). `fsh daemon start --foreground` says why."
+                    )
+                    .into());
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(format!(
-                "launched fileshared (pid {}), but IPC did not become ready at {endpoint}",
-                child.id()
-            ))
+            let pid = child.id();
+            Err(format!("fileshared was started (pid {pid}), but doesn't answer yet.").into())
         }
     }
 }
@@ -1828,16 +2241,6 @@ fn find_daemon_binary() -> PathBuf {
     PathBuf::from("fileshared")
 }
 
-fn resolve_endpoint(socket: Option<&str>, state_dir: Option<&Path>) -> Endpoint {
-    if let Some(s) = socket {
-        Endpoint::from_user_arg(s)
-    } else if let Some(sd) = state_dir {
-        fileshare_ipc::endpoint::default_endpoint_with_state(sd)
-    } else {
-        Endpoint::default_local()
-    }
-}
-
 fn progress_style() -> ProgressStyle {
     ProgressStyle::with_template(
         "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta}) {msg}",
@@ -1846,55 +2249,72 @@ fn progress_style() -> ProgressStyle {
     .progress_chars("#>-")
 }
 
-/// Wait until a send's files are hashed (its offer is saved), showing
-/// progress.
-async fn wait_prepared(b: Arc<dyn Backend>, id: TransferId, json: bool) -> Result<(), String> {
-    let mut pb: Option<ProgressBar> = None;
-    loop {
-        let t = b.transfers_get(id).await.map_err(|e| e.to_string())?;
-        let Some(h) = &t.preparing else {
-            if let Some(pb) = pb {
-                pb.finish_and_clear();
-            }
-            return match &t.status {
-                Status::Failed { reason } => Err(reason.clone()),
-                Status::Cancelled { reason, .. } => Err(format!("cancelled: {reason}")),
-                _ => Ok(()),
-            };
-        };
-        if !json {
-            let bar = pb.get_or_insert_with(|| {
-                let pb = ProgressBar::new(h.bytes_total.max(1));
-                pb.set_style(progress_style());
-                pb
-            });
-            bar.set_length(h.bytes_total.max(1));
-            bar.set_position(h.bytes_done);
-            bar.set_message(transfer_pb_msg(&t));
+/// Says why a transfer doesn't go on, once each.
+#[derive(Default)]
+struct Told(Option<String>);
+
+impl Told {
+    fn say(&mut self, t: &TransferSummary, bar: Option<&ProgressBar>) {
+        let why = crate::format::waits_for(t);
+        if why == self.0 {
+            return;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(why) = &why {
+            let say = || eprintln!("{why}");
+            bar.map_or_else(say, |bar| bar.suspend(say));
+        }
+        self.0 = why;
     }
 }
 
-/// What a progress bar shows: hashing while the files are prepared (or
-/// checked after a restart), the transfer itself otherwise.
-fn bar_position(t: &TransferSummary) -> (u64, u64) {
-    match t.preparing.as_ref().or(t.checking_progress.as_ref()) {
-        Some(h) => (h.bytes_total.max(1), h.bytes_done),
-        None => (t.bytes_total.max(1), t.bytes_done),
+/// Wait until all files of a send are found (its offer is saved), showing
+/// progress.
+async fn wait_listed(
+    bars: &MultiProgress,
+    b: Arc<dyn Backend>,
+    id: TransferId,
+    json: bool,
+) -> Result<(), Undone> {
+    let mut events = b.subscribe().await.map_err(|e| e.to_string())?;
+    let mut t = b.transfers_get(id).await.map_err(|e| e.to_string())?;
+    let mut pb: Option<ProgressBar> = None;
+    let mut told = Told::default();
+    while t.listing.is_some() {
+        if !json {
+            let bar = pb.get_or_insert_with(|| bars.add(ProgressBar::new_spinner()));
+            bar.set_message(transfer_pb_msg(&t));
+            bar.tick();
+        }
+        told.say(&t, pb.as_ref());
+        match Event::next(&mut events).await {
+            Some(Event::TransferUpdated { transfer }) if transfer.id == id => t = transfer,
+            Some(e) if e.transfer() == Some(id) || matches!(e, Event::Missed) => {
+                t = b.transfers_get(id).await.map_err(|e| e.to_string())?;
+            }
+            Some(_) => {}
+            None => return Err(IpcError::Closed.to_string().into()),
+        }
     }
+    if let Some(pb) = pb {
+        pb.finish_and_clear();
+    }
+    match t.status {
+        Status::Cancelled { .. } => Err(crate::format::transfer_state(&t).into()),
+        _ => Ok(()),
+    }
+}
+
+/// While its files are looked for it isn't known how much it is.
+fn bar_position(t: &TransferSummary) -> (u64, u64) {
+    (t.bytes_total.max(1), t.bytes_done)
 }
 
 fn transfer_pb_msg(t: &TransferSummary) -> String {
-    if let Some(h) = &t.preparing {
-        return format!("{} [preparing: {}]", t.id, crate::format::hashing_text(h));
+    if t.is_paused() {
+        return format!("{} [paused]", t.id);
     }
-    if let Some(h) = &t.checking_progress {
-        return format!(
-            "{} [checking saved data: {}]",
-            t.id,
-            crate::format::hashing_text(h)
-        );
+    if t.listing.is_some() {
+        return format!("{} [{}]", t.id, crate::format::looking_text(t));
     }
     let path = t
         .paths
@@ -1912,15 +2332,11 @@ fn transfer_pb_msg(t: &TransferSummary) -> String {
 
 fn parse_transfer_id(s: &str) -> Result<TransferId, String> {
     let trimmed = s.trim();
-    if trimmed.len() == 36 && trimmed.chars().filter(|&c| c == '-').count() == 4 {
-        let compact: String = trimmed.chars().filter(|&c| c != '-').collect();
-        return compact
-            .parse::<TransferId>()
-            .map_err(|e| format!("invalid transfer id {s:?}: {e}"));
-    }
-    trimmed
-        .parse::<TransferId>()
-        .map_err(|e| format!("invalid transfer id {s:?}: {e}"))
+    let id = match trimmed.len() == 36 && trimmed.matches('-').count() == 4 {
+        true => trimmed.replace('-', "").parse(),
+        false => trimmed.parse(),
+    };
+    id.map_err(|_| format!("{s:?} isn't the ID of a transfer: `fsh ls` shows them."))
 }
 
 fn parse_peer_id(s: &str) -> Result<PeerId, String> {
@@ -1942,42 +2358,43 @@ fn absolutize_path(p: PathBuf) -> Result<PathBuf, String> {
 fn resolve_abs_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     paths
         .iter()
-        .map(|p| std::fs::canonicalize(p).map_err(|e| format!("invalid path {}: {e}", p.display())))
+        .map(|p| {
+            std::fs::canonicalize(p).map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => format!("There's nothing at {}.", p.display()),
+                _ => format!("Can't open {}: {e}", p.display()),
+            })
+        })
         .collect()
 }
 
-fn prompt_line(prompt: &str) -> Result<String, String> {
-    if !prompt.is_empty() {
-        print!("{prompt}");
-        io::stdout().flush().map_err(|e| e.to_string())?;
-    }
-    let mut line = String::new();
-    let n = io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    if n == 0 {
-        return Ok(String::new());
-    }
-    Ok(line.trim().to_string())
-}
-
-fn prompt_confirm(prompt: &str) -> Result<bool, String> {
+/// What the user types; nothing if nobody can.
+async fn typed(prompt: &str) -> Result<Option<String>, Undone> {
     print!("{prompt}");
     io::stdout().flush().map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    let n = io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    if n == 0 {
-        return Ok(false);
+    let (done, line) = tokio::sync::oneshot::channel();
+    // Nothing can stop it from waiting, so nothing waits for it.
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = io::stdin().lock().read_line(&mut line);
+        let _ = done.send(read.map(|n| (n > 0).then(|| line.trim().to_string())));
+    });
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            println!();
+            Err(STOPPED)
+        }
+        line = line => Ok(line.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?),
     }
-    let ans = line.trim().to_ascii_lowercase();
-    Ok(matches!(ans.as_str(), "y" | "yes"))
 }
 
-fn print_json<T: serde::Serialize>(val: &T) -> Result<(), String> {
+async fn prompt_confirm(prompt: &str) -> Result<bool, Undone> {
+    let Some(line) = typed(prompt).await? else {
+        return Err("There's nobody to ask here: pass --yes, or use a terminal.".into());
+    };
+    Ok(matches!(&*line.to_ascii_lowercase(), "y" | "yes"))
+}
+
+fn print_json<T: serde::Serialize>(val: &T) -> Result<(), Undone> {
     println!(
         "{}",
         serde_json::to_string_pretty(val).map_err(|e| e.to_string())?
@@ -1985,7 +2402,7 @@ fn print_json<T: serde::Serialize>(val: &T) -> Result<(), String> {
     Ok(())
 }
 
-fn print_ok<T: serde::Serialize>(json: bool, val: &T, human: &str) -> Result<(), String> {
+fn print_ok<T: serde::Serialize>(json: bool, val: &T, human: &str) -> Result<(), Undone> {
     if json {
         print_json(val)
     } else {
@@ -1997,15 +2414,66 @@ fn print_ok<T: serde::Serialize>(json: bool, val: &T, human: &str) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fileshare_core::{
-        engine::FileSummary, store::Status, transport::LinkInfo, wire::Role, Identity,
-    };
+    use fileshare_core::{engine::FileCounts, transport::LinkInfo, Identity};
+
+    #[test]
+    fn a_group_is_the_only_one_with_its_name() {
+        let group = |to: &str, name: &str| Group {
+            to: format!("group://{to}"),
+            name: name.into(),
+            owner: None,
+            asks: false,
+            people: Vec::new(),
+        };
+        let all = [
+            group("a", "Family"),
+            group("b", "Family"),
+            group("c", "Trip"),
+        ];
+        let the = |called| the_group(&all, called).map(|g| g.to.as_str());
+        assert_eq!(the("Trip"), Ok("group://c"));
+        assert_eq!(the("group://b"), Ok("group://b"));
+        let why = the("Family").unwrap_err();
+        assert!(why.contains("group://a, group://b"), "{why}");
+        assert!(the("Work").is_err());
+    }
+
+    #[test]
+    fn who_was_not_sent_anything_is_named() {
+        let sent = |name: &str, error: Option<&str>| Sent {
+            to: "someone".into(),
+            name: Some(name.into()),
+            id: None,
+            error: error.map(Into::into),
+        };
+        let all = [
+            sent("Ann", None),
+            sent("Bob", Some("Away.")),
+            sent("Eve", Some("Too large.")),
+            sent("Zoe", Some("Away.")),
+        ];
+        assert_eq!(Sent::missed(&all[..1]), None);
+        let said = "Not sent to Bob and Zoe: Away. Not sent to Eve: Too large.";
+        assert_eq!(Sent::missed(&all).as_deref(), Some(said));
+    }
 
     #[test]
     fn offer_formatter_shows_all_security_and_path_details() {
         let sender = Identity::generate().peer_id();
         let me = Identity::generate().peer_id();
         let t = TransferSummary {
+            unheard: false,
+            refused: None,
+            version: None,
+            stranger: false,
+            shared: None,
+            as_of: 0,
+            waits: Vec::new(),
+            counts: FileCounts {
+                files: 2,
+                ..FileCounts::default()
+            },
+            listing: None,
             id: TransferId([0xAB; 16]),
             role: Role::Receiver,
             peer: sender,
@@ -2014,35 +2482,30 @@ mod tests {
             peer_verified: false,
             sas: PeerId::sas(&sender, &me),
             status: Status::AwaitingDecision,
-            paused_local: false,
-            paused_remote: false,
-            remote_pause: None,
             message: Some("Vacation photos".into()),
             files: vec![
                 FileSummary {
                     index: 0,
                     path: "photos/a.jpg".into(),
                     size: 2048,
-                    root: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
-                    mime: None,
-                    accepted: true,
+                    mtime: None,
                     bytes_done: 0,
                     destination: Some(PathBuf::from("/tmp/dl/photos/a.jpg")),
                     complete: false,
                     failed: None,
+                    waits: None,
                     priority: Default::default(),
                 },
                 FileSummary {
                     index: 1,
                     path: "photos/b.jpg".into(),
                     size: 4096,
-                    root: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".into(),
-                    mime: None,
-                    accepted: true,
+                    mtime: None,
                     bytes_done: 0,
                     destination: Some(PathBuf::from("/tmp/dl/photos/b.jpg")),
                     complete: false,
                     failed: None,
+                    waits: None,
                     priority: Default::default(),
                 },
             ],
@@ -2056,26 +2519,20 @@ mod tests {
                 via: None,
             }],
             created_at: 1,
-            paused_reason: None,
-            waiting_for_unmetered: false,
             allow_metered: false,
             rate_limit: None,
-            checking: false,
-            checking_progress: None,
-            preparing: None,
         };
 
-        let rendered = format_full_offer(&t, Some(&[1]), Some(Path::new("/tmp/custom")));
+        let only = Ranges::from(1..2);
+        let rendered = format_full_offer(&t, Some(&only), Some(Path::new("/tmp/custom")));
         assert!(rendered.contains("Alice"));
         assert!(rendered.contains(&sender.fingerprint()));
         assert!(rendered.contains(&PeerId::sas(&sender, &me)));
         assert!(rendered.contains("UNVERIFIED"));
         assert!(rendered.contains("Vacation photos"));
-        assert!(rendered.contains("0123456789abcdef"));
-        assert!(rendered.contains("fedcba9876543210"));
         let custom = Path::new("/tmp/custom").join("photos").join("b.jpg");
         assert!(rendered.contains(&custom.display().to_string()));
-        assert!(rendered.contains("Selected: 1 files"));
+        assert!(rendered.contains("Selected: 1 files (4.00 KiB"));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import CopyButton from './CopyButton.svelte';
   import Sheet from './Sheet.svelte';
+  import { whileOpen } from '../lib/page';
   import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import QrScanner from './QrScanner.svelte';
@@ -15,6 +17,9 @@
   export let onAdded: () => Promise<void>;
   export let onNotify: (tone: 'info' | 'success' | 'error', message: string) => void;
   export let onClose: () => void;
+  const close = whileOpen(() => onClose());
+  /** Make a group of those the user knows. */
+  export let onGroup: (() => void) | null = null;
   /** The page to open on. */
   export let start: 'menu' | 'mycode' | 'enter' | 'nearby' = 'menu';
 
@@ -38,20 +43,28 @@
     nearbyTimer = null;
   }
 
-  // Scanned a QR code: pair by its code, or add the contact card.
-  async function onScanned(s: Scanned) {
+  // Someone is being added: they can see this device, until this is closed.
+  onMount(() => {
+    const show = () => void api.discoverable(60).catch(() => {});
+    show();
+    const timer = setInterval(show, 30_000);
+    return () => {
+      clearInterval(timer);
+      void api.discoverable(0).catch(() => {});
+    };
+  });
+
+  // Entered or scanned: pair by the code, or add the contact card.
+  async function add(from: string | Scanned) {
     busy = true;
     try {
-      // A link with address hints pairs through them; a bare code through
-      // the rendezvous server.
-      if (s.kind === 'code' && !s.uri) await api.pairCode(s.code);
-      else await api.importQr(s.uri!);
+      await api.addBy(from);
       onNotify('success', 'Contact added.');
       await onAdded();
-      onClose();
+      close();
     } catch (err) {
       onNotify('error', `Could not add: ${String(err)}`);
-      view = 'menu';
+      if (view === 'scan') view = 'menu';
     } finally {
       busy = false;
     }
@@ -84,7 +97,7 @@
       code = null;
       onNotify('success', 'Contact added.');
       await onAdded();
-      onClose();
+      close();
     } else if (ev.type === 'code_burned' && ev.nameplate === nameplateOf(code)) {
       code = null;
       codeErr = 'Too many wrong tries: this code no longer works. Make a new one.';
@@ -100,20 +113,7 @@
   let busy = false;
   async function submitEntry(e: SubmitEvent) {
     e.preventDefault();
-    const raw = entry.trim();
-    if (!raw) return;
-    busy = true;
-    try {
-      if (raw.startsWith('fileshare://')) await api.importQr(raw);
-      else await api.pairCode(raw);
-      onNotify('success', 'Contact added.');
-      await onAdded();
-      onClose();
-    } catch (err) {
-      onNotify('error', `Could not add: ${String(err)}`);
-    } finally {
-      busy = false;
-    }
+    if (entry.trim()) await add(entry);
   }
 
   onDestroy(() => {
@@ -179,12 +179,25 @@
           <span class="cell-sub">
             {others.length > 0
               ? `${others.length} on this network`
-              : 'Devices with FileShare on this network'}
+              : 'Open this page on both devices'}
           </span>
         </span>
         <Icon name="chevron" size={18} />
       </button>
     </div>
+
+    {#if onGroup}
+      <div class="group nearby-entry">
+        <button type="button" class="cell" onclick={onGroup}>
+          <Icon name="people" />
+          <span class="cell-main">
+            <span class="cell-title">Make a group</span>
+            <span class="cell-sub">Send to several at once, who pass it on to each other</span>
+          </span>
+          <Icon name="chevron" size={18} />
+        </button>
+      </div>
+    {/if}
   {:else if view === 'mycode'}
     {#if code}
       <p class="lead">On their device, ask them to tap <b>+</b>, then <b>Enter their code</b>, and type:</p>
@@ -192,7 +205,7 @@
       {#if code.qr_svg}<div class="qr">{@html code.qr_svg}</div>{/if}
       <p class="hint">Works once, for 10 minutes. Keep this open until they're added.</p>
       <div class="row">
-        <button type="button" class="btn" onclick={() => navigator.clipboard?.writeText(code!.code)}>Copy</button>
+        <CopyButton text={code.code} label="Copy" />
         <button type="button" class="btn" onclick={showCode}>New code</button>
       </div>
     {:else if codeErr}
@@ -207,11 +220,11 @@
     {#if busy}
       <p class="hint">Adding…</p>
     {:else}
-      <QrScanner onResult={onScanned} />
+      <QrScanner onResult={add} />
     {/if}
   {:else if view === 'nearby'}
     {#if others.length === 0}
-      <p class="hint">Looking for devices with FileShare open on this network…</p>
+      <p class="hint">Looking… Open this page on their device, too: others only see it while someone is being added there.</p>
     {:else}
       <div class="group">
         {#each others as r (r.peer)}

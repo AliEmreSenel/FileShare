@@ -5,18 +5,25 @@
 //! every transport, so new ones (QUIC, WebRTC, relays, Bluetooth ...)
 //! plug in by implementing [`Transport`] and registering it on the node.
 
-use crate::{interface::Interface, Error, Result};
+use crate::{
+    interface::{network, Interface},
+    Error, PeerId, Result,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
-    time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::mpsc,
+    task::AbortHandle,
+};
 
 /// A transport address: `scheme://rest`, e.g. `quic://1.2.3.4:4433`,
 /// `tcp://[::1]:7000`, `relay+wss://relay.example/r/<peer>`, `mem://alice`.
@@ -69,6 +76,10 @@ impl Address {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+    /// The IP address in it, if it's one.
+    pub fn ip(&self) -> Option<IpAddr> {
+        self.rest().parse().ok().map(|at: SocketAddr| at.ip())
+    }
 }
 
 impl fmt::Display for Address {
@@ -117,6 +128,53 @@ impl fmt::Debug for Link {
 /// Recomputes a listener's addresses (e.g. after the network changed).
 pub type AddressSource = std::sync::Arc<dyn Fn() -> Vec<Address> + Send + Sync>;
 
+/// Connections that are open before it's known whose they are. Anyone can start
+/// any number, and each takes a file handle: if there are more than this, the
+/// oldest ends of the address that has most of them. Usually it takes a moment.
+pub struct Begun {
+    all: VecDeque<(Option<IpAddr>, AbortHandle)>,
+    most: usize,
+}
+
+impl Default for Begun {
+    fn default() -> Self {
+        Self::of(Self::MOST)
+    }
+}
+
+impl Begun {
+    pub const MOST: usize = if cfg!(test) { 4 } else { 64 };
+
+    /// Where many come at once, there's room for `most` of them.
+    pub fn of(most: usize) -> Self {
+        let (all, most) = (VecDeque::new(), most.max(Self::MOST));
+        Self { all, most }
+    }
+
+    /// One more, from there, which `task` takes care of until it's known.
+    pub fn add(&mut self, from: Option<IpAddr>, task: AbortHandle) {
+        self.all.retain(|(_, task)| !task.is_finished());
+        self.all.push_back((from.map(network), task));
+        if self.all.len() <= self.most {
+            return;
+        }
+        let mut of = HashMap::new();
+        for (who, _) in &self.all {
+            *of.entry(*who).or_insert(0) += 1;
+        }
+        let most = of.values().max();
+        let oldest = self.all.iter().position(|(who, _)| of.get(who) == most);
+        if let Some((_, task)) = oldest.and_then(|at| self.all.remove(at)) {
+            task.abort();
+        }
+    }
+
+    /// Whether a datagram's sender should first show that it's really there.
+    pub fn is_busy(&self) -> bool {
+        self.all.len() >= self.most / 2
+    }
+}
+
 #[async_trait]
 pub trait Listener: Send {
     async fn accept(&mut self) -> Result<Link>;
@@ -157,6 +215,101 @@ pub const LAST_RESORT: i32 = -1000;
 /// Transport name and address scheme of Bluetooth LE links.
 pub const BLE: &str = "ble";
 
+/// What a transport says to the same one of another device over a connection
+/// they have, to agree on a better one. It needs nobody else for that.
+pub struct Signals {
+    say: Box<Say>,
+    knows: Box<Knows>,
+    heard: Mutex<Vec<Listens>>,
+}
+
+/// So many bytes of what one device says may wait. Who says more has to say it
+/// again, and takes no room from others.
+const SAID: usize = 1024 * 1024;
+
+/// By whom, and how much that is.
+type Said = (PeerId, serde_json::Value, usize);
+
+/// Someone who listens, and how much waits for them, by who said it.
+struct Listens {
+    to: mpsc::UnboundedSender<Said>,
+    waits: Arc<Mutex<HashMap<PeerId, usize>>>,
+}
+
+/// What others say.
+pub struct Heard {
+    all: mpsc::UnboundedReceiver<Said>,
+    waits: Arc<Mutex<HashMap<PeerId, usize>>>,
+}
+
+impl Heard {
+    pub async fn recv(&mut self) -> Option<(PeerId, serde_json::Value)> {
+        let (from, what, size) = self.all.recv().await?;
+        let mut waits = self.waits.lock().unwrap();
+        if waits.get(&from) == Some(&size) {
+            waits.remove(&from);
+        } else if let Some(all) = waits.get_mut(&from) {
+            *all -= size;
+        }
+        Some((from, what))
+    }
+}
+
+type Say = dyn Fn(PeerId, serde_json::Value) -> Result<()> + Send + Sync;
+type Knows = dyn Fn(&PeerId) -> bool + Send + Sync;
+
+impl Signals {
+    pub fn new(
+        say: impl Fn(PeerId, serde_json::Value) -> Result<()> + Send + Sync + 'static,
+        knows: impl Fn(&PeerId) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            say: Box::new(say),
+            knows: Box::new(knows),
+            heard: Mutex::default(),
+        }
+    }
+
+    /// Whether the user has dealt with this device. There can be any number of
+    /// others, and they may all be the same one.
+    pub fn knows(&self, peer: &PeerId) -> bool {
+        (self.knows)(peer)
+    }
+
+    /// Fails if there's no connection to `to`, or it doesn't know of these.
+    pub fn say(&self, to: PeerId, what: serde_json::Value) -> Result<()> {
+        (self.say)(to, what)
+    }
+
+    /// Everything that's said to us, by devices that are who they say. `null`:
+    /// from now on they can be told something.
+    pub fn listen(&self) -> Heard {
+        let ((to, all), waits) = (mpsc::unbounded_channel(), Arc::<Mutex<_>>::default());
+        let listens = Listens {
+            to,
+            waits: waits.clone(),
+        };
+        self.heard.lock().unwrap().push(listens);
+        Heard { all, waits }
+    }
+
+    /// Tell everyone who listens what `from` said, in so many bytes.
+    pub fn heard(&self, from: PeerId, what: serde_json::Value, size: usize) {
+        // It takes some room by itself.
+        let size = size + 256;
+        let mut heard = self.heard.lock().unwrap();
+        heard.retain(|l| !l.to.is_closed());
+        for Listens { to, waits } in heard.iter() {
+            let mut waits = waits.lock().unwrap();
+            let all = waits.get(&from).map_or(0, |all| *all) + size;
+            if all <= SAID {
+                waits.insert(from, all);
+                let _ = to.send((from, what.clone(), size));
+            }
+        }
+    }
+}
+
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
     /// Stable identifier, e.g. "quic", "tcp", "relay-ws".
@@ -169,6 +322,13 @@ pub trait Transport: Send + Sync + 'static {
         let why = format!("{} can't choose an interface", self.name());
         Err(Error::Unsupported(why))
     }
+    /// For transports that two devices have to agree on: with these they can
+    /// once they're connected in some other way.
+    fn agree_over(&self, _signals: Arc<Signals>) {}
+    /// The address of a device for which that is all it takes.
+    fn address_over_signals(&self, _peer: &PeerId) -> Option<Address> {
+        None
+    }
     /// Start accepting inbound links. Transports that cannot listen (pure
     /// clients) return `Unsupported`.
     async fn listen(&self) -> Result<Box<dyn Listener>> {
@@ -180,51 +340,56 @@ pub trait Transport: Send + Sync + 'static {
     fn address_priority(&self, _addr: &Address) -> i32 {
         0
     }
-    /// Record dial success/failure and measured latency for `addr`.
-    fn note_dial_outcome(&self, _addr: &Address, _ok: bool, _rtt: Option<Duration>) {}
+    /// This device may be on another network now: make sure that what it keeps
+    /// open is still there.
+    fn network_changed(&self) {}
 }
 
-/// Registry dispatching dials by address scheme.
+/// All transports. An address is for those that know its scheme.
 #[derive(Default, Clone)]
 pub struct TransportSet {
-    by_scheme: HashMap<String, Arc<dyn Transport>>,
     all: Vec<Arc<dyn Transport>>,
 }
 
 impl TransportSet {
     pub fn add(&mut self, t: Arc<dyn Transport>) {
-        for s in t.schemes() {
-            self.by_scheme.insert(s.to_string(), t.clone());
-        }
         self.all.push(t);
     }
-    pub fn get(&self, scheme: &str) -> Option<&Arc<dyn Transport>> {
-        self.by_scheme.get(scheme)
+    pub fn knows(&self, addr: &Address) -> bool {
+        self.of(addr).next().is_some()
+    }
+    /// Those for an address, the latest first.
+    fn of<'a>(&'a self, addr: &'a Address) -> impl Iterator<Item = &'a Arc<dyn Transport>> {
+        let for_it = |t: &&Arc<dyn Transport>| t.schemes().contains(&addr.scheme());
+        self.all.iter().rev().filter(for_it)
     }
     pub fn all(&self) -> &[Arc<dyn Transport>] {
         &self.all
     }
     /// Dial `addr`, over interface `from` if there is one.
     pub async fn dial(&self, addr: &Address, from: Option<&Interface>) -> Result<Link> {
-        let t = self
-            .get(addr.scheme())
-            .ok_or_else(|| Error::Unsupported(format!("no transport for {}", addr.scheme())))?;
-        let Some(from) = from else {
-            return t.dial(addr).await;
-        };
-        let mut link = t.dial_from(addr, from).await?;
-        link.info.via = Some(from.name.clone());
-        Ok(link)
+        let mut result = Err(Error::Unsupported(format!(
+            "no transport for {}",
+            addr.scheme()
+        )));
+        for t in self.of(addr) {
+            result = match from {
+                None => t.dial(addr).await,
+                Some(from) => t.dial_from(addr, from).await.map(|mut link| {
+                    link.info.via = Some(from.name.clone());
+                    link
+                }),
+            };
+            // One may be for another server.
+            if !matches!(result, Err(Error::Unsupported(_))) {
+                break;
+            }
+        }
+        result
     }
     pub fn address_priority(&self, addr: &Address) -> i32 {
-        self.get(addr.scheme())
-            .map(|t| t.address_priority(addr))
-            .unwrap_or(i32::MIN / 2)
-    }
-    pub fn note_dial_outcome(&self, addr: &Address, ok: bool, rtt: Option<Duration>) {
-        if let Some(t) = self.get(addr.scheme()) {
-            t.note_dial_outcome(addr, ok, rtt);
-        }
+        let all = self.of(addr).map(|t| t.address_priority(addr));
+        all.max().unwrap_or(i32::MIN / 2)
     }
 }
 
@@ -236,11 +401,58 @@ impl TransportSet {
 pub mod tcp {
     use super::*;
     use crate::interface::{connect, name_of};
+    use socket2::{Domain, Socket, Type};
+    use std::{
+        io,
+        net::{Ipv6Addr, SocketAddr},
+        path::PathBuf,
+    };
     use tokio::net::{TcpListener, TcpStream};
 
     /// Plain TCP. Encryption is provided by the secure suite above it.
     pub struct TcpTransport {
-        pub bind: std::net::SocketAddr,
+        /// Where to listen: all addresses there are if it's `0.0.0.0`, also
+        /// those of IPv6.
+        pub bind: SocketAddr,
+        /// If any port will do: a file with the one it was the last time. Who
+        /// has saved it may have no other way to learn of a new one.
+        pub port_in: Option<PathBuf>,
+    }
+
+    impl TcpTransport {
+        fn bind(&self) -> io::Result<TcpListener> {
+            let last = self.port_in.as_ref().filter(|_| self.bind.port() == 0);
+            let port = last.and_then(|at| std::fs::read_to_string(at).ok()?.parse().ok());
+            let port = port.unwrap_or(self.bind.port());
+            let listener = listen_at(SocketAddr::new(self.bind.ip(), port));
+            let listener = listener.or_else(|_| listen_at(self.bind))?;
+            if let Some(at) = last {
+                let _ = std::fs::write(at, listener.local_addr()?.port().to_string());
+            }
+            Ok(listener)
+        }
+    }
+
+    fn listen_at(at: SocketAddr) -> io::Result<TcpListener> {
+        let all = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), at.port());
+        let any = at.ip().is_unspecified();
+        // Some have no IPv6.
+        let both = any.then(|| listener(all).ok()).flatten();
+        both.map_or_else(|| listener(at), Ok)
+    }
+
+    fn listener(at: SocketAddr) -> io::Result<TcpListener> {
+        let socket = Socket::new(Domain::for_address(at), Type::STREAM, None)?;
+        if at.is_ipv6() {
+            socket.set_only_v6(!at.ip().is_unspecified())?;
+        }
+        // Elsewhere that would let others have it at the same time.
+        #[cfg(unix)]
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&at.into())?;
+        socket.listen(1024)?;
+        TcpListener::from_std(socket.into())
     }
 
     #[async_trait]
@@ -258,8 +470,7 @@ pub mod tcp {
             link(connect(addr.rest(), Some(from)).await?, addr.to_string())
         }
         async fn listen(&self) -> Result<Box<dyn Listener>> {
-            let l = TcpListener::bind(self.bind).await?;
-            Ok(Box::new(TcpL(l)))
+            Ok(Box::new(TcpL(self.bind()?)))
         }
     }
 
@@ -282,6 +493,7 @@ pub mod tcp {
     impl Listener for TcpL {
         async fn accept(&mut self) -> Result<Link> {
             let (s, peer) = self.0.accept().await?;
+            let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
             link(s, format!("tcp://{peer}"))
         }
         fn addresses(&self) -> Vec<Address> {
@@ -318,7 +530,8 @@ pub mod tcp {
     }
 
     /// Turn a wildcard bind address (`0.0.0.0:p`, `[::]:p`) into one
-    /// dialable address per local interface. Loopback goes last.
+    /// dialable address per local interface. None is of any use to others if
+    /// there's no network.
     pub fn expand_unspecified(local: std::net::SocketAddr) -> Vec<std::net::SocketAddr> {
         if !local.ip().is_unspecified() {
             return vec![local];
@@ -328,6 +541,7 @@ pub mod tcp {
             .unwrap_or_default()
             .into_iter()
             .map(|i| i.ip())
+            .filter(|ip| !ip.is_loopback())
             .filter(|ip| match ip {
                 // A `[::]` socket is usually dual-stack, so it can take v4 too.
                 std::net::IpAddr::V4(_) => true,
@@ -335,15 +549,53 @@ pub mod tcp {
             })
             .map(|ip| std::net::SocketAddr::new(ip, local.port()))
             .collect();
-        out.sort_by_key(|a| a.ip().is_loopback());
         out.dedup();
-        if out.is_empty() {
-            out.push(std::net::SocketAddr::new(
-                std::net::Ipv4Addr::LOCALHOST.into(),
-                local.port(),
-            ));
-        }
         out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::net::{Ipv4Addr, TcpStream};
+
+        fn at(port_in: Option<PathBuf>) -> TcpTransport {
+            let bind = (Ipv4Addr::UNSPECIFIED, 0).into();
+            TcpTransport { bind, port_in }
+        }
+
+        fn port(l: &TcpListener) -> u16 {
+            l.local_addr().unwrap().port()
+        }
+
+        #[tokio::test]
+        async fn it_listens_to_all_there_is() {
+            let port = port(&at(None).bind().unwrap());
+            let has_v6 = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok();
+            let mut l = TcpL(listen_at((Ipv4Addr::UNSPECIFIED, port).into()).unwrap());
+            let v4 = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            let link = l.accept().await.unwrap();
+            assert_eq!(
+                link.info.remote,
+                format!("tcp://{}", v4.local_addr().unwrap())
+            );
+            assert!(TcpStream::connect((Ipv6Addr::LOCALHOST, port)).is_ok() == has_v6);
+            let local = |a: &Address| a.rest().starts_with("127.") || a.rest().starts_with("[::1]");
+            assert!(!l.addresses().iter().any(local));
+        }
+
+        #[tokio::test]
+        async fn the_port_stays_unless_someone_has_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let it = at(Some(dir.path().join("port")));
+            let first = it.bind().unwrap();
+            let was = port(&first);
+            // As long as it's there nobody else gets it.
+            let second = it.bind().unwrap();
+            let is = port(&second);
+            assert_ne!(is, was);
+            drop((first, second));
+            assert_eq!(port(&it.bind().unwrap()), is);
+        }
     }
 }
 
@@ -386,6 +638,10 @@ impl MemNetwork {
     }
     pub fn set_faults(&self, f: Faults) {
         self.0.lock().unwrap().faults = f;
+    }
+    /// How many links were made since they were last broken.
+    pub fn links(&self) -> usize {
+        self.0.lock().unwrap().kill.len()
     }
     /// Make every existing link go silent without an error: writes vanish
     /// and nothing more arrives, like a cable pulled somewhere upstream.
@@ -609,6 +865,49 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ChaosIo<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who never stops talking is all that isn't heard.
+    #[tokio::test]
+    async fn everyone_is_heard() {
+        let signals = Signals::new(|_, _| Ok(()), |_| false);
+        let mut heard = signals.listen();
+        let [loud, quiet] = [1, 2].map(|n| PeerId([n; 32]));
+        for round in 0..3 {
+            (0..10_000).for_each(|n| signals.heard(loud, n.into(), 1000));
+            signals.heard(quiet, round.into(), 1);
+            let mut from = Vec::new();
+            while from.last() != Some(&quiet) {
+                from.push(heard.recv().await.unwrap().0);
+            }
+            assert_eq!(from.len(), SAID / 1256 + 1);
+        }
+        assert!(heard.waits.lock().unwrap().is_empty());
+    }
+
+    /// In whatever order they come: who loses a connection has as many as anyone.
+    #[tokio::test]
+    async fn nobody_takes_all_places() {
+        const COME: u32 = 8;
+        for case in 0..3usize.pow(COME) {
+            let (mut begun, mut all) = (Begun::default(), Vec::new());
+            for n in 0..COME {
+                let who = case / 3usize.pow(n) % 3;
+                let ip = IpAddr::from([192, 0, 2, who as u8]);
+                let task = tokio::spawn(std::future::pending::<()>());
+                begun.add(Some(ip), task.abort_handle());
+                all.push((who, task));
+                let had = [0, 1, 2].map(|who| all.iter().filter(|(w, _)| *w == who).count());
+                let before = all.len();
+                let left: Vec<_> = begun.all.iter().map(|(_, task)| task.id()).collect();
+                all.retain(|(who, task)| {
+                    let there = left.contains(&task.id());
+                    assert!(there || had.iter().all(|n| *n <= had[*who]), "{case}");
+                    there
+                });
+                assert!(all.len() <= Begun::MOST && (all.len() == before || before > Begun::MOST));
+            }
+        }
+    }
 
     /// An address another device sends is one we could have made ourselves:
     /// every one there is can be taken apart.

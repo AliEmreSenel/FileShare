@@ -13,7 +13,7 @@ use fileshare_core::store::write_atomic;
 use fileshare_ipc::module::{Need, BUFFER, DATA, FILESHARE, SYSTEM};
 use ring::aead::{self, LessSafeKey};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs, io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -26,7 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHa
 use wasmtime::{
     bail,
     component::{Component, HasSelf, Linker, Resource, ResourceTable, ResourceType},
-    Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder, UpdateDeadline,
+    Config, Engine, ResourceLimiter, Store, StoreContextMut, UpdateDeadline,
 };
 use wasmtime_wasi::{
     cli::{IsTerminal, StdoutStream},
@@ -80,6 +80,10 @@ pub fn prepare(package: &Path, kept: &Path, id: &str) -> wasmtime::Result<Compon
     let code = fs::read(package.join(PROGRAM))?;
     let version = blake3::hash(&code).to_hex();
     let at = kept.join(format!("{id}.{}.ready", &version[..16]));
+    // One that's switched off and on again may still be at it.
+    static EACH: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let one = EACH.lock().unwrap().entry(at.clone()).or_default().clone();
+    let _one = one.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: FileShare wrote it, in a folder no module has access to. One
     // made by another version of FileShare is refused.
     if let Ok(ready) = unsafe { Component::deserialize_file(engine(), &at) } {
@@ -87,8 +91,11 @@ pub fn prepare(package: &Path, kept: &Path, id: &str) -> wasmtime::Result<Compon
     }
     let ready = Component::new(engine(), &code)?;
     forget(kept, id);
-    // All of it or nothing, as it's run as it is.
-    write_atomic(&at, &ready.serialize()?)?;
+    // All of it or nothing, as it's run as it is. If there's no room for it, it
+    // takes as long the next time.
+    if let Err(e) = write_atomic(&at, &ready.serialize()?) {
+        tracing::warn!("{id} is made ready each time it starts: {e}");
+    }
     Ok(ready)
 }
 
@@ -162,7 +169,7 @@ async fn run(
         State {
             ctx,
             table: ResourceTable::new(),
-            limits: StoreLimitsBuilder::new().memory_size(MEMORY).build(),
+            limits: Limits(0),
             streams: HashMap::new(),
             root: None,
             desk,
@@ -248,10 +255,44 @@ fn networks() -> Arc<[(IpAddr, u8)]> {
     }
 }
 
+/// Counts all memory a module takes. None of it is given back before its end.
+struct Limits(usize);
+
+impl Limits {
+    fn take(&mut self, more: usize) -> bool {
+        let all = self.0.saturating_add(more);
+        if all <= MEMORY {
+            self.0 = all;
+        }
+        all <= MEMORY
+    }
+}
+
+impl ResourceLimiter for Limits {
+    fn memory_growing(
+        &mut self,
+        now: usize,
+        then: usize,
+        _: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(self.take(then.saturating_sub(now)))
+    }
+
+    fn table_growing(
+        &mut self,
+        now: usize,
+        then: usize,
+        _: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        // Each entry is a pointer and what comes with it.
+        Ok(self.take(then.saturating_sub(now).saturating_mul(16)))
+    }
+}
+
 pub struct State {
     ctx: WasiCtx,
     pub table: ResourceTable,
-    limits: StoreLimits,
+    limits: Limits,
     /// Sockets that are connected to FileShare, by their handle, and what
     /// the module writes to them.
     streams: HashMap<u32, Option<ToFileShare>>,
@@ -588,6 +629,22 @@ impl AsyncWrite for Lines {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As when a module is switched off and on again while it's got ready.
+    #[test]
+    fn the_same_can_be_prepared_twice_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        // The smallest there is: a component with nothing in it.
+        fs::write(dir.path().join(PROGRAM), b"\0asm\x0d\0\x01\0").unwrap();
+        for _ in 0..20 {
+            forget(dir.path(), "x");
+            std::thread::scope(|s| {
+                let one = || prepare(dir.path(), dir.path(), "x").map(|_| ());
+                let all = [0; 4].map(|_| s.spawn(one));
+                all.into_iter().for_each(|t| t.join().unwrap().unwrap());
+            });
+        }
+    }
 
     /// Ideally the internet alone leads to nothing at home: not to this device,
     /// and to none next to it, whatever addresses they have.

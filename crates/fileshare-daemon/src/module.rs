@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use fileshare_core::{
     discovery::{Discovery, DiscoverySet},
     engine::{change::Changers, Node, NodeBuilder},
+    hidden::Circle,
     transport::{Address, Transport},
     Identity, Result,
 };
@@ -40,9 +41,13 @@ pub trait Module: Send + Sync {
     /// What it is, as added modules say in their `module.json`
     /// ([`Manifest::built_in`]).
     fn about(&self) -> Manifest;
-    /// Whether the configuration has it on.
-    fn on(&self, _: &DaemonConfig) -> bool {
-        true
+    /// Its switch in the configuration, if it has one.
+    fn setting(&self) -> Option<&'static str> {
+        None
+    }
+    /// Whether something in the configuration needs it.
+    fn on(&self, cfg: &DaemonConfig) -> bool {
+        self.setting().is_none_or(|key| cfg.is_on(key))
     }
     /// It notices being turned on and off, so it's registered either way.
     /// Others are only if they're on when the daemon starts.
@@ -99,6 +104,8 @@ pub struct Setup {
     /// What changes files that are sent and received. More can be added, and
     /// removed, at any time.
     pub changers: Arc<Changers>,
+    /// Whom this device recognises nearby, and whether strangers may see it.
+    pub circle: Arc<Circle>,
     transports: Vec<Arc<dyn Transport>>,
     discoveries: Vec<Arc<dyn Discovery>>,
     addresses: Vec<Address>,
@@ -117,6 +124,8 @@ impl Setup {
         state_dir: PathBuf,
         shut: watch::Receiver<bool>,
     ) -> Self {
+        let circle = Circle::default();
+        circle.set_open(config.read().unwrap().discovery.discoverable);
         Self {
             config,
             config_path,
@@ -126,6 +135,7 @@ impl Setup {
             backend: BackendSlot::default(),
             shut,
             changers: Arc::default(),
+            circle: Arc::new(circle),
             transports: Vec::new(),
             discoveries: Vec::new(),
             addresses: Vec::new(),
@@ -229,7 +239,11 @@ impl Setup {
         for a in self.addresses.drain(..) {
             builder = builder.advertise(a);
         }
-        let node = builder.changers(self.changers.clone()).start().await?;
+        let node = builder
+            .changers(self.changers.clone())
+            .circle(self.circle.clone())
+            .start()
+            .await?;
         let _ = self.node.set(node.clone());
         let tasks = self.runners.drain(..);
         let tasks = tasks

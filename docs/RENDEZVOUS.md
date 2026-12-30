@@ -8,12 +8,11 @@ endpoint, `GET /v2/ws`. Browsers and native clients speak the same protocol.
 * Binary values inside JSON are standard base64 with padding.
 
 The server is untrusted. It authenticates clients by device key only to
-stop impersonation of mailboxes and signalling. It never sees transfer
+stop impersonation in signalling. It never sees transfer
 plaintext, because everything relayed is a Noise session end to end.
 
 What a client asks is done in one piece, with everything others are told about
-it. A client gets every answer, or its connection ends. `formal/README.md`
-says what of this page is proven.
+it. A client gets every answer, or its connection ends.
 
 ## Authentication
 
@@ -22,7 +21,7 @@ S→C {"t":"challenge","nonce":"<b64 32>","server":"<server peer id>","limits":{
 C→S {"t":"auth","peer":"<peer id>","sig":"<b64 sig>",
      "passes":["fsrp1.…"]}                       // optional, see "Relay access"
 S→C {"t":"welcome","observed":"<ip:port as seen by server>",
-     "turn":[{"urls":["turn:host:3479"],"username":"<expiry>:<peer id>","password":"<b64>","expires":<unix>}]}
+     "turn":[{"urls":["turn:host:3479"],"username":"<expiry>:<peer id>","password":"<b64>","expires":<unix>,"lasts":<seconds>}]}
 ```
 
 The signature says which server is meant. Clients use servers of strangers too
@@ -43,9 +42,11 @@ be there in the client's place. It's over
 peer may relay (see "TURN logins").
 
 On error the server sends `{"t":"error","code":"...","message":"..."}` and
-may close the connection. Before the challenge, a server over its session
-caps answers `too_many_connections` and closes. Sessions are counted from the
-first byte, in total and per client IP (IPv6 per /64).
+may close the connection. A server over its session caps answers a login with
+`too_many_connections` and closes. Sessions count from the login, in total and
+per client IP (IPv6 per /64). Before that a connection has one of a few places,
+an eighth of the total but at least 64, for as long as `auth_timeout` allows. If
+all are taken, the oldest from the address with the most of them is closed.
 
 A client that knows the server's key (a peer relay, whose address names it)
 must compare it with `server` in the challenge and refuse a mismatch. A peer id may have several concurrent connections
@@ -71,8 +72,9 @@ A client that lost its connection claims its code again
 (`{"t":"claim_nameplate","id":8,"nameplate":"482913"}`), and gets it even if the
 server still has the old connection. Nobody else does.
 
-One client address (IPv6 per /64) can have at most a quarter of the records a
-server has room for.
+What a device says last about itself counts, for `record_ttl_secs` from then on:
+its clock may be wrong. One client address (IPv6 per /64) can have at most a
+quarter of the records a server has room for.
 
 ## Signalling (hole punching, WebRTC SDP and candidates)
 
@@ -90,34 +92,23 @@ C→S (target)    {"t":"relay_accept","chan":<its chan>}   or {"t":"relay_close"
 S→C (to opener) {"t":"relay_ready","chan":<opener chan>}
 binary frames: u32be chan | bytes   (both directions, server maps channel ids)
 C↔S {"t":"relay_close","chan":...}
+S→C {"t":"relay_close","chan":...,"code":"<why>","message":"..."}
 ```
 
 The server applies per-peer bandwidth and concurrency limits (`limits` in the
 challenge), plus optional server-wide caps on relay bandwidth and channels.
-A refused `relay_open` gets `relay_close` followed by an error: `relay_limit`,
-`relay_forbidden`, `relay_quota`, `peer_offline` or `relay_disabled`. When a
-channel closes, the other end first gets all that was sent on its way. A relay channel is a plain byte stream, and the FileShare
+Only the channels a device opens count against its own limit, at most four of
+them to the same device. If a device has as many from others as it may, someone
+new still gets one, in place of the oldest of the address that has most of them.
+If the server itself refuses or closes a channel, it says why: `relay_limit`,
+`relay_forbidden`, `relay_quota`, `peer_offline` or `relay_disabled` (older
+servers send that in an error next to it). When a channel closes, the other end
+first gets all that was sent on its way. A relay channel is a plain byte stream, and the FileShare
 preamble and Noise run inside it. Relayed links are reported to the user as
 `relayed: true`.
 
 The transport address of a peer reachable through a server is
 `relay+wss://<host>[:port]/<peer id>`, `relay+quic://<host>[:port]/<peer id>` (UDP QUIC relay, default port 4433), or `relay+ws://` for local testing.
-
-## Mailbox (tiny offline deliveries, opt-in)
-
-```
-C→S {"t":"mailbox_put","id":1,"to":"<peer>","blob":"<b64 ≤ limits.mailbox_max_bytes>","ttl":<secs>}
-S→C {"t":"ok","id":1}
-C→S {"t":"mailbox_list","id":2}
-S→C {"t":"mailbox","id":2,"items":[{"mid":"..","from":"<peer>","size":123,"expires":...}]}
-C→S {"t":"mailbox_get","id":3,"mid":".."}  →  {"t":"mailbox_item","id":3,"mid":"..","from":"..","blob":"<b64>"}
-C→S {"t":"mailbox_delete","id":4,"mid":".."}
-```
-
-Blobs are sealed to the recipient by the client. The server can't read them,
-and it enforces both size and count limits. One client address (IPv6 per /64)
-can fill at most half of a mailbox, and a quarter of the storage for all. The
-server operator can disable the mailbox, and clients must opt in to it.
 
 ## Relay access and quotas
 
@@ -169,15 +160,16 @@ and on request:
 
 ```
 C→S {"t":"turn_credentials","id":8}
-S→C {"t":"turn_credentials","id":8,"turn":[{"urls":[...],"username":"...","password":"...","expires":...}]}
+S→C {"t":"turn_credentials","id":8,"turn":[{"urls":[...],"username":"...","password":"...","expires":...,"lasts":...}]}
 ```
 
 This is the TURN REST scheme: `username = "<expiry>:<peer id>"` and
 `password = base64(HMAC-SHA1(secret, username))`, so the TURN relay checks a
 login with the secret alone and refuses it after `expiry`. Logins follow the
 relay policy: under `access = "pass"` or `"allowlist"`, peers that may not
-open relay channels get none. Clients renew a login when it has less than ten
-minutes left, and ask only servers that gave one at authentication (older
+open relay channels get none. `lasts` says how many seconds a login is good for
+from then on, for those with another clock. Clients renew a login after half of
+that time, and ask only servers that gave one at authentication (older
 servers do not know the request). Native ICE (QUIC over TURN/UDP) and WebRTC,
 including browsers, use the logins as their last-resort path.
 
@@ -225,8 +217,7 @@ first).
 
 ```json
 {"max_signal_bytes":16384,"relay_bytes_per_sec":5242880,"relay_max_channels":8,
- "mailbox_max_bytes":1048576,"mailbox_max_items":32,"nameplate_ttl_secs":600,
- "record_ttl_secs":3600,"stun":["stun:host:3478"],"turn":[],
+ "nameplate_ttl_secs":600,"record_ttl_secs":3600,"stun":["stun:host:3478"],"turn":[],
  "relay_access":"open","pass_issuers":[]}
 ```
 

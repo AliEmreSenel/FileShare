@@ -47,8 +47,14 @@ fn init_logging(
 
     let stderr_layer = fmt::layer().with_writer(std::io::stderr).with_target(false);
 
-    if std::fs::create_dir_all(log_dir).is_ok() {
-        let appender = tracing_appender::rolling::daily(log_dir, "fileshared.log");
+    let appender = || {
+        tracing_appender::rolling::Builder::new()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix("fileshared.log")
+            .max_log_files(14)
+            .build(log_dir)
+    };
+    if let (Ok(()), Ok(appender)) = (std::fs::create_dir_all(log_dir), appender()) {
         let (non_blocking, guard) = tracing_appender::non_blocking(appender);
         let file_layer = fmt::layer().with_ansi(false).with_writer(non_blocking);
         tracing_subscriber::registry()
@@ -80,7 +86,7 @@ pub async fn cli_main(extra: Vec<Arc<dyn Module>>) {
         .clone()
         .unwrap_or_else(|| state_dir.join("logs"));
 
-    let _log_guard = init_logging(&log_dir, &pre_cfg.logging.level);
+    let log_guard = init_logging(&log_dir, &pre_cfg.logging.level);
 
     let opts = DaemonOptions {
         config_path,
@@ -89,14 +95,21 @@ pub async fn cli_main(extra: Vec<Arc<dyn Module>>) {
         keychain: args.state_dir.is_none(),
         bundled_modules: None,
         state_dir: args.state_dir,
-        download_dir: args.download_dir,
+        // It's saved in transfers, which go on from wherever that's started.
+        download_dir: args
+            .download_dir
+            .map(|dir| std::path::absolute(&dir).unwrap_or(dir)),
         socket: args.socket,
         tcp_bind: args.listen,
         display_name: args.name,
     };
 
-    if let Err(e) = run_daemon_with(opts, extra).await {
+    let ended = run_daemon_with(opts, extra).await;
+    if let Err(e) = &ended {
         tracing::error!("fileshared exited with error: {e}");
-        std::process::exit(1);
     }
+    drop(log_guard);
+    // Everything is saved. Returning would still wait for whoever reads a
+    // large file, or a network drive that doesn't answer.
+    std::process::exit(ended.is_err().into());
 }

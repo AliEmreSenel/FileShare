@@ -199,44 +199,33 @@ fn put_sequence(out: &mut Vec<u8>, id: u8, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+/// The first header: its id, its value, and what's behind it.
+fn first_header(b: &[u8]) -> Result<Option<(u8, &[u8], &[u8])>> {
+    let Some(&id) = b.first() else {
+        return Ok(None);
+    };
+    let short = || ObexError::Malformed("short header");
+    let (from, to) = match id & 0xC0 {
+        0x00 | 0x40 => {
+            let len = b.get(1..3).ok_or_else(short)?;
+            (3, usize::from(u16::from_be_bytes([len[0], len[1]])))
+        }
+        0x80 => (1, 2),
+        _ => (1, 5),
+    };
+    let value = b.get(from..to).ok_or_else(short)?;
+    Ok(Some((id, value, &b[to..])))
+}
+
 fn parse_headers(mut b: &[u8]) -> Result<Vec<Header>> {
     let mut out = Vec::new();
-    while let Some(&id) = b.first() {
-        let (value, rest): (&[u8], &[u8]) = match id & 0xC0 {
-            0x00 | 0x40 => {
-                if b.len() < 3 {
-                    return Err(ObexError::Malformed("short header"));
-                }
-                let len = u16::from_be_bytes([b[1], b[2]]) as usize;
-                if len < 3 || len > b.len() {
-                    return Err(ObexError::Malformed("header length"));
-                }
-                (&b[3..len], &b[len..])
-            }
-            0x80 => {
-                if b.len() < 2 {
-                    return Err(ObexError::Malformed("short header"));
-                }
-                (&b[1..2], &b[2..])
-            }
-            _ => {
-                if b.len() < 5 {
-                    return Err(ObexError::Malformed("short header"));
-                }
-                (&b[1..5], &b[5..])
-            }
-        };
+    while let Some((id, value, rest)) = first_header(b)? {
         out.push(match id {
             H_NAME => {
-                if value.len() % 2 != 0 {
+                let (units, []) = value.as_chunks::<2>() else {
                     return Err(ObexError::Malformed("odd-length name"));
-                }
-                let units: Vec<u16> = value
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_be_bytes(*c))
-                    .collect();
+                };
+                let units: Vec<u16> = units.iter().map(|c| u16::from_be_bytes(*c)).collect();
                 let units = units.strip_suffix(&[0]).unwrap_or(&units);
                 Header::Name(String::from_utf16_lossy(units))
             }
@@ -369,9 +358,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         // The packet header and the body header take three bytes each.
         let chunk = self.max - 6;
         let mut buf = vec![0u8; chunk];
-        let mut sent = 0u64;
-        while sent < len {
-            let want = chunk.min((len - sent) as usize);
+        let mut goes = Goes { len, sent: 0 };
+        while let Some((want, last)) = goes.next(chunk) {
             let mut got = 0;
             while got < want {
                 match body.read(&mut buf[got..want]).await? {
@@ -379,19 +367,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
                     n => got += n,
                 }
             }
-            sent += got as u64;
-            let last = sent == len;
             let data = buf[..got].to_vec();
             let packet = if last {
                 Packet::new(PUT_FINAL).with(Header::EndOfBody(data))
             } else {
                 Packet::new(PUT).with(Header::Body(data))
             };
-            let expect = if last { code::SUCCESS } else { code::CONTINUE };
-            match self.exchange(&packet).await? {
-                c if c == expect => progress(sent),
-                c => return Err(ObexError::Refused(c)),
+            let code = self.exchange(&packet).await?;
+            if !goes.is_taken((want, last), code) {
+                return Err(ObexError::Refused(code));
             }
+            progress(goes.sent);
         }
         Ok(())
     }
@@ -400,6 +386,52 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     pub async fn disconnect(mut self) {
         let _ = self.exchange(&Packet::new(DISCONNECT)).await;
         let _ = self.io.shutdown().await;
+    }
+}
+
+/// An object on its way to the other side.
+#[derive(Clone, Copy)]
+struct Goes {
+    len: u64,
+    /// Which they said they have.
+    sent: u64,
+}
+
+impl Goes {
+    /// How much of it is next, and whether that's the last of it.
+    fn next(&self, most: usize) -> Option<(usize, bool)> {
+        let left = self.len - self.sent;
+        let next = left.min(most as u64);
+        (left > 0).then_some((next as usize, next == left))
+    }
+
+    /// They answered that.
+    fn is_taken(&mut self, (next, last): (usize, bool), answer: u8) -> bool {
+        self.sent += next as u64;
+        answer == if last { code::SUCCESS } else { code::CONTINUE }
+    }
+}
+
+/// An object on its way from the other side.
+#[derive(Clone, Copy, Default)]
+struct Comes {
+    /// How long the sender says it is.
+    length: Option<u64>,
+    /// So much of it came.
+    total: u64,
+    /// That was the last of it.
+    ended: bool,
+}
+
+impl Comes {
+    /// This many more bytes of it: whether they may be kept.
+    fn may_keep(&mut self, more: usize, limit: u64) -> bool {
+        self.total = self.total.saturating_add(more as u64);
+        self.total <= self.length.unwrap_or(limit).min(limit)
+    }
+
+    fn is_whole(&self) -> bool {
+        self.ended && self.length.is_none_or(|n| n == self.total)
     }
 }
 
@@ -419,10 +451,9 @@ pub struct Server<S> {
     io: S,
     /// Body bytes that came with the packets [`Server::next`] read.
     pending: Vec<u8>,
-    /// Whether those packets already ended the object.
-    ended: bool,
-    /// How long the sender says the object is.
-    length: Option<u64>,
+    comes: Comes,
+    /// Whether they said that they're done, and not just went away.
+    pub said_bye: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
@@ -430,8 +461,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
         Self {
             io,
             pending: Vec::new(),
-            ended: false,
-            length: None,
+            comes: Comes::default(),
+            said_bye: false,
         }
     }
 
@@ -440,12 +471,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
     }
 
     /// Wait for the next object, answering everything else on the way.
-    /// `None` once the other side disconnects. The object's PUT is left
+    /// `None` once the other side is done, or gone. The object's PUT is left
     /// unanswered: the sender waits until it is accepted or refused.
     pub async fn next(&mut self) -> Result<Option<Offer>> {
         self.pending.clear();
-        self.ended = false;
-        self.length = None;
+        self.comes = Comes::default();
         loop {
             let Some(p) = read_packet(&mut self.io, false).await? else {
                 return Ok(None);
@@ -457,7 +487,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
                     write_packet(&mut self.io, &reply).await?;
                 }
                 DISCONNECT => {
-                    self.respond(code::SUCCESS).await?;
+                    self.said_bye = true;
+                    // They needn't wait for it.
+                    let _ = self.respond(code::SUCCESS).await;
                     return Ok(None);
                 }
                 ABORT => self.respond(code::SUCCESS).await?,
@@ -476,8 +508,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
             length: None,
         };
         loop {
-            self.note_length(&p);
-            offer.length = self.length;
+            self.note(&p);
+            offer.length = self.comes.length;
             for h in &p.headers {
                 match h {
                     Header::Name(n) => offer.name = n.clone(),
@@ -488,8 +520,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
             for b in p.body() {
                 self.pending.extend_from_slice(b);
             }
-            self.ended = p.code == PUT_FINAL;
-            if p.name().is_some() || p.has_body() || self.ended {
+            if p.name().is_some() || p.has_body() || self.comes.ended {
                 return Ok(offer);
             }
             self.respond(code::CONTINUE).await?;
@@ -508,10 +539,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
         }
     }
 
-    fn note_length(&mut self, p: &Packet) {
+    fn note(&mut self, p: &Packet) {
+        self.comes.ended = p.code == PUT_FINAL;
         for h in &p.headers {
             if let Header::Length(n) = h {
-                self.length = Some(u64::from(*n));
+                self.comes.length = Some(u64::from(*n));
             }
         }
     }
@@ -538,23 +570,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
         mut progress: impl FnMut(u64),
     ) -> Result<u64> {
         let first = std::mem::take(&mut self.pending);
-        let mut total = 0;
-        self.keep(&first, out, &mut total, limit).await?;
-        progress(total);
-        let mut ended = self.ended;
-        while !ended {
+        self.keep(&first, out, limit).await?;
+        progress(self.comes.total);
+        while !self.comes.ended {
             self.respond(code::CONTINUE).await?;
             let p = read_packet(&mut self.io, false)
                 .await?
                 .ok_or(ObexError::Disconnected)?;
             match p.code {
                 PUT | PUT_FINAL => {
-                    self.note_length(&p);
+                    self.note(&p);
                     for b in p.body() {
-                        self.keep(b, out, &mut total, limit).await?;
+                        self.keep(b, out, limit).await?;
                     }
-                    progress(total);
-                    ended = p.code == PUT_FINAL;
+                    progress(self.comes.total);
                 }
                 ABORT => {
                     self.respond(code::SUCCESS).await?;
@@ -570,23 +599,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
                 }
             }
         }
-        if self.length.is_some_and(|n| n != total) {
+        if !self.comes.is_whole() {
             self.respond(code::BAD_REQUEST).await?;
             return Err(ObexError::Incomplete);
         }
         out.flush().await?;
-        Ok(total)
+        Ok(self.comes.total)
     }
 
     async fn keep<W: AsyncWrite + Unpin>(
         &mut self,
         data: &[u8],
         out: &mut W,
-        total: &mut u64,
         limit: u64,
     ) -> Result<()> {
-        *total += data.len() as u64;
-        if *total > self.length.unwrap_or(limit).min(limit) {
+        if !self.comes.may_keep(data.len(), limit) {
             self.respond(code::ENTITY_TOO_LARGE).await?;
             return Err(ObexError::TooLarge);
         }
@@ -602,6 +629,87 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Server<S> {
             code::INTERNAL_ERROR
         })
         .await
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Whatever is in a packet: it's read without a crash, each header after the other, and
+    /// nothing in it is more than it is.
+    #[kani::proof]
+    fn any_header_can_be_read() {
+        let all: [u8; 12] = kani::any();
+        let some = &all[..kani::any_where(|n| *n <= all.len())];
+        let Ok(Some((id, value, rest))) = first_header(some) else {
+            return;
+        };
+        assert!(value.len() + rest.len() < some.len());
+        assert!(id != H_LENGTH || value.len() == 4);
+    }
+
+    /// Someone sends any object to someone else, from whatever point both have got to.
+    fn any(limit: u64) -> (Goes, Comes) {
+        let goes = Goes {
+            len: kani::any(),
+            sent: kani::any(),
+        };
+        let comes = Comes {
+            length: kani::any(),
+            total: goes.sent,
+            ended: false,
+        };
+        kani::assume(is_sound(&goes, &comes, limit));
+        (goes, comes)
+    }
+
+    /// Both know the same of it.
+    fn is_sound(goes: &Goes, comes: &Comes, limit: u64) -> bool {
+        let same = comes.total == goes.sent && comes.length.is_none_or(|n| n == goes.len);
+        same && goes.sent <= goes.len && (goes.sent == 0 || goes.sent <= limit)
+    }
+
+    /// With each packet, both know the same again, or it's over for both. The sender says that it's
+    /// done only if the other one has every byte, and that one only takes a whole one.
+    #[kani::proof]
+    fn it_arrives_whole_or_not_at_all() {
+        let (limit, most) = (kani::any(), kani::any_where(|n| *n > 0));
+        let (mut goes, mut comes) = any(limit);
+        let Some((next, last)) = goes.next(most) else {
+            return assert!(goes.sent == goes.len);
+        };
+        assert!(next > 0 && next <= most);
+        comes.ended = last;
+        let answer = match comes.may_keep(next, limit) {
+            false => code::ENTITY_TOO_LARGE,
+            true if !last => code::CONTINUE,
+            true if comes.is_whole() && kani::any() => code::SUCCESS,
+            // Or it couldn't be saved.
+            true => code::INTERNAL_ERROR,
+        };
+        if goes.is_taken((next, last), answer) {
+            assert!(is_sound(&goes, &comes, limit) && last == (goes.sent == goes.len));
+            assert!(!last || comes.is_whole() && comes.total == goes.len);
+        } else {
+            assert!(answer != code::SUCCESS);
+        }
+    }
+
+    /// Whatever someone else sends: no more than allowed is kept, nor than they said.
+    #[kani::proof]
+    fn no_more_is_kept_than_may_be() {
+        let limit = kani::any();
+        let mut comes = Comes {
+            length: kani::any(),
+            total: kani::any(),
+            ended: kani::any(),
+        };
+        let before = comes.total;
+        if comes.may_keep(kani::any(), limit) {
+            assert!(before <= comes.total && comes.total <= limit);
+            assert!(comes.length.is_none_or(|n| comes.total <= n));
+        }
     }
 }
 

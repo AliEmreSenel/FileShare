@@ -1,9 +1,6 @@
-use crate::{
-    config::DaemonConfig,
-    module::{Module, Setup},
-};
+use crate::module::{Module, Setup};
 use async_trait::async_trait;
-use fileshare_core::{transport::tcp::TcpTransport, Error, Result};
+use fileshare_core::{transport::tcp::TcpTransport, Result};
 use fileshare_ipc::module::{Capability, Kind, Manifest};
 
 /// Plain TCP (`transports.tcp`).
@@ -20,15 +17,18 @@ impl Module for Tcp {
             &[Capability::Connect],
         )
     }
-    fn on(&self, cfg: &DaemonConfig) -> bool {
-        cfg.transports.tcp
+    fn setting(&self) -> Option<&'static str> {
+        Some("transports.tcp")
     }
     async fn register(&self, setup: &mut Setup) -> Result<()> {
         let bind = setup.config().transports.tcp_bind;
-        let bind = bind
-            .parse()
-            .map_err(|e| Error::malformed(format!("invalid transports.tcp_bind {bind:?}: {e}")))?;
-        setup.transport(TcpTransport { bind });
+        match bind.parse() {
+            Ok(bind) => {
+                let port_in = Some(setup.state_dir.join("tcp-port"));
+                setup.transport(TcpTransport { bind, port_in });
+            }
+            Err(e) => tracing::warn!(%bind, "no TCP: {e}"),
+        }
         Ok(())
     }
 }

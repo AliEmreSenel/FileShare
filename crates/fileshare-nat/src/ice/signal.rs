@@ -183,14 +183,6 @@ mod tests {
     use super::*;
     use crate::stun::Filtering;
 
-    /// Older versions tell a VPN's addresses apart.
-    #[test]
-    fn a_tunnel_is_an_address_like_another() {
-        let said = serde_json::json!({ "address": "10.8.0.2:7000", "kind": "tunnel" });
-        let heard: Candidate = serde_json::from_value(said).unwrap();
-        assert_eq!(heard.kind, Kind::Host);
-    }
-
     /// However many addresses a device has, the other one takes what it says
     /// about them, all of it, and knows the most useful ones.
     #[test]

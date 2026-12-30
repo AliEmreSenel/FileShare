@@ -80,6 +80,11 @@ pub trait Radio: Send + Sync + 'static {
     async fn devices(&self, scan: Option<Duration>) -> std::io::Result<Vec<Device>>;
     /// Open an Object Push connection to `address`.
     async fn connect(&self, address: &str) -> std::io::Result<BoxLink>;
+    /// The system's Bluetooth service that runs now. Another one knows nothing
+    /// of who listened to the last.
+    async fn service(&self) -> Option<String> {
+        None
+    }
     /// Take Object Push connections, handing each to `incoming`, until the
     /// guard is dropped.
     async fn listen(&self, incoming: mpsc::Sender<Incoming>) -> std::io::Result<Listening>;

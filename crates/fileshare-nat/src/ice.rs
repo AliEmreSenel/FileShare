@@ -5,7 +5,7 @@ mod checks;
 mod signal;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::{Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex},
@@ -18,11 +18,12 @@ use fileshare_core::{
     transport::{Address, Link, Listener, Transport},
     Error, Result,
 };
-use futures::{Stream, StreamExt};
+use futures::{future::join_all, Stream, StreamExt};
 use serde_json::Value;
 use tokio::{
-    sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
-    task::JoinHandle,
+    net::lookup_host,
+    sync::{mpsc, oneshot, Semaphore},
+    task::{AbortHandle, JoinHandle, JoinSet},
     time::{timeout, Instant},
 };
 
@@ -58,7 +59,9 @@ pub trait TurnSource: Send + Sync + 'static {
 
 #[derive(Clone, Default)]
 pub struct IceConfig {
-    pub stun_servers: Vec<SocketAddr>,
+    /// `host:port` each. The addresses are looked up for each connection, as
+    /// there may be no network yet, and they can change.
+    pub stun_servers: Vec<String>,
     pub turn_servers: Vec<TurnEndpoint>,
     /// Tried after `turn_servers`.
     pub turn_source: Option<Arc<dyn TurnSource>>,
@@ -84,20 +87,44 @@ struct State {
     config: IceConfig,
     listener: Mutex<Option<mpsc::Sender<Link>>>,
     answered: Mutex<PendingAnswers>,
-    accepting: Mutex<HashSet<PeerId>>,
-    budget: Arc<Semaphore>,
+    /// The offer of each device that's being answered, and what does it.
+    accepting: Mutex<HashMap<PeerId, ([u8; 16], AbortHandle)>>,
+    /// For dialling. What others want takes nothing of it.
+    budget: Semaphore,
     spray_budget: Arc<Semaphore>,
-    relay: tokio::sync::Mutex<RelayState>,
+    relay: Arc<tokio::sync::Mutex<RelayState>>,
     signal_task: Mutex<Option<JoinHandle<()>>>,
     #[cfg(feature = "port-mapping")]
     mapping: Option<crate::port_mapping::RouterMapping>,
 }
 
 #[derive(Default)]
-struct RelayState {
+pub(crate) struct RelayState {
     path: Option<Arc<RelayPath>>,
     next_try: Option<Instant>,
     next_server: usize,
+    /// Servers that were asked and have yet to answer.
+    asked: JoinSet<Option<TurnClient>>,
+}
+
+impl RelayState {
+    /// The first address that comes soon. What comes later is for the next one
+    /// who asks.
+    async fn soon(&mut self) -> Option<Arc<RelayPath>> {
+        let first = async {
+            loop {
+                if let Ok(Some(client)) = self.asked.join_next().await? {
+                    break Some(client);
+                }
+            }
+        };
+        let client = timeout(Duration::from_millis(650), first).await.ok()??;
+        // The others are given back once they're here.
+        self.asked.detach_all();
+        let path = QuicPath::new(Arc::new(client.clone()), true).ok()?;
+        self.path = Some(Arc::new(RelayPath { client, path }));
+        self.path.clone()
+    }
 }
 
 struct RelayPath {
@@ -142,6 +169,14 @@ impl IceTransport {
             None
         };
         let mut incoming = signaling.incoming();
+        let relay = {
+            let mut there = quic.relays.lock().expect("ICE relays lock");
+            there.upgrade().unwrap_or_else(|| {
+                let new = Arc::default();
+                *there = Arc::downgrade(&new);
+                new
+            })
+        };
         let state = Arc::new(State {
             quic,
             signal: signaling,
@@ -150,10 +185,10 @@ impl IceTransport {
             config,
             listener: Mutex::new(None),
             answered: Mutex::new(HashMap::new()),
-            accepting: Mutex::new(HashSet::new()),
-            budget: Arc::new(Semaphore::new(MAX_ACTIVE)),
+            accepting: Mutex::new(HashMap::new()),
+            budget: Semaphore::new(MAX_ACTIVE),
             spray_budget: Arc::new(Semaphore::new(2)),
-            relay: tokio::sync::Mutex::new(RelayState::default()),
+            relay,
             signal_task: Mutex::new(None),
             #[cfg(feature = "port-mapping")]
             mapping,
@@ -185,11 +220,7 @@ impl IceTransport {
 
     async fn dial_peer(&self, peer: PeerId) -> Result<Link> {
         let state = &self.state;
-        let _budget = state
-            .budget
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::protocol("ICE dial limit"))?;
+        let _turn = state.budget.acquire().await;
         let id = random()?;
         let key = random()?;
         let (gathered, relay) = state.gather().await?;
@@ -309,8 +340,7 @@ impl Drop for AnswerRegistration<'_> {
 
 struct AcceptRegistration {
     state: Arc<State>,
-    peer: PeerId,
-    _budget: OwnedSemaphorePermit,
+    id: [u8; 16],
 }
 
 impl Drop for AcceptRegistration {
@@ -319,7 +349,7 @@ impl Drop for AcceptRegistration {
             .accepting
             .lock()
             .expect("ICE accepting lock")
-            .remove(&self.peer);
+            .retain(|_, (id, _)| *id != self.id);
     }
 }
 
@@ -361,23 +391,23 @@ impl State {
                 else {
                     return;
                 };
-                let Ok(permit) = self.budget.clone().try_acquire_owned() else {
-                    return;
-                };
-                if !self
-                    .accepting
-                    .lock()
-                    .expect("ICE accepting lock")
-                    .insert(peer)
-                {
-                    return;
+                let mut accepting = self.accepting.lock().expect("ICE accepting lock");
+                match accepting.get(&peer) {
+                    Some((same, _)) if *same == id => return,
+                    // It gave up on that one: it started again, or its network
+                    // is another one now.
+                    Some((_, old)) => {
+                        old.abort();
+                        accepting.remove(&peer);
+                    }
+                    None if accepting.len() >= MAX_ACTIVE => return,
+                    None => {}
                 }
                 let registration = AcceptRegistration {
                     state: self.clone(),
-                    peer,
-                    _budget: permit,
+                    id,
                 };
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
                     let state = &registration.state;
                     let result = tokio::select! {
                         _ = listener.closed() => return,
@@ -387,6 +417,7 @@ impl State {
                         let _ = listener.try_send(link);
                     }
                 });
+                accepting.insert(peer, (id, task.abort_handle()));
             }
             None => {}
         }
@@ -437,12 +468,12 @@ impl State {
             hosts.retain(|candidate| !candidate.address.ip().is_loopback());
         }
         let stun = self.quic.stun();
-        let servers = &self.config.stun_servers;
         let observations = async {
+            let servers = self.stun_servers(local).await;
             if servers.len() >= 3 {
-                stun.ordered(servers, Duration::from_millis(1150)).await
+                stun.ordered(&servers, Duration::from_millis(1150)).await
             } else {
-                stun.discover(servers).await
+                stun.discover(&servers).await
             }
         };
         let (nat, relay) = tokio::join!(observations, self.relay());
@@ -460,6 +491,24 @@ impl State {
         Ok((desc, relay))
     }
 
+    /// An address of each STUN server that this socket can reach: IPv4 ones, as
+    /// that's what routers translate, and one with IPv6.
+    async fn stun_servers(&self, local: SocketAddr) -> Vec<SocketAddr> {
+        let found = self.config.stun_servers.iter().map(|server| async move {
+            let found = timeout(Duration::from_millis(500), lookup_host(server)).await;
+            found.ok()?.ok().map(Vec::from_iter)
+        });
+        let found: Vec<_> = join_all(found).await.into_iter().flatten().collect();
+        let of = |v4: bool| {
+            let found = found.iter();
+            found.filter_map(move |all| all.iter().find(|a| a.is_ipv4() == v4).copied())
+        };
+        let both = self.quic.path.hub.dual_stack();
+        let v4 = of(true).filter(|_| both || local.is_ipv4());
+        v4.chain(of(false).filter(|_| both || local.is_ipv6()).take(1))
+            .collect()
+    }
+
     async fn relay(&self) -> Option<Arc<RelayPath>> {
         if self.config.turn_servers.is_empty() && self.config.turn_source.is_none() {
             return None;
@@ -472,10 +521,13 @@ impl State {
         {
             return Some(path.clone());
         }
+        state.path = None;
+        if !state.asked.is_empty() {
+            return state.soon().await;
+        }
         if state.next_try.is_some_and(|at| at > Instant::now()) {
             return None;
         }
-        state.path = None;
         state.next_try = Some(Instant::now() + Duration::from_secs(3));
         let mut servers = self.config.turn_servers.clone();
         if let Some(source) = &self.config.turn_source {
@@ -483,22 +535,19 @@ impl State {
                 servers.extend(dynamic);
             }
         }
+        let local = self.quic.local_addr().ok()?;
+        let both = self.quic.path.hub.dual_stack();
+        servers.retain(|s| both || s.server.is_ipv4() == local.is_ipv4());
         // Bound cold allocation time so a bad TURN service cannot stall direct ICE.
         let count = servers.len().min(4);
         for _ in 0..count.min(2) {
             let endpoint = servers[state.next_server % count].clone();
             state.next_server = (state.next_server + 1) % count;
-            if let Ok(Ok(client)) = timeout(
-                Duration::from_millis(650),
-                TurnClient::allocate(&self.quic, endpoint),
-            )
-            .await
-            {
-                if let Ok(path) = QuicPath::new(Arc::new(client.clone()), true) {
-                    let path = Arc::new(RelayPath { client, path });
-                    state.path = Some(path.clone());
-                    return Some(path);
-                }
+            let quic = self.quic.clone();
+            let ask = async move { TurnClient::allocate(&quic, endpoint).await.ok() };
+            state.asked.spawn(ask);
+            if let Some(path) = state.soon().await {
+                return Some(path);
             }
         }
         None
@@ -541,4 +590,120 @@ fn parse_authority(value: &str) -> Option<String> {
         }
     }
     Some(value.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        datagram::{DatagramSocket, NativeSocket, Received},
+        turn,
+    };
+    use fileshare_core::Identity;
+    use quinn::udp::EcnCodepoint;
+    use std::net::IpAddr;
+
+    struct Nobody;
+
+    #[async_trait]
+    impl Signaling for Nobody {
+        async fn send(&self, _: PeerId, _: Value) -> Result<()> {
+            Ok(())
+        }
+        fn incoming(&self) -> Signals {
+            Box::pin(futures::stream::pending())
+        }
+    }
+
+    /// One whose words take a while to get there.
+    struct Far(Arc<NativeSocket>, Duration);
+
+    #[async_trait]
+    impl DatagramSocket for Far {
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            self.0.local_addr()
+        }
+        async fn recv_from(&self, buffer: &mut [u8]) -> std::io::Result<Received> {
+            self.0.recv_from(buffer).await
+        }
+        async fn send_to(
+            &self,
+            data: &[u8],
+            target: SocketAddr,
+            from: Option<IpAddr>,
+            _: Option<EcnCodepoint>,
+        ) -> std::io::Result<()> {
+            let (socket, after, data) = (self.0.clone(), self.1, data.to_vec());
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                let _ = socket.send_to(&data, target, from, None).await;
+            });
+            Ok(())
+        }
+    }
+
+    /// Ideally a TURN server that's far away is of use, if not for the first
+    /// connection: also when an answer of its got lost, and for all there are on
+    /// this socket.
+    #[tokio::test]
+    async fn a_late_turn_address_is_used() {
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let socket = Far(
+            Arc::new(NativeSocket::bind(any).unwrap()),
+            Duration::from_millis(400),
+        );
+        let at = socket.local_addr().unwrap();
+        let credentials = turn::Credentials {
+            users: [("me".into(), "password".into())].into(),
+            ..Default::default()
+        };
+        let mut config = turn::TurnConfig::new("test", credentials, at.ip());
+        config.allow_private_peers = true;
+        let _server = tokio::spawn(turn::serve(Arc::new(socket), config));
+        let mut endpoint = TurnEndpoint::new(at, "me", "password");
+        endpoint.allow_private_peers = true;
+
+        let quic = QuicTransport::bind(any).unwrap();
+        // It gets an address, but not to hear of it.
+        let lost = TurnClient::allocate(&quic, endpoint.clone());
+        assert!(timeout(Duration::from_millis(600), lost).await.is_err());
+
+        let ice = [(); 2].map(|_| {
+            let config = IceConfig {
+                turn_servers: vec![endpoint.clone()],
+                ..Default::default()
+            };
+            let me = Identity::generate().peer_id();
+            IceTransport::new(quic.clone(), me, "test", Arc::new(Nobody), config).unwrap()
+        });
+        assert!(ice[0].state.relay().await.is_none());
+        let there = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(path) = ice[1].state.relay().await {
+                    break path;
+                }
+            }
+        });
+        let there = there.await.expect("it's there for the next one");
+        let same = ice[0].state.relay().await.unwrap();
+        assert!(Arc::ptr_eq(&there, &same) && there.client.is_available());
+    }
+
+    /// A socket with IPv4 has no use for a server's IPv6 address, which is
+    /// often the first one of it.
+    #[tokio::test]
+    async fn servers_are_asked_where_they_can_be_reached() {
+        let quic = QuicTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let me = Identity::generate().peer_id();
+        let config = IceConfig {
+            stun_servers: ["localhost:1", "[::1]:2", "127.0.0.1:3", "nowhere.invalid:4"]
+                .map(String::from)
+                .to_vec(),
+            ..Default::default()
+        };
+        let ice = IceTransport::new(quic, me, "test", Arc::new(Nobody), config).unwrap();
+        let found = ice.state.stun_servers("127.0.0.1:0".parse().unwrap()).await;
+        let wanted: [SocketAddr; 2] = [([127, 0, 0, 1], 1).into(), ([127, 0, 0, 1], 3).into()];
+        assert_eq!(found, wanted);
+    }
 }
