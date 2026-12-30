@@ -390,7 +390,12 @@ struct LanState {
     /// Those that can't be told: who they are may be known later.
     unknown: Heard<String, Said>,
     local_record: Option<SignedPeerRecord>,
-    local_nameplates: HashMap<String, (SignedPeerRecord, u64)>,
+    local_nameplates: HashMap<String, (SignedPeerRecord, Instant)>,
+    mdns: Option<ServiceDaemon>,
+    #[cfg(any(target_os = "ios", feature = "dnssd"))]
+    bonjour: Option<Arc<Bonjour>>,
+    #[cfg(test)]
+    unregistered: Vec<String>,
     local_relay: Option<(SignedRelayAnnouncement, u64)>,
     nameplates: Heard<String, SignedPeerRecord>,
     relays: Heard<PeerId, RelayAnnouncement>,
@@ -408,6 +413,11 @@ impl LanState {
             unknown: Heard(HashMap::new()),
             local_record: None,
             local_nameplates: HashMap::new(),
+            mdns: None,
+            #[cfg(any(target_os = "ios", feature = "dnssd"))]
+            bonjour: None,
+            #[cfg(test)]
+            unregistered: Vec::new(),
             local_relay: None,
             nameplates: Heard(HashMap::new()),
             relays: Heard(HashMap::new()),
@@ -424,11 +434,35 @@ impl LanState {
     }
 
     fn prune(&mut self, now: u64) {
+        self.prune_at(now, Instant::now());
+    }
+
+    fn prune_at(&mut self, now: u64, at: Instant) {
         self.near.prune(now);
         self.nameplates.prune(now);
         self.relays.prune(now);
         self.unknown.prune(now);
-        self.local_nameplates.retain(|_, (_, until)| *until >= now);
+        let mdns = self.mdns.as_ref();
+        #[cfg(any(target_os = "ios", feature = "dnssd"))]
+        let bonjour = self.bonjour.as_deref();
+        #[cfg(test)]
+        let unregistered = &mut self.unregistered;
+        self.local_nameplates.retain(|np, (_, until)| {
+            if *until > at {
+                true
+            } else {
+                let inst = nameplate_instance(np);
+                unregister_instance(
+                    mdns,
+                    #[cfg(any(target_os = "ios", feature = "dnssd"))]
+                    bonjour,
+                    &inst,
+                );
+                #[cfg(test)]
+                unregistered.push(inst);
+                false
+            }
+        });
         self.local_relay.take_if(|(_, until)| *until <= now);
     }
 
@@ -462,7 +496,7 @@ impl LanState {
         now: u64,
         at: Instant,
     ) -> (bool, Option<LanBeaconMsg>) {
-        self.prune(now);
+        self.prune_at(now, at);
         let max = cfg.max_cached_peers;
         let answer = match heard {
             DecodedBeacon::Announce { signed, record } => {
@@ -551,7 +585,7 @@ pub struct LanDiscovery {
     called: Mutex<String>,
     mdns: Option<ServiceDaemon>,
     #[cfg(any(target_os = "ios", feature = "dnssd"))]
-    bonjour: Option<Bonjour>,
+    bonjour: Option<Arc<Bonjour>>,
     socket: Option<Arc<UdpSocket>>,
     multicast_addr: Option<Ipv4Addr>,
     state: Arc<Mutex<LanState>>,
@@ -634,10 +668,10 @@ impl LanDiscovery {
                 );
             };
             match crate::dnssd::Browser::start(dnssd_regtype(), found) {
-                Ok(browser) => Some(Bonjour {
+                Ok(browser) => Some(Arc::new(Bonjour {
                     _browser: browser,
                     registered: Mutex::new(HashMap::new()),
-                }),
+                })),
                 Err(e) => {
                     tracing::warn!("Bonjour unavailable: {e}");
                     mdns_err = Some(e);
@@ -651,6 +685,15 @@ impl LanDiscovery {
         let have_bonjour = bonjour.is_some();
         #[cfg(not(any(target_os = "ios", feature = "dnssd")))]
         let have_bonjour = false;
+
+        {
+            let mut g = state.lock().unwrap();
+            g.mdns = mdns.clone();
+            #[cfg(any(target_os = "ios", feature = "dnssd"))]
+            {
+                g.bonjour = bonjour.clone();
+            }
+        }
 
         if mdns.is_none() && socket.is_none() && !have_bonjour {
             return Err(Error::Other(format!(
@@ -861,13 +904,12 @@ impl LanDiscovery {
     }
 
     fn unregister(&self, instance: &str) {
-        #[cfg(any(target_os = "ios", feature = "dnssd"))]
-        if let Some(ref bonjour) = self.bonjour {
-            bonjour.registered.lock().unwrap().remove(instance);
-        }
-        if let Some(daemon) = &self.mdns {
-            let _ = daemon.unregister(&format!("{instance}.{MDNS_SERVICE_TYPE}"));
-        }
+        unregister_instance(
+            self.mdns.as_ref(),
+            #[cfg(any(target_os = "ios", feature = "dnssd"))]
+            self.bonjour.as_deref(),
+            instance,
+        );
     }
 
     fn register_mdns_record(&self, said: &Said, parsed: &PeerRecord, nameplate: Option<&str>) {
@@ -1017,16 +1059,17 @@ impl Discovery for LanDiscovery {
     async fn publish_nameplate(&self, nameplate: &str, record: &SignedPeerRecord) -> Result<()> {
         validate_nameplate(nameplate)?;
         let parsed = verify_now(record, Some(&self.peer_id))?;
-        let now = now_secs();
-        let expires_at = parsed
+        let ttl = parsed
             .expires_at
-            .min(now.saturating_add(self.config.nameplate_ttl_secs));
+            .saturating_sub(now_secs())
+            .min(self.config.nameplate_ttl_secs);
+        let until = Instant::now() + Duration::from_secs(ttl);
         {
             let mut g = self.state.lock().unwrap();
             g.local_nameplates
-                .insert(nameplate.to_string(), (record.clone(), expires_at));
+                .insert(nameplate.to_string(), (record.clone(), until));
+            self.register_mdns_record(&Said::Open(record.clone()), &parsed, Some(nameplate));
         }
-        self.register_mdns_record(&Said::Open(record.clone()), &parsed, Some(nameplate));
         self.send_msg(&LanBeaconMsg::AnnounceNameplate {
             nameplate: nameplate.to_string(),
             record: record.clone(),
@@ -1036,16 +1079,11 @@ impl Discovery for LanDiscovery {
     }
 
     async fn release_nameplate(&self, nameplate: &str) {
-        let had = self
-            .state
-            .lock()
-            .unwrap()
-            .local_nameplates
-            .remove(nameplate)
-            .is_some();
-        if had {
-            self.unregister(&nameplate_instance(nameplate));
-        }
+        let mut g = self.state.lock().unwrap();
+        g.local_nameplates.remove(nameplate);
+        // Always unregister from mDNS under the same lock so an expired prune
+        // cannot race with a fresh publish of the same nameplate.
+        self.unregister(&nameplate_instance(nameplate));
     }
 
     async fn lookup_nameplate(&self, nameplate: &str) -> Result<Vec<SignedPeerRecord>> {
@@ -1119,6 +1157,20 @@ impl Discovery for LanDiscovery {
         let mut g = self.state.lock().unwrap();
         g.prune(now);
         Ok(g.near.peers.0.values().map(|e| e.it.1.clone()).collect())
+    }
+}
+
+fn unregister_instance(
+    mdns: Option<&ServiceDaemon>,
+    #[cfg(any(target_os = "ios", feature = "dnssd"))] bonjour: Option<&Bonjour>,
+    instance: &str,
+) {
+    #[cfg(any(target_os = "ios", feature = "dnssd"))]
+    if let Some(bonjour) = bonjour {
+        bonjour.registered.lock().unwrap().remove(instance);
+    }
+    if let Some(daemon) = mdns {
+        let _ = daemon.unregister(&format!("{instance}.{MDNS_SERVICE_TYPE}"));
     }
 }
 
@@ -1446,6 +1498,50 @@ mod tests {
             nameplate: "bad/nameplate!".to_string()
         })
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn local_nameplate_survives_wall_clock_step_and_expires_monotonically() {
+        let id = Identity::generate();
+        let cfg = LanConfig {
+            enable_mdns: false,
+            enable_beacon: true,
+            beacon_port: 0,
+            announce_interval_secs: 0,
+            nameplate_ttl_secs: 60,
+            ..LanConfig::default()
+        };
+        let lan = LanDiscovery::new(cfg, &id, Arc::default()).unwrap();
+        let now = now_secs();
+        let rec = make_record(&id, 1, now + 600);
+        lan.publish_nameplate("654321", &rec).await.unwrap();
+
+        // A forward step in the wall clock must not drop an active local nameplate.
+        {
+            let mut g = lan.state.lock().unwrap();
+            g.prune(now + 3600);
+            assert!(
+                g.local_nameplates.contains_key("654321"),
+                "wall-clock step forward killed active local nameplate"
+            );
+            // A backward wall-clock step must not keep it alive past its monotonic TTL,
+            // and pruning inside hear() must immediately unregister the mDNS instance.
+            let after_ttl = Instant::now() + Duration::from_secs(61);
+            let circle = Circle::default();
+            g.hear(
+                DecodedBeacon::QueryRelays,
+                id.peer_id(),
+                &circle,
+                &lan.config,
+                now.saturating_sub(3600),
+                after_ttl,
+            );
+            assert!(
+                !g.local_nameplates.contains_key("654321"),
+                "wall-clock step backward kept expired local nameplate alive"
+            );
+            assert_eq!(g.unregistered, vec![nameplate_instance("654321")]);
+        }
     }
 }
 

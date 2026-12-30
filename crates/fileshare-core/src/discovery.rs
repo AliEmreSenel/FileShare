@@ -26,7 +26,7 @@ use std::{
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
 /// There's room for this much in an announcement on the local network.
 const MAX_SENT_BYTES: usize = 6 * 1024;
-const MAX_ADDRESSES: usize = if cfg!(kani) { 3 } else { 64 };
+pub const MAX_ADDRESSES: usize = if cfg!(kani) { 3 } else { 64 };
 const MAX_NAME_BYTES: usize = 128;
 /// How wrong a clock may be. One that has the local time where UTC should be,
 /// as computers with two systems often have, is up to 14 hours off.

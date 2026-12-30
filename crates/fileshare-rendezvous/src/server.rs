@@ -447,8 +447,8 @@ struct HubState {
     usage: HashMap<PeerId, Usage>,
     open_sessions: usize,
     sessions_per_ip: HashMap<IpAddr, usize>,
-    /// Failed code lookups per source IP: (window start, misses).
-    nameplate_misses: HashMap<IpAddr, (u64, u32)>,
+    /// Failed code lookups and explicit claims per source IP.
+    nameplate_misses: HashMap<IpAddr, NameplateBudget>,
     /// When what expires was last looked through.
     purged: u64,
     /// Who has a login for the TURN server, which knows nothing else of them.
@@ -457,6 +457,13 @@ struct HubState {
     /// what was refused how often.
     relayed: u64,
     refused: BTreeMap<String, u32>,
+}
+
+#[derive(Clone, Copy)]
+struct NameplateBudget {
+    since: u64,
+    misses: u32,
+    claims: u32,
 }
 
 struct TurnUser {
@@ -543,7 +550,7 @@ impl HubState {
             .retain(|p, b| there.contains_key(p) || !b.lock().unwrap().is_full());
         // Windows are at most an hour long (see `nameplate_lookup_allowed`).
         self.nameplate_misses
-            .retain(|_, (start, _)| now.saturating_sub(*start) < 3600);
+            .retain(|_, b| now.saturating_sub(b.since) < 3600);
     }
 
     /// Whose rate limit and quota pay for what `from` relays to `to` at this
@@ -840,13 +847,54 @@ impl Hub {
         }
         let window = self.nameplate_miss_window();
         match st.nameplate_misses.get(ip) {
-            Some((start, misses)) => now.saturating_sub(*start) >= window || *misses < limit,
+            Some(b) => now.saturating_sub(b.since) >= window || b.misses < limit,
             None => true,
         }
     }
 
     fn nameplate_miss_window(&self) -> u64 {
         self.config.nameplate_miss_window.as_secs().clamp(1, 3600)
+    }
+
+    fn nameplate_budget<'a>(
+        &self,
+        st: &'a mut HubState,
+        ip: IpAddr,
+        now: u64,
+    ) -> &'a mut NameplateBudget {
+        let window = self.nameplate_miss_window();
+        let e = st.nameplate_misses.entry(ip).or_insert(NameplateBudget {
+            since: now,
+            misses: 0,
+            claims: 0,
+        });
+        if now.saturating_sub(e.since) >= window {
+            *e = NameplateBudget {
+                since: now,
+                misses: 0,
+                claims: 0,
+            };
+        }
+        e
+    }
+
+    fn note_nameplate_miss(&self, st: &mut HubState, ip: IpAddr, now: u64) {
+        let e = self.nameplate_budget(st, ip, now);
+        e.misses = e.misses.saturating_add(1);
+    }
+
+    /// Count one miss per `max_nameplates_per_conn` free explicit claims so a
+    /// claim+release sweep hits the miss limit while normal reconnects and
+    /// multi-server claims behind one address stay well below it.
+    fn note_nameplate_claim(&self, st: &mut HubState, ip: IpAddr, now: u64) {
+        let per_miss =
+            u32::try_from(self.config.max_nameplates_per_conn.max(1)).unwrap_or(u32::MAX);
+        let e = self.nameplate_budget(st, ip, now);
+        e.claims = e.claims.saturating_add(1);
+        if e.claims >= per_miss {
+            e.claims = 0;
+            e.misses = e.misses.saturating_add(1);
+        }
     }
 
     fn take_session_slot(&self, addr: SocketAddr) -> Result<SessionSlot<'_>, &'static str> {
@@ -1388,14 +1436,29 @@ impl Hub {
                 let nameplate = match nameplate {
                     // A device that lost its connection takes back what the
                     // server still holds for the lost one.
-                    Some(n) => match st.nameplates.get(&n) {
-                        Some(slot) if slot.peer != peer => {
-                            let why = "nameplate is already claimed";
-                            return Some(refused(Some(id), "nameplate_taken", why));
+                    Some(n) => {
+                        let existing = st.nameplates.get(&n).map(|s| (s.peer, s.conn_id));
+                        match existing {
+                            Some((p, c)) if p == peer && c == conn_id => Some(n),
+                            Some((p, _)) if p == peer => room.then_some(n),
+                            _ if !room => None,
+                            other => {
+                                let ip = st.address(conn_id)?;
+                                if !self.nameplate_lookup_allowed(st, &ip, now) {
+                                    tracing::debug!(%ip, "code claims rate-limited");
+                                    let why = "too many codes that don't exist were looked up from this address; try again in a few minutes";
+                                    return Some(refused(Some(id), "rate_limited", why));
+                                }
+                                if other.is_some() {
+                                    self.note_nameplate_miss(st, ip, now);
+                                    let why = "nameplate is already claimed";
+                                    return Some(refused(Some(id), "nameplate_taken", why));
+                                }
+                                self.note_nameplate_claim(st, ip, now);
+                                Some(n)
+                            }
                         }
-                        Some(slot) if slot.conn_id == conn_id => Some(n),
-                        _ => room.then_some(n),
-                    },
+                    }
                     None if room => match st.unused_nameplate() {
                         None => {
                             let why = "unable to allocate nameplate";
@@ -1430,19 +1493,14 @@ impl Hub {
                 let slot = st.nameplates.get(&nameplate);
                 let record = slot.and_then(|slot| st.record(&slot.peer));
                 if record.is_none() {
-                    let window = self.nameplate_miss_window();
-                    let e = st.nameplate_misses.entry(ip).or_insert((now, 0));
-                    if now.saturating_sub(e.0) >= window {
-                        *e = (now, 0);
-                    }
-                    e.1 = e.1.saturating_add(1);
+                    self.note_nameplate_miss(st, ip, now);
                 }
                 let records = record.into_iter().collect();
                 Some(ServerMsg::Records { id, records })
             }
             ClientMsg::ReleaseNameplate { nameplate } => {
                 let slot = st.nameplates.get(&nameplate);
-                if slot.is_some_and(|slot| slot.conn_id == conn_id) {
+                if slot.is_some_and(|slot| slot.peer == peer) {
                     st.nameplates.remove(&nameplate);
                 }
                 None

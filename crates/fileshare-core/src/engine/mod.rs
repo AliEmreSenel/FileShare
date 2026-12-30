@@ -409,7 +409,7 @@ impl NodeBuilder {
             wake: Notify::new(),
             said,
             epoch: Instant::now(),
-            codes: Mutex::new(HashMap::new()),
+            codes: Mutex::default(),
             shutdown,
             writing: RwLock::new(()),
             saving_peers: Mutex::default(),
@@ -456,7 +456,7 @@ struct Inner {
     /// The number of the last [`record`](Node::record).
     said: Mutex<u64>,
     epoch: Instant,
-    codes: Mutex<HashMap<String, CodeSlot>>,
+    codes: Mutex<Codes>,
     shutdown: watch::Sender<bool>,
     /// Held by whoever writes files without holding `st`. Nobody does any
     /// more once this node is shut down.
@@ -519,14 +519,80 @@ fn no_transfer() -> Error {
     Error::NotFound("This transfer isn't there any more.".into())
 }
 
+#[derive(Default)]
+struct Codes {
+    next: u64,
+    slots: HashMap<String, CodeSlot>,
+}
+
+impl Codes {
+    fn insert(&mut self, np: String, code: PakeCode, expires: Instant) -> u64 {
+        self.next += 1;
+        let id = self.next;
+        self.slots.insert(
+            np,
+            CodeSlot {
+                id,
+                code,
+                failures: 0,
+                expires,
+            },
+        );
+        id
+    }
+}
+
 struct CodeSlot {
+    id: u64,
     code: PakeCode,
     failures: u32,
     expires: Instant,
-    /// Who paired with it. A code pairs one device: later handshakes are
-    /// refused, and one that was already under way may only finish for
-    /// that same device.
-    used_by: Option<PeerId>,
+}
+
+/// Serializes PAKE message 3 per responder and refuses blocked peers or self.
+struct PakeGate {
+    inner: Arc<Inner>,
+    peers: Mutex<HashMap<PeerId, Arc<tokio::sync::Mutex<bool>>>>,
+}
+
+#[async_trait::async_trait]
+impl crypto::HandshakeGate for PakeGate {
+    async fn before_finish(&self, remote: PeerId) -> Result<tokio::sync::OwnedMutexGuard<bool>> {
+        self.inner.check_pairable(&remote)?;
+        let lock = self
+            .peers
+            .lock()
+            .unwrap()
+            .entry(remote)
+            .or_default()
+            .clone();
+        let guard = lock.lock_owned().await;
+        if *guard {
+            return Err(Error::Closed);
+        }
+        Ok(guard)
+    }
+}
+
+impl Inner {
+    fn check_pairable(&self, peer: &PeerId) -> Result<()> {
+        if *peer == self.identity.peer_id() {
+            return Err(Error::Refused(
+                "That's this device itself: use the code on the other one.".into(),
+            ));
+        }
+        if self
+            .st
+            .lock()
+            .unwrap()
+            .peers
+            .get(peer)
+            .is_some_and(|p| p.blocked)
+        {
+            return Err(Error::Refused("this device is blocked".into()));
+        }
+        Ok(())
+    }
 }
 
 /// Wrong guesses that burn a code (online-guessing defence).
@@ -1665,42 +1731,74 @@ impl Node {
         // pick a random local one. Ask every backend at once and don't let
         // an unreachable server keep the user waiting.
         let claims = set.backends().iter().map(|b| {
-            let rec = rec.clone();
+            let (rec, b) = (rec.clone(), b.clone());
             async move {
                 match tokio::time::timeout(Duration::from_secs(6), b.claim_nameplate(&rec)).await {
-                    Ok(Ok(np))
-                        if crate::crypto::PakeCode::parse(&format!("{np}-xxx")).is_ok()
-                            && !np.contains('-') =>
-                    {
-                        Some((np, b.name()))
-                    }
+                    Ok(Ok(np)) => Some((np, b)),
                     _ => None,
                 }
             }
         });
-        let claimed = futures::future::join_all(claims)
+        let claimed: Vec<_> = futures::future::join_all(claims)
             .await
             .into_iter()
             .flatten()
-            .next();
-        let (nameplate, claimed_by) = match claimed {
-            Some((n, by)) => (n, Some(by)),
+            .collect();
+        let valid_np = |np: &str| {
+            !np.is_empty()
+                && np.len() <= 32
+                && np.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
+        let mut to_release = Vec::new();
+        let mut chosen: Option<(String, &'static str, PakeCode, u64)> = None;
+        {
+            let mut codes = self.inner.codes.lock().unwrap();
+            let now = Instant::now();
+            for (np, backend) in claimed {
+                if !valid_np(&np) {
+                    to_release.push((np, backend));
+                    continue;
+                }
+                let active = codes.slots.get(&np).is_some_and(|s| s.expires > now);
+                if chosen.is_some() {
+                    if !active {
+                        to_release.push((np, backend));
+                    }
+                    continue;
+                }
+                if active {
+                    continue;
+                }
+                let code = PakeCode::generate(&np, 3);
+                let id = codes.insert(np.clone(), code.clone(), now + ttl);
+                chosen = Some((np, backend.name(), code, id));
+            }
+        }
+        for (np, backend) in to_release {
+            backend.release_nameplate(&np).await;
+        }
+        let (nameplate, claimed_by, code, code_id) = match chosen {
+            Some((n, by, code, id)) => (n, Some(by), code, id),
             None => {
-                let mut b = [0u8; 4];
-                getrandom::fill(&mut b).map_err(|e| Error::Other(e.to_string()))?;
-                (format!("{}", u32::from_le_bytes(b) % 1_000_000), None)
+                let mut codes = self.inner.codes.lock().unwrap();
+                let now = Instant::now();
+                let mut picked = None;
+                for _ in 0..64 {
+                    let mut b = [0u8; 4];
+                    getrandom::fill(&mut b).map_err(|e| Error::Other(e.to_string()))?;
+                    let np = format!("{}", u32::from_le_bytes(b) % 1_000_000);
+                    if !codes.slots.get(&np).is_some_and(|s| s.expires > now) {
+                        let code = PakeCode::generate(&np, 3);
+                        let id = codes.insert(np.clone(), code.clone(), now + ttl);
+                        picked = Some((np, code, id));
+                        break;
+                    }
+                }
+                let (np, code, id) = picked
+                    .ok_or_else(|| Error::Other("unable to allocate local nameplate".into()))?;
+                (np, None, code, id)
             }
         };
-        let code = PakeCode::generate(&nameplate, 3);
-        self.inner.codes.lock().unwrap().insert(
-            nameplate.clone(),
-            CodeSlot {
-                code: code.clone(),
-                failures: 0,
-                expires: Instant::now() + ttl,
-                used_by: None,
-            },
-        );
         // Slow backends (DHTs take tens of seconds) publish in the
         // background; the code is usable as soon as any of them has it.
         let others: Vec<_> = set
@@ -1712,11 +1810,32 @@ impl Node {
         if !others.is_empty() {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<bool>(others.len());
             for b in others {
-                let (rec, np, tx) = (rec.clone(), nameplate.clone(), tx.clone());
+                let (rec, np, tx, inner) = (
+                    rec.clone(),
+                    nameplate.clone(),
+                    tx.clone(),
+                    self.inner.clone(),
+                );
                 tokio::spawn(async move {
+                    let slot_state = || {
+                        inner
+                            .codes
+                            .lock()
+                            .unwrap()
+                            .slots
+                            .get(&np)
+                            .map(|s| (s.id, s.expires > Instant::now()))
+                    };
+                    if slot_state() != Some((code_id, true)) {
+                        let _ = tx.send(false).await;
+                        return;
+                    }
                     let ok = b.publish_nameplate(&np, &rec).await;
                     if let Err(e) = &ok {
                         tracing::debug!("{}: publishing code {np} failed: {e}", b.name());
+                    }
+                    if matches!(slot_state(), None | Some((_, false))) {
+                        b.release_nameplate(&np).await;
                     }
                     let _ = tx.send(ok.is_ok()).await;
                 });
@@ -1745,81 +1864,131 @@ impl Node {
     /// Connect to whoever holds `code`, authenticating them by the code
     /// (SPAKE2), and pin their key. Returns their peer id.
     ///
-    /// Every path to the code's holder is dialled at once, but the code is
-    /// tried on one connection at a time: the holder counts each wrong try
-    /// towards burning the code, so a typo must cost one try, not one per
-    /// path. A connection that ends before the code was tried (an old
-    /// address now used by someone else) moves on to the next one.
+    /// Paths are dialled concurrently up to the responder's identity so a
+    /// wrong or silent address cannot hold up the right one; the code itself
+    /// is tried on one connection per peer at a time so a typo costs one try.
     pub async fn pair_with_code(&self, code: &PakeCode, hint_addrs: &[Address]) -> Result<PeerId> {
-        let mut addrs: Vec<Address> = hint_addrs.to_vec();
+        let ch = self.pair_with_code_inner(code, hint_addrs).await?;
+        let peer = ch.remote;
+        self.inner.check_pairable(&peer)?;
+        let _ = self.set_peer(peer, |e| e.verified = true);
+        self.register_session(ch);
+        Ok(peer)
+    }
+
+    async fn pair_with_code_inner(
+        &self,
+        code: &PakeCode,
+        hint_addrs: &[Address],
+    ) -> Result<SecureChannel> {
         let set = self.inner.discovery.read().unwrap().clone();
-        for r in set.lookup_nameplate(&code.nameplate).await {
-            addrs.extend(r.addresses);
-        }
-        if addrs.is_empty() {
+        let lookup_budget = self.inner.cfg.dial_timeout + self.inner.cfg.handshake_timeout;
+        let recs = tokio::time::timeout(lookup_budget, set.lookup_nameplate(&code.nameplate))
+            .await
+            .map_err(|_| Error::Timeout)?;
+        if hint_addrs.is_empty() && recs.iter().all(|r| r.addresses.is_empty()) {
             return Err(Error::NotFound(format!(
                 "nobody is listening on code {}",
                 code.nameplate
             )));
         }
+        // Take addresses round-robin across hints and each returned record so
+        // one bogus record full of addresses cannot crowd out the real holder,
+        // and bound total dials to what a single peer record can hold.
+        let mut sources: Vec<std::slice::Iter<'_, Address>> = Vec::with_capacity(1 + recs.len());
+        if !hint_addrs.is_empty() {
+            sources.push(hint_addrs.iter());
+        }
+        for r in &recs {
+            sources.push(r.addresses.iter());
+        }
+        let mut addrs = Vec::new();
+        let mut seen = HashSet::new();
+        while addrs.len() < crate::discovery::MAX_ADDRESSES {
+            let mut progressed = false;
+            for src in &mut sources {
+                for a in src.by_ref() {
+                    if seen.insert(a.clone()) && self.inner.transports.knows(a) {
+                        addrs.push(a.clone());
+                        progressed = true;
+                        break;
+                    }
+                }
+                if addrs.len() >= crate::discovery::MAX_ADDRESSES {
+                    break;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
         let params = HandshakeParams {
             expect: None,
             pake: Some(code.clone()),
         };
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let node = self.clone();
-        let plan = self.dial_plan(&addrs);
-        let dialer = tokio::spawn(async move {
-            let mut futs: FuturesUnordered<_> = plan
-                .into_iter()
-                .map(|(a, delay)| {
-                    let node = node.clone();
-                    async move {
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
-                        node.dial_link(&a, None).await
-                    }
-                })
-                .collect();
-            while let Some(r) = futs.next().await {
-                if tx.send(r).is_err() {
-                    return;
-                }
-            }
+        let gate: Arc<dyn crypto::HandshakeGate> = Arc::new(PakeGate {
+            inner: self.inner.clone(),
+            peers: Mutex::default(),
         });
-        let mut last = Error::NotFound("no dialable address".into());
-        let res = loop {
-            let Some(link) = rx.recv().await else {
-                break Err(Error::NotFound(format!(
-                    "no device took code {}: it may have expired or been used already, or its device can't be reached ({last})",
-                    code.nameplate
-                )));
-            };
-            let link = match link {
-                Ok(l) => l,
-                Err(e) => {
-                    last = e;
-                    continue;
+        let plan = self.dial_plan(&addrs);
+        let stagger = Duration::from_millis(plan.iter().map(|(_, d)| *d).max().unwrap_or(0))
+            .min(self.inner.cfg.dial_timeout);
+        let deadline = tokio::time::Instant::now()
+            + stagger
+            + self.inner.cfg.dial_timeout
+            + self.inner.cfg.handshake_timeout;
+        let mut futs: FuturesUnordered<_> = plan
+            .into_iter()
+            .map(|(a, delay)| {
+                let params = params.clone();
+                let gate = gate.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let link = self.dial_link(&a, None).await?;
+                    tokio::time::timeout(
+                        self.inner.cfg.handshake_timeout,
+                        crypto::connect_gated(
+                            &self.inner.suites,
+                            link,
+                            &self.inner.identity,
+                            &params,
+                            Some(gate),
+                        ),
+                    )
+                    .await
+                    .unwrap_or(Err(Error::Timeout))
                 }
-            };
-            let hs = tokio::time::timeout(
-                self.inner.cfg.handshake_timeout,
-                crypto::connect(&self.inner.suites, link, &self.inner.identity, &params),
-            )
-            .await
-            .unwrap_or(Err(Error::Timeout));
-            match hs {
-                Ok(ch) => break Ok(ch),
-                // The code was tried and refused: don't spend another try.
-                Err(e @ Error::Auth(_)) => break Err(e),
-                Err(e) => last = e,
-            }
+            })
+            .collect();
+        // Keep the most telling error rather than aborting other in-flight
+        // paths: a wrong or blocked address must not kill the real holder.
+        let telling = |e: &Error| match e {
+            Error::Auth(_) => 2,
+            Error::Refused(_) => 1,
+            _ => 0,
         };
-        dialer.abort();
-        let ch = res?;
-        let peer = ch.remote;
-        let _ = self.set_peer(peer, |e| e.verified = true);
-        self.register_session(ch);
-        Ok(peer)
+        let mut best: Option<Error> = None;
+        let mut last = Error::NotFound("no dialable address".into());
+        loop {
+            match tokio::time::timeout_at(deadline, futs.next()).await {
+                Ok(Some(Ok(ch))) => return Ok(ch),
+                Ok(Some(Err(e))) if telling(&e) > 0 => {
+                    if best.as_ref().is_none_or(|b| telling(&e) > telling(b)) {
+                        best = Some(e);
+                    }
+                }
+                Ok(Some(Err(e))) => last = e,
+                Ok(None) => break,
+                Err(_) => return Err(best.unwrap_or(Error::Timeout)),
+            }
+        }
+        if let Some(e) = best {
+            return Err(e);
+        }
+        Err(Error::NotFound(format!(
+            "no device took code {}: it may have expired or been used already, or its device can't be reached ({last})",
+            code.nameplate
+        )))
     }
 
     // ----- connections ------------------------------------------------------
@@ -1875,66 +2044,81 @@ impl Node {
     /// listener) to the node.
     pub async fn accept_link(&self, link: Link) -> Result<()> {
         let inner = self.inner.clone();
-        let mut used_code: Option<String> = None;
-        let fut = crypto::accept(&self.inner.suites, link, &self.inner.identity, |pre| {
-            if !pre.pake {
-                return Ok(HandshakeParams::default());
-            }
-            let mut codes = inner.codes.lock().unwrap();
-            codes.retain(|_, s| s.expires > Instant::now());
-            // A code that already paired a device is not reported as such:
-            // whoever asks can't tell it from a code that never existed.
-            let slot = codes
-                .get(&pre.nameplate)
-                .filter(|s| s.used_by.is_none())
-                .ok_or_else(|| Error::Handshake("unknown or expired code".into()))?;
-            used_code = Some(pre.nameplate.clone());
-            Ok(HandshakeParams {
-                expect: None,
-                pake: Some(slot.code.clone()),
-            })
-        });
+        let used_code: Mutex<Option<(String, u64)>> = Mutex::new(None);
+        let committed = AtomicBool::new(false);
+        self.prune_expired_codes(Instant::now());
+        let fut = crypto::accept_with(
+            &self.inner.suites,
+            link,
+            &self.inner.identity,
+            |pre| {
+                if !pre.pake {
+                    return Ok(HandshakeParams::default());
+                }
+                let codes = inner.codes.lock().unwrap();
+                let now = Instant::now();
+                // A code that already paired a device is not reported as such:
+                // whoever asks can't tell it from a code that never existed.
+                let slot = codes
+                    .slots
+                    .get(&pre.nameplate)
+                    .filter(|s| s.expires > now)
+                    .ok_or_else(|| Error::Handshake("unknown or expired code".into()))?;
+                *used_code.lock().unwrap() = Some((pre.nameplate.clone(), slot.id));
+                Ok(HandshakeParams {
+                    expect: None,
+                    pake: Some(slot.code.clone()),
+                })
+            },
+            |peer| {
+                inner.check_pairable(&peer)?;
+                let Some((np, id)) = used_code.lock().unwrap().clone() else {
+                    return Ok(());
+                };
+                let mut codes = inner.codes.lock().unwrap();
+                let now = Instant::now();
+                if codes
+                    .slots
+                    .get(&np)
+                    .is_some_and(|s| s.id == id && s.expires > now)
+                {
+                    codes.slots.remove(&np);
+                    committed.store(true, Ordering::Release);
+                    Ok(())
+                } else {
+                    Err(Error::Handshake(format!("code {np} is no longer valid")))
+                }
+            },
+        );
         let res = tokio::time::timeout(self.inner.cfg.handshake_timeout, fut)
             .await
-            .map_err(|_| Error::Timeout)?;
+            .unwrap_or(Err(Error::Timeout));
+        let used_code = used_code.into_inner().unwrap();
         match (res, used_code) {
             (Ok(ch), None) => {
                 self.register_session(ch);
                 Ok(())
             }
-            (Ok(ch), Some(np)) => {
+            (Ok(ch), Some((np, id))) => {
+                self.spawn_release_code(np.clone(), id);
                 let peer = ch.remote;
-                {
-                    let mut codes = self.inner.codes.lock().unwrap();
-                    match codes.get_mut(&np) {
-                        Some(s) if s.used_by.is_none() => s.used_by = Some(peer),
-                        Some(s) if s.used_by == Some(peer) => {}
-                        // Someone else paired first while this handshake ran.
-                        _ => return Err(Error::Auth(format!("code {np} was already used"))),
-                    }
-                }
+                self.inner.check_pairable(&peer)?;
                 let _ = self.set_peer(peer, |e| e.verified = true);
                 self.register_session(ch);
                 self.emit(Event::CodeUsed {
-                    nameplate: np.clone(),
+                    nameplate: np,
                     peer,
-                });
-                let node = self.clone();
-                tokio::spawn(async move {
-                    let set = node.inner.discovery.read().unwrap().clone();
-                    set.release_nameplate(&np).await;
                 });
                 Ok(())
             }
-            (Err(e), Some(np)) => {
-                // Only a code that was actually tried and refused counts
-                // as a guess; dropped or timed-out connections don't.
-                if matches!(e, Error::Auth(_)) && self.note_wrong_guess(&np) {
-                    let node = self.clone();
-                    tokio::spawn(async move {
-                        let set = node.inner.discovery.read().unwrap().clone();
-                        set.release_nameplate(&np).await;
-                    });
+            (Err(e), Some((np, id))) => {
+                // If the link died while sending CONFIRM after taking the code,
+                // keep the code consumed so no second device can pair with it,
+                // and withdraw its nameplate.
+                if committed.load(Ordering::Acquire)
+                    || (matches!(e, Error::Auth(_)) && self.note_wrong_guess(&np, id))
+                {
+                    self.spawn_release_code(np, id);
                 }
                 Err(e)
             }
@@ -1942,18 +2126,18 @@ impl Node {
         }
     }
 
-    /// Count a wrong guess at a code; burn the code on the last allowed
+    /// Count a wrong guess at code `id`; burn the code on the last allowed
     /// one. Returns whether it was burned.
-    fn note_wrong_guess(&self, np: &str) -> bool {
+    fn note_wrong_guess(&self, np: &str, id: u64) -> bool {
         let mut codes = self.inner.codes.lock().unwrap();
-        let Some(s) = codes.get_mut(np).filter(|s| s.used_by.is_none()) else {
+        let Some(s) = codes.slots.get_mut(np).filter(|s| s.id == id) else {
             return false;
         };
         s.failures += 1;
         if s.failures < CODE_MAX_FAILURES {
             return false;
         }
-        codes.remove(np);
+        codes.slots.remove(np);
         drop(codes);
         self.emit(Event::CodeBurned {
             nameplate: np.to_string(),
@@ -1968,10 +2152,65 @@ impl Node {
 
     /// Withdraw a code we created before it is used or expires.
     pub async fn revoke_code(&self, nameplate: &str) {
-        let had = self.inner.codes.lock().unwrap().remove(nameplate).is_some();
-        if had {
-            let set = self.inner.discovery.read().unwrap().clone();
-            set.release_nameplate(nameplate).await;
+        let removed = self
+            .inner
+            .codes
+            .lock()
+            .unwrap()
+            .slots
+            .remove(nameplate)
+            .map(|s| s.id);
+        if let Some(id) = removed {
+            self.release_code_nameplate(nameplate, id).await;
+        }
+    }
+
+    /// Withdraw `np` from discovery unless a newer code took `np`.
+    async fn release_code_nameplate(&self, np: &str, id: u64) {
+        let superseded = self
+            .inner
+            .codes
+            .lock()
+            .unwrap()
+            .slots
+            .get(np)
+            .is_some_and(|s| s.id > id && s.expires > Instant::now());
+        if superseded {
+            return;
+        }
+        let set = self.inner.discovery.read().unwrap().clone();
+        set.release_nameplate(np).await;
+    }
+
+    fn spawn_release_code(&self, np: String, id: u64) {
+        let node = self.clone();
+        tokio::spawn(async move {
+            node.release_code_nameplate(&np, id).await;
+        });
+    }
+
+    /// Drop expired codes and withdraw any unused ones from discovery.
+    fn prune_expired_codes(&self, now: Instant) {
+        let expired: Vec<(String, u64)> = {
+            let mut codes = self.inner.codes.lock().unwrap();
+            let mut gone = Vec::new();
+            codes.slots.retain(|np, s| {
+                if s.expires <= now {
+                    gone.push((np.clone(), s.id));
+                    false
+                } else {
+                    true
+                }
+            });
+            gone
+        };
+        if !expired.is_empty() {
+            let node = self.clone();
+            tokio::spawn(async move {
+                for (np, id) in expired {
+                    node.release_code_nameplate(&np, id).await;
+                }
+            });
         }
     }
 
@@ -3005,6 +3244,7 @@ impl Node {
         }
         self.note_peers();
         let now = Instant::now();
+        self.prune_expired_codes(now);
         let mut pump = HashSet::new();
         let (mut steps, mut more) = (Vec::new(), Vec::new());
         let apart;

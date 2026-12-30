@@ -440,6 +440,300 @@ async fn sweeping_codes_is_rate_limited_per_address() {
 }
 
 #[tokio::test]
+async fn claiming_nameplates_cannot_bypass_sweep_limit() {
+    async fn send_msg(
+        ws: &mut WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+        msg: ClientMsg,
+    ) {
+        ws.send(Message::Text(msg.encode_json().unwrap().into()))
+            .await
+            .unwrap();
+    }
+    async fn recv_msg(
+        ws: &mut WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    ) -> ServerMsg {
+        match ws.next().await.unwrap().unwrap() {
+            Message::Text(t) => ServerMsg::decode_json(&t, MAX_TEXT_FRAME_BYTES).unwrap(),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    let cfg = HubConfig {
+        nameplate_misses_per_ip: 5,
+        max_nameplates_per_conn: 2,
+        ..HubConfig::default()
+    };
+    let srv = ServerGuard::start(cfg).await;
+    let id_b = Identity::generate();
+    let holder = RendezvousClient::connect(srv.ws_url(), id_b.clone())
+        .await
+        .unwrap();
+    let rec_b = PeerRecord {
+        peer: id_b.peer_id(),
+        seq: 1,
+        expires_at: u64::MAX / 2,
+        name: None,
+        handle: None,
+        addresses: vec![holder.relay_address()],
+    }
+    .sign(&id_b)
+    .unwrap();
+    holder.publish(&rec_b).await.unwrap();
+    let real = holder.claim_nameplate().await.unwrap();
+
+    // 1. At max_nameplates_per_conn, claiming another peer's nameplate must
+    // fail with nameplate_limit (not nameplate_taken), leaking nothing.
+    let id_a = Identity::generate();
+    let (mut ws, _) = connect_async(srv.ws_url()).await.unwrap();
+    let (nonce, server) = match recv_msg(&mut ws).await {
+        ServerMsg::Challenge { nonce, server, .. } => (nonce.0, server),
+        other => panic!("expected challenge, got {other:?}"),
+    };
+    let sig = id_a.sign(Purpose::LoginByKey, &[&nonce, &server.0]);
+    send_msg(
+        &mut ws,
+        ClientMsg::Auth {
+            peer: id_a.peer_id(),
+            sig: B64Bytes(sig.to_vec()),
+            passes: Vec::new(),
+        },
+    )
+    .await;
+    let _welcome = recv_msg(&mut ws).await;
+
+    let mut held = Vec::new();
+    for id in 1..=2u64 {
+        send_msg(
+            &mut ws,
+            ClientMsg::ClaimNameplate {
+                id,
+                nameplate: None,
+            },
+        )
+        .await;
+        match recv_msg(&mut ws).await {
+            ServerMsg::Nameplate { nameplate, .. } => held.push(nameplate),
+            other => panic!("expected nameplate, got {other:?}"),
+        }
+    }
+
+    send_msg(
+        &mut ws,
+        ClientMsg::ClaimNameplate {
+            id: 3,
+            nameplate: Some(real.clone()),
+        },
+    )
+    .await;
+    match recv_msg(&mut ws).await {
+        ServerMsg::Error { code, .. } => assert_eq!(code, "nameplate_limit"),
+        other => panic!("expected nameplate_limit error, got {other:?}"),
+    }
+
+    // Release one slot, then sweep via ClaimNameplate(Some) + ReleaseNameplate.
+    send_msg(
+        &mut ws,
+        ClientMsg::ReleaseNameplate {
+            nameplate: held.pop().unwrap(),
+        },
+    )
+    .await;
+    let probe = |i: u32| format!("{:06}", (real.parse::<u32>().unwrap() + 1 + i) % 1_000_000);
+    let mut hit_limit = false;
+    for i in 0..16u32 {
+        let np = probe(i);
+        send_msg(
+            &mut ws,
+            ClientMsg::ClaimNameplate {
+                id: 10 + u64::from(i),
+                nameplate: Some(np.clone()),
+            },
+        )
+        .await;
+        match recv_msg(&mut ws).await {
+            ServerMsg::Nameplate { .. } => {
+                send_msg(&mut ws, ClientMsg::ReleaseNameplate { nameplate: np }).await;
+            }
+            ServerMsg::Error { code, .. } if code == "rate_limited" => {
+                hit_limit = true;
+                break;
+            }
+            other => panic!("unexpected response on probe {i}: {other:?}"),
+        }
+    }
+    assert!(hit_limit, "claim+release sweep was not rate limited");
+
+    // Once rate-limited, even looking up the real nameplate is refused.
+    send_msg(
+        &mut ws,
+        ClientMsg::LookupNameplate {
+            id: 99,
+            nameplate: real.clone(),
+        },
+    )
+    .await;
+    match recv_msg(&mut ws).await {
+        ServerMsg::Error { code, .. } => assert_eq!(code, "rate_limited"),
+        other => panic!("expected rate_limited lookup, got {other:?}"),
+    }
+
+    drop(ws);
+    holder.shutdown();
+    srv.stop().await;
+
+    // 2. Normal usage: creating server-allocated codes and reconnecting with
+    // explicit nameplates stays under nameplate_misses_per_ip.
+    let cfg = HubConfig {
+        nameplate_misses_per_ip: 5,
+        ..HubConfig::default()
+    };
+    let srv = ServerGuard::start(cfg).await;
+    let id_c = Identity::generate();
+    let normal = RendezvousClient::connect(srv.ws_url(), id_c.clone())
+        .await
+        .unwrap();
+    let rec_c = PeerRecord {
+        peer: id_c.peer_id(),
+        seq: 1,
+        expires_at: u64::MAX / 2,
+        name: None,
+        handle: None,
+        addresses: vec![normal.relay_address()],
+    }
+    .sign(&id_c)
+    .unwrap();
+    normal.publish(&rec_c).await.unwrap();
+    for _ in 0..8 {
+        let np = normal.claim_nameplate().await.unwrap();
+        normal.release_nameplate(&np).await.unwrap();
+    }
+    let mine = normal.claim_nameplate().await.unwrap();
+    normal.shutdown();
+    for i in 0..8 {
+        let re = RendezvousClient::connect(srv.ws_url(), id_c.clone())
+            .await
+            .unwrap();
+        re.publish_nameplate(&mine, &rec_c).await.unwrap();
+        re.publish_nameplate(&format!("90000{i}"), &rec_c)
+            .await
+            .unwrap();
+        re.shutdown();
+    }
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn rejected_nameplate_is_not_reclaimed_and_release_works_across_sessions() {
+    let srv = ServerGuard::start(HubConfig::default()).await;
+    let make_rec = |id: &Identity, client: &RendezvousClient| {
+        PeerRecord {
+            peer: id.peer_id(),
+            seq: 1,
+            expires_at: u64::MAX / 2,
+            name: None,
+            handle: None,
+            addresses: vec![client.relay_address()],
+        }
+        .sign(id)
+        .unwrap()
+    };
+    async fn wait_lookup(client: &RendezvousClient, np: &str, expect_present: bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let present = !client.lookup_nameplate(np).await.unwrap().is_empty();
+            if present == expect_present {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "nameplate {np} expected present={expect_present}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    // 1. Releasing a nameplate from a newer connection of the same peer while
+    // the older connection is still open must remove it on the server.
+    let id_owner = Identity::generate();
+    let conn1 = RendezvousClient::connect(srv.ws_url(), id_owner.clone())
+        .await
+        .unwrap();
+    let conn2 = RendezvousClient::connect(srv.ws_url(), id_owner.clone())
+        .await
+        .unwrap();
+    conn1.publish(&make_rec(&id_owner, &conn1)).await.unwrap();
+    let np = conn1.claim_nameplate().await.unwrap();
+    assert_eq!(conn2.lookup_nameplate(&np).await.unwrap().len(), 1);
+    conn2.release_nameplate(&np).await.unwrap();
+    wait_lookup(&conn2, &np, false).await;
+
+    // 2. A rejected publish_nameplate (nameplate_taken) must not stay in
+    // active_nameplates and get re-claimed on reconnect.
+    let taken = conn1.claim_nameplate().await.unwrap();
+    let way = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v2/ws", way.local_addr().unwrap());
+    let hub = srv.addr;
+    let (cut_tx, mut cut_rx) = tokio::sync::watch::channel(false);
+    let (reconn_tx, reconn_rx) = oneshot::channel::<()>();
+    let proxy = tokio::spawn(async move {
+        let (mut first, _) = way.accept().await.unwrap();
+        let mut to = TcpStream::connect(hub).await.unwrap();
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut first, &mut to) => {}
+            _ = cut_rx.changed() => {}
+        }
+        drop(first);
+        drop(to);
+        if let Ok((mut second, _)) = way.accept().await {
+            if let Ok(mut to) = TcpStream::connect(hub).await {
+                let _ = reconn_tx.send(());
+                let _ = tokio::io::copy_bidirectional(&mut second, &mut to).await;
+            }
+        }
+    });
+
+    let id_other = Identity::generate();
+    let mut cfg = ClientConfig::new(url);
+    cfg.reconnect_base = Duration::from_millis(20);
+    cfg.reconnect_max = Duration::from_millis(50);
+    let other = RendezvousClient::start(cfg, id_other.clone()).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !other.is_connected() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let rec_other = make_rec(&id_other, &other);
+    // Keep one valid nameplate so we can observe when reconnect re-claiming has run.
+    let sentinel = other.claim_nameplate().await.unwrap();
+    other.publish(&rec_other).await.unwrap();
+    assert!(
+        other.publish_nameplate(&taken, &rec_other).await.is_err(),
+        "claiming another peer's nameplate must fail"
+    );
+    // Original holder releases `taken`, then `other` reconnects.
+    conn1.release_nameplate(&taken).await.unwrap();
+    wait_lookup(&conn1, &taken, false).await;
+    cut_tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(3), reconn_rx)
+        .await
+        .expect("other reconnected through proxy")
+        .unwrap();
+    wait_lookup(&conn1, &sentinel, true).await;
+    // One extra roundtrip on `other` confirms session tasks are caught up.
+    let _ = other.lookup_nameplate(&sentinel).await.unwrap();
+    assert!(
+        conn1.lookup_nameplate(&taken).await.unwrap().is_empty(),
+        "rejected nameplate was re-claimed on reconnect"
+    );
+
+    proxy.abort();
+    other.shutdown();
+    conn1.shutdown();
+    conn2.shutdown();
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn relay_limits_channels_and_bandwidth() {
     let cfg = HubConfig {
         limits: Limits {

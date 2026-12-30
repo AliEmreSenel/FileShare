@@ -70,7 +70,7 @@ pub fn parse_qr_uri(uri: &str) -> Result<ParsedQr> {
     let mut name = None;
     for (k, v) in url.query_pairs() {
         match k.as_ref() {
-            "a" => {
+            "a" if addresses.len() < fileshare_core::discovery::MAX_ADDRESSES => {
                 let addr = Address::new(v.into_owned())?;
                 if !addresses.contains(&addr) {
                     addresses.push(addr);

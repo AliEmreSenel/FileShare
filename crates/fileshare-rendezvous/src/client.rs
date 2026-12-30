@@ -25,7 +25,7 @@ use fileshare_core::{
 };
 use futures::{channel::mpsc as fmpsc, Sink, SinkExt, StreamExt};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     pin::Pin,
     str::FromStr,
     sync::{
@@ -141,7 +141,7 @@ struct ClientState {
     links: Links<PendingDial, ChannelEntry>,
     inbound_links_tx: Option<mpsc::Sender<Link>>,
     last_record: Option<Vec<u8>>,
-    active_nameplates: Vec<String>,
+    active_nameplates: HashSet<String>,
 }
 
 struct Inner {
@@ -284,10 +284,12 @@ impl RendezvousClient {
             .await?;
         match resp {
             ServerMsg::Nameplate { nameplate, .. } => {
-                let mut st = self.inner.state.lock().unwrap();
-                if !st.active_nameplates.contains(&nameplate) {
-                    st.active_nameplates.push(nameplate.clone());
-                }
+                self.inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .active_nameplates
+                    .insert(nameplate.clone());
                 Ok(nameplate)
             }
             ServerMsg::Error { message, .. } => Err(Error::Protocol(message)),
@@ -299,14 +301,73 @@ impl RendezvousClient {
 
     /// Release a previously claimed nameplate.
     pub async fn release_nameplate(&self, nameplate: &str) -> Result<()> {
-        {
-            let mut st = self.inner.state.lock().unwrap();
-            st.active_nameplates.retain(|n| n != nameplate);
-        }
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .active_nameplates
+            .remove(nameplate);
         self.send_ctl(ClientMsg::ReleaseNameplate {
             nameplate: nameplate.to_string(),
         })
         .await
+    }
+
+    /// Claim `nameplate` if still active, removing it on server refusal and
+    /// releasing it if withdrawn while the request was in flight.
+    async fn claim_explicit_nameplate(&self, nameplate: &str) -> Result<()> {
+        if !self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .active_nameplates
+            .contains(nameplate)
+        {
+            return Ok(());
+        }
+        let id = self.next_req_id();
+        let resp = self
+            .request(
+                id,
+                ClientMsg::ClaimNameplate {
+                    id,
+                    nameplate: Some(nameplate.to_string()),
+                },
+            )
+            .await;
+        match resp {
+            Ok(ServerMsg::Nameplate { .. }) => {
+                if !self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .active_nameplates
+                    .contains(nameplate)
+                {
+                    let _ = self
+                        .send_ctl(ClientMsg::ReleaseNameplate {
+                            nameplate: nameplate.to_string(),
+                        })
+                        .await;
+                }
+                Ok(())
+            }
+            Err(e @ (Error::Closed | Error::Timeout)) => Err(e),
+            other => {
+                self.inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .active_nameplates
+                    .remove(nameplate);
+                Err(match other {
+                    Err(e) => e,
+                    Ok(_) => Error::Protocol("unexpected response to claim_nameplate".into()),
+                })
+            }
+        }
     }
 
     /// Send an arbitrary JSON signal payload (<= `limits.max_signal_bytes`) to `to`.
@@ -717,16 +778,7 @@ impl RendezvousClient {
                         .await;
                 }
                 for np in cached_nameplates {
-                    let id = c.next_req_id();
-                    let _ = c
-                        .request(
-                            id,
-                            ClientMsg::ClaimNameplate {
-                                id,
-                                nameplate: Some(np),
-                            },
-                        )
-                        .await;
+                    let _ = c.claim_explicit_nameplate(&np).await;
                 }
             });
         }
@@ -1160,40 +1212,25 @@ impl Discovery for RendezvousClient {
     async fn publish_nameplate(&self, nameplate: &str, record: &SignedPeerRecord) -> Result<()> {
         // Whenever a session comes up, it claims these: without one now, the
         // nameplate is there as soon as the server is.
-        let mine = |keep: bool| {
-            let mut st = self.inner.state.lock().unwrap();
-            st.active_nameplates.retain(|n| n != nameplate);
-            if keep {
-                st.active_nameplates.push(nameplate.to_string());
-            }
-        };
-        mine(true);
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .active_nameplates
+            .insert(nameplate.to_string());
         self.publish(record).await?;
-        let id = self.next_req_id();
-        let nameplate = Some(nameplate.to_string());
-        let resp = self
-            .request(id, ClientMsg::ClaimNameplate { id, nameplate })
-            .await?;
-        if let ServerMsg::Nameplate { .. } = resp {
-            return Ok(());
-        }
-        mine(false);
-        Err(match resp {
-            ServerMsg::Error { code, message, .. } => map_server_err(&code, &message),
-            _ => Error::Protocol("unexpected response to claim_nameplate".into()),
-        })
+        self.claim_explicit_nameplate(nameplate).await
     }
 
     async fn release_nameplate(&self, nameplate: &str) {
-        let held = self
+        if self
             .inner
             .state
             .lock()
             .unwrap()
             .active_nameplates
-            .iter()
-            .any(|n| n == nameplate);
-        if held {
+            .contains(nameplate)
+        {
             let _ = RendezvousClient::release_nameplate(self, nameplate).await;
         }
     }

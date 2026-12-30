@@ -525,6 +525,751 @@ async fn a_typo_costs_one_try_however_many_paths() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_addresses_do_not_hold_up_or_hang_code_pairing() {
+    use fileshare_core::transport::Transport;
+    let net = MemNetwork::default();
+    let disc = MemDiscovery::default();
+    let tmp_a = tempfile::tempdir().unwrap();
+    let mut cfg_a = cfg(tmp_a.path());
+    cfg_a.dial_timeout = Duration::from_millis(150);
+    cfg_a.handshake_timeout = Duration::from_millis(800);
+    let a = NodeBuilder::new(Identity::generate(), cfg_a)
+        .transport(Arc::new(net.transport("a")))
+        .discovery(Arc::new(disc.clone()))
+        .start()
+        .await
+        .unwrap();
+    let b = peer(&net, &disc, "b").await;
+
+    // A listener that accepts connections and never sends anything back.
+    let mut tarpit = net.transport("tarpit").listen().await.unwrap();
+    let tarpit_addr = tarpit.addresses()[0].clone();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepted_c = accepted.clone();
+    let hold = tokio::spawn(async move {
+        let mut kept = Vec::new();
+        while let Ok(link) = tarpit.accept().await {
+            accepted_c.fetch_add(1, Ordering::Relaxed);
+            kept.push(link);
+        }
+    });
+
+    let mut silent_addrs = Vec::new();
+    for i in 0..80 {
+        let alias = Address::new(format!("mem://silent-{i}")).unwrap();
+        net.alias(&alias, &tarpit_addr);
+        silent_addrs.push(alias);
+    }
+
+    // 1. Silent addresses ahead of the real one must not hold up pairing for
+    // even one handshake_timeout (800 ms).
+    let code = b.node.create_code(Duration::from_secs(60)).await.unwrap();
+    let mut hints: Vec<Address> = silent_addrs[..2].to_vec();
+    hints.push(b.node.listen_addresses()[0].clone());
+    let started = std::time::Instant::now();
+    let paired = tokio::time::timeout(Duration::from_millis(700), a.pair_with_code(&code, &hints))
+        .await
+        .expect("real address was held up by silent ones")
+        .unwrap();
+    assert_eq!(paired, b.node.peer_id());
+    assert!(
+        started.elapsed() < Duration::from_millis(650),
+        "silent address delayed pairing: {:?}",
+        started.elapsed()
+    );
+    a.shutdown();
+
+    // 2. Many silent addresses with no real holder must still end within the
+    // attempt's time limit and cap how many connections are opened.
+    let tmp_a2 = tempfile::tempdir().unwrap();
+    let mut cfg_a2 = cfg(tmp_a2.path());
+    cfg_a2.dial_timeout = Duration::from_millis(150);
+    cfg_a2.handshake_timeout = Duration::from_millis(250);
+    let a2 = NodeBuilder::new(Identity::generate(), cfg_a2)
+        .transport(Arc::new(net.transport("a2")))
+        .discovery(Arc::new(disc.clone()))
+        .start()
+        .await
+        .unwrap();
+    accepted.store(0, Ordering::Relaxed);
+    let bogus = fileshare_core::crypto::PakeCode::generate("999999", 3);
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        a2.pair_with_code(&bogus, &silent_addrs),
+    )
+    .await
+    .expect("code pairing hung across silent addresses");
+    assert!(res.is_err());
+    assert!(
+        accepted.load(Ordering::Relaxed) <= 64,
+        "opened {} connections",
+        accepted.load(Ordering::Relaxed)
+    );
+    a2.shutdown();
+    hold.abort();
+}
+
+/// Relay one connection to `target`, pausing client->server bytes before
+/// forwarding Noise message 2 to the client so message 3 waits for `go_rx`.
+async fn hold_before_msg3(
+    net: &MemNetwork,
+    name: &str,
+    target: Address,
+) -> (
+    Address,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    use fileshare_core::transport::Transport;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut l = net.transport(name).listen().await.unwrap();
+    let addr = l.addresses()[0].clone();
+    let net = net.clone();
+    let out_name = format!("{name}-out");
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let Ok(client) = l.accept().await else { return };
+        let Ok(server) = net.transport(&out_name).dial(&target).await else {
+            return;
+        };
+        let (mut cr, mut cw) = tokio::io::split(client.io);
+        let (mut sr, mut sw) = tokio::io::split(server.io);
+        let (msg2_tx, mut msg2_rx) = tokio::sync::oneshot::channel::<()>();
+        let (paused_tx, paused_rx) = tokio::sync::oneshot::channel::<()>();
+        let s2c = tokio::spawn(async move {
+            let mut seen = 0usize;
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = sr.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                seen += n;
+                if seen >= 200 {
+                    let _ = msg2_tx.send(());
+                    let _ = paused_rx.await;
+                    let _ = cw.write_all(&buf[..n]).await;
+                    let _ = tokio::io::copy(&mut sr, &mut cw).await;
+                    break;
+                }
+                if cw.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = cw.shutdown().await;
+        });
+        let mut buf = [0u8; 4096];
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut msg2_rx => {
+                    let _ = paused_tx.send(());
+                    let _ = ready_tx.send(());
+                    break;
+                }
+                r = cr.read(&mut buf) => match r {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) if sw.write_all(&buf[..n]).await.is_err() => return,
+                    Ok(_) => {}
+                }
+            }
+        }
+        if go_rx.await.is_err() {
+            return;
+        }
+        tokio::select! {
+            _ = s2c => {}
+            _ = tokio::io::copy(&mut cr, &mut sw) => {}
+        }
+    });
+    (addr, ready_rx, go_tx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn code_is_checked_and_taken_before_confirm() {
+    let net = MemNetwork::default();
+    let disc_b = MemDiscovery::default();
+    let no_disc = MemDiscovery::default();
+    let b = peer(&net, &disc_b, "b").await;
+    let a = peer(&net, &no_disc, "a").await;
+    let c = peer(&net, &no_disc, "c").await;
+    let b_addr = b.node.listen_addresses()[0].clone();
+
+    // 1. Two devices pairing at the same moment: only one may succeed, and
+    // the rejected one must not mark the responder verified.
+    let code = b.node.create_code(Duration::from_secs(60)).await.unwrap();
+    let (p1, r1, g1) = hold_before_msg3(&net, "race-1", b_addr.clone()).await;
+    let (p2, r2, g2) = hold_before_msg3(&net, "race-2", b_addr.clone()).await;
+    let t1 = {
+        let n = a.node.clone();
+        let code = code.clone();
+        tokio::spawn(async move { n.pair_with_code(&code, &[p1]).await })
+    };
+    let t2 = {
+        let n = c.node.clone();
+        let code = code.clone();
+        tokio::spawn(async move { n.pair_with_code(&code, &[p2]).await })
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        r1.await.unwrap();
+        r2.await.unwrap();
+    })
+    .await
+    .expect("both handshakes reached msg 2");
+    let _ = g1.send(());
+    let _ = g2.send(());
+    let (res_a, res_c) = (t1.await.unwrap(), t2.await.unwrap());
+    assert_ne!(
+        res_a.is_ok(),
+        res_c.is_ok(),
+        "expected exactly one winner: a={res_a:?} c={res_c:?}"
+    );
+    let (winner, loser) = if res_a.is_ok() { (&a, &c) } else { (&c, &a) };
+    assert!(winner
+        .node
+        .peers()
+        .iter()
+        .any(|p| p.peer == Some(b.node.peer_id()) && p.verified));
+    assert!(
+        !loser
+            .node
+            .peers()
+            .iter()
+            .any(|p| p.peer == Some(b.node.peer_id()) && p.verified),
+        "loser must not mark responder verified"
+    );
+
+    // 2. Revoking a code mid-handshake must refuse before CONFIRM.
+    let d = peer(&net, &no_disc, "d").await;
+    let code = b.node.create_code(Duration::from_secs(60)).await.unwrap();
+    let (p, ready, go) = hold_before_msg3(&net, "revoke-mid", b_addr.clone()).await;
+    let td = {
+        let n = d.node.clone();
+        let code = code.clone();
+        tokio::spawn(async move { n.pair_with_code(&code, &[p]).await })
+    };
+    tokio::time::timeout(Duration::from_secs(3), ready)
+        .await
+        .expect("handshake reached msg 2")
+        .unwrap();
+    b.node.revoke_code(&code.nameplate).await;
+    let _ = go.send(());
+    assert!(
+        td.await.unwrap().is_err(),
+        "revoked code completed handshake"
+    );
+    assert!(
+        !d.node
+            .peers()
+            .iter()
+            .any(|p| p.peer == Some(b.node.peer_id()) && p.verified),
+        "initiator marked responder verified after revocation"
+    );
+
+    // 3. A code that expires mid-handshake must be refused before CONFIRM.
+    let e = peer(&net, &no_disc, "e").await;
+    let ttl = Duration::from_millis(350);
+    let expires_at = tokio::time::Instant::now() + ttl;
+    let code = b.node.create_code(ttl).await.unwrap();
+    let (p, ready, go) = hold_before_msg3(&net, "expire-mid", b_addr).await;
+    let te = {
+        let n = e.node.clone();
+        let code = code.clone();
+        tokio::spawn(async move { n.pair_with_code(&code, &[p]).await })
+    };
+    tokio::time::timeout(Duration::from_secs(3), ready)
+        .await
+        .expect("handshake reached msg 2")
+        .unwrap();
+    tokio::time::sleep_until(expires_at + Duration::from_millis(40)).await;
+    let _ = go.send(());
+    assert!(
+        te.await.unwrap().is_err(),
+        "expired code completed handshake"
+    );
+    assert!(
+        !e.node
+            .peers()
+            .iter()
+            .any(|p| p.peer == Some(b.node.peer_id()) && p.verified),
+        "initiator marked responder verified after expiry"
+    );
+}
+
+/// Slow discovery backend that delays `publish_nameplate` until told to go,
+/// so tests can revoke a code while publishing is in flight.
+struct SlowPublishDiscovery {
+    inner: MemDiscovery,
+    gate: Arc<tokio::sync::Notify>,
+    entered: Arc<tokio::sync::Notify>,
+    done: Arc<tokio::sync::Notify>,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl Discovery for SlowPublishDiscovery {
+    fn name(&self) -> &'static str {
+        "slow-publish"
+    }
+    async fn publish(&self, rec: &SignedPeerRecord) -> Result<()> {
+        self.inner.publish(rec).await
+    }
+    async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
+        self.inner.lookup(peer).await
+    }
+    async fn publish_nameplate(&self, nameplate: &str, rec: &SignedPeerRecord) -> Result<()> {
+        self.entered.notify_one();
+        self.gate.notified().await;
+        self.inner.publish_nameplate(nameplate, rec).await?;
+        if self.fail.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        Ok(())
+    }
+    async fn lookup_nameplate(&self, nameplate: &str) -> Result<Vec<SignedPeerRecord>> {
+        self.inner.lookup_nameplate(nameplate).await
+    }
+    async fn release_nameplate(&self, nameplate: &str) {
+        self.inner.release_nameplate(nameplate).await;
+        self.done.notify_waiters();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_and_revoked_codes_are_withdrawn_from_discovery() {
+    let net = MemNetwork::default();
+    let disc = MemDiscovery::default();
+    let b = peer(&net, &disc, "b").await;
+
+    // 1. An unused code whose TTL elapses is withdrawn from discovery on tick.
+    let code = b.node.create_code(Duration::from_millis(60)).await.unwrap();
+    assert!(!disc
+        .lookup_nameplate(&code.nameplate)
+        .await
+        .unwrap()
+        .is_empty());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !disc
+        .lookup_nameplate(&code.nameplate)
+        .await
+        .unwrap()
+        .is_empty()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expired code was never released from discovery"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 2. Revoking a code while a slow backend is still publishing it must not
+    // leave the nameplate published once the slow backend finishes.
+    let slow_inner = MemDiscovery::default();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let done = Arc::new(tokio::sync::Notify::new());
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let slow = Arc::new(SlowPublishDiscovery {
+        inner: slow_inner.clone(),
+        gate: gate.clone(),
+        entered: entered.clone(),
+        done: done.clone(),
+        fail: fail.clone(),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let node = NodeBuilder::new(Identity::generate(), cfg(tmp.path()))
+        .transport(Arc::new(net.transport("slow-node")))
+        .discovery(Arc::new(disc.clone()))
+        .discovery(slow)
+        .start()
+        .await
+        .unwrap();
+    for should_fail in [false, true] {
+        fail.store(should_fail, std::sync::atomic::Ordering::Release);
+        let code = node.create_code(Duration::from_secs(60)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("slow publish started");
+        node.revoke_code(&code.nameplate).await;
+        let withdrawn = done.notified();
+        tokio::pin!(withdrawn);
+        withdrawn.as_mut().enable();
+        gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), withdrawn)
+            .await
+            .expect("late slow publish was not withdrawn");
+        assert!(
+            slow_inner
+                .lookup_nameplate(&code.nameplate)
+                .await
+                .unwrap()
+                .is_empty(),
+            "slow backend published a nameplate after revoke_code"
+        );
+    }
+    node.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairing_refuses_blocked_peer_and_self_without_using_code() {
+    let (net, disc, a, b, _src, _files) = setup().await;
+    let c = peer(&net, &disc, "c").await;
+
+    // 1. Self-pairing: refused with clear message, no peer entry / session,
+    // and leaves the code unused for another device.
+    let code = b.node.create_code(Duration::from_secs(60)).await.unwrap();
+    let err = b
+        .node
+        .pair_with_code(&code, &b.node.listen_addresses())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("this device itself"),
+        "unexpected self-pairing error: {err}"
+    );
+    assert!(!b
+        .node
+        .peers()
+        .iter()
+        .any(|p| p.peer == Some(b.node.peer_id())));
+    assert!(!b.node.is_connected(&b.node.peer_id()));
+    assert_eq!(
+        c.node.pair_with_code(&code, &[]).await.unwrap(),
+        b.node.peer_id()
+    );
+
+    // 2. Initiator has blocked responder: refused with blocked error, peer
+    // entry unchanged, and responder's code stays unused.
+    a.node.block_peer(b.node.peer_id(), true).unwrap();
+    let code = b.node.create_code(Duration::from_secs(60)).await.unwrap();
+    let err = a.node.pair_with_code(&code, &[]).await.unwrap_err();
+    assert!(
+        err.to_string().contains("blocked"),
+        "unexpected blocked error on initiator: {err}"
+    );
+    let entry = a
+        .node
+        .peers()
+        .into_iter()
+        .find(|p| p.peer == Some(b.node.peer_id()))
+        .expect("blocked peer entry still present");
+    assert!(entry.blocked && !entry.verified);
+    assert_eq!(
+        c.node.pair_with_code(&code, &[]).await.unwrap(),
+        b.node.peer_id()
+    );
+    a.node.block_peer(b.node.peer_id(), false).unwrap();
+
+    // 3. Responder has blocked initiator: neither side marks verified, peer
+    // entry stays unchanged, and the code stays unused.
+    b.node.block_peer(a.node.peer_id(), true).unwrap();
+    let code = b.node.create_code(Duration::from_secs(60)).await.unwrap();
+    assert!(a.node.pair_with_code(&code, &[]).await.is_err());
+    let entry_b = b
+        .node
+        .peers()
+        .into_iter()
+        .find(|p| p.peer == Some(a.node.peer_id()))
+        .expect("blocked peer entry still present on responder");
+    assert!(entry_b.blocked && !entry_b.verified);
+    assert!(!a
+        .node
+        .peers()
+        .iter()
+        .any(|p| p.peer == Some(b.node.peer_id()) && p.verified));
+    // Code is still unused so `c` can pair with it.
+    assert_eq!(
+        c.node.pair_with_code(&code, &[]).await.unwrap(),
+        b.node.peer_id()
+    );
+}
+
+struct StubClaimDiscovery {
+    name: &'static str,
+    next_claim: std::sync::Mutex<std::collections::VecDeque<String>>,
+    released: Arc<std::sync::Mutex<Vec<String>>>,
+    inner: MemDiscovery,
+}
+
+#[async_trait]
+impl Discovery for StubClaimDiscovery {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    async fn publish(&self, rec: &SignedPeerRecord) -> Result<()> {
+        self.inner.publish(rec).await
+    }
+    async fn lookup(&self, peer: &PeerId) -> Result<Vec<SignedPeerRecord>> {
+        self.inner.lookup(peer).await
+    }
+    async fn claim_nameplate(&self, rec: &SignedPeerRecord) -> Result<String> {
+        let np = self
+            .next_claim
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| Error::Unsupported("none".into()))?;
+        self.inner.publish_nameplate(&np, rec).await?;
+        Ok(np)
+    }
+    async fn publish_nameplate(&self, nameplate: &str, rec: &SignedPeerRecord) -> Result<()> {
+        self.inner.publish_nameplate(nameplate, rec).await
+    }
+    async fn lookup_nameplate(&self, nameplate: &str) -> Result<Vec<SignedPeerRecord>> {
+        self.inner.lookup_nameplate(nameplate).await
+    }
+    async fn release_nameplate(&self, nameplate: &str) {
+        self.released.lock().unwrap().push(nameplate.to_string());
+        self.inner.release_nameplate(nameplate).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_code_validates_claims_releases_extras_and_avoids_overwrites() {
+    let net = MemNetwork::default();
+    let rel1 = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rel2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let d1 = Arc::new(StubClaimDiscovery {
+        name: "claim-1",
+        next_claim: std::sync::Mutex::new(
+            ["bad/name?x=1".into(), "111111".into(), "111111".into()].into(),
+        ),
+        released: rel1.clone(),
+        inner: MemDiscovery::default(),
+    });
+    let d2 = Arc::new(StubClaimDiscovery {
+        name: "claim-2",
+        next_claim: std::sync::Mutex::new(["222222".into(), "333333".into()].into()),
+        released: rel2.clone(),
+        inner: MemDiscovery::default(),
+    });
+
+    let tmp_b = tempfile::tempdir().unwrap();
+    let b = NodeBuilder::new(Identity::generate(), cfg(tmp_b.path()))
+        .transport(Arc::new(net.transport("b")))
+        .discovery(d1.clone())
+        .discovery(d2.clone())
+        .start()
+        .await
+        .unwrap();
+    let a = peer(&net, &MemDiscovery::default(), "a").await;
+
+    // 1. First create_code: d1 returns invalid "bad/name?x=1" (rejected and
+    // released), d2 returns valid "222222" (chosen).
+    let code1 = b.create_code(Duration::from_secs(60)).await.unwrap();
+    assert_eq!(code1.nameplate, "222222");
+    assert!(
+        rel1.lock().unwrap().contains(&"bad/name?x=1".to_string()),
+        "invalid claimed nameplate was not released: {:?}",
+        rel1.lock().unwrap()
+    );
+
+    // 2. Second create_code: d1 returns "111111" and d2 returns "333333";
+    // one is chosen and the unused extra claim on the other backend is released.
+    let code2 = b.create_code(Duration::from_secs(60)).await.unwrap();
+    assert_eq!(code2.nameplate, "111111");
+    assert!(
+        rel2.lock().unwrap().contains(&"333333".to_string()),
+        "extra claimed nameplate was leaked: {:?}",
+        rel2.lock().unwrap()
+    );
+
+    // 3. Third create_code: d1 returns duplicate "111111" (already active!);
+    // create_code must not overwrite `code2`, so `code2` still pairs.
+    let code3 = b.create_code(Duration::from_secs(60)).await.unwrap();
+    assert_ne!(code3.nameplate, code2.nameplate);
+    assert_eq!(
+        a.node
+            .pair_with_code(&code2, &b.listen_addresses())
+            .await
+            .unwrap(),
+        b.peer_id()
+    );
+
+    b.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_code_attempt_cannot_accept_or_burn_new_code_with_same_nameplate() {
+    let net = MemNetwork::default();
+    let disc = Arc::new(StubClaimDiscovery {
+        name: "reuse-claim",
+        next_claim: std::sync::Mutex::new(
+            [
+                "777777".into(),
+                "777777".into(),
+                "888888".into(),
+                "888888".into(),
+            ]
+            .into(),
+        ),
+        released: Arc::new(std::sync::Mutex::new(Vec::new())),
+        inner: MemDiscovery::default(),
+    });
+    let tmp_b = tempfile::tempdir().unwrap();
+    let b = NodeBuilder::new(Identity::generate(), cfg(tmp_b.path()))
+        .transport(Arc::new(net.transport("b")))
+        .discovery(disc.clone())
+        .start()
+        .await
+        .unwrap();
+    let no_disc = MemDiscovery::default();
+    let a = peer(&net, &no_disc, "a").await;
+    let c = peer(&net, &no_disc, "c").await;
+    let b_addr = b.listen_addresses()[0].clone();
+
+    // 1. Handshake paused on revoked `code1` must not commit against fresh `code2`
+    // that reused nameplate "777777".
+    let code1 = b.create_code(Duration::from_secs(60)).await.unwrap();
+    assert_eq!(code1.nameplate, "777777");
+    let (p, ready, go) = hold_before_msg3(&net, "reuse-accept", b_addr.clone()).await;
+    let ta = {
+        let n = a.node.clone();
+        let code1 = code1.clone();
+        tokio::spawn(async move { n.pair_with_code(&code1, &[p]).await })
+    };
+    tokio::time::timeout(Duration::from_secs(3), ready)
+        .await
+        .expect("old handshake reached msg 2")
+        .unwrap();
+    b.revoke_code(&code1.nameplate).await;
+    let code2 = b.create_code(Duration::from_secs(60)).await.unwrap();
+    assert_eq!(code2.nameplate, "777777");
+    assert_ne!(code2.secret, code1.secret);
+    let _ = go.send(());
+    assert!(
+        ta.await.unwrap().is_err(),
+        "revoked code1 accepted against fresh code2"
+    );
+    assert_eq!(
+        c.node
+            .pair_with_code(&code2, std::slice::from_ref(&b_addr))
+            .await
+            .unwrap(),
+        b.peer_id(),
+        "fresh code2 should still be valid"
+    );
+
+    // 2. Three wrong guesses begun against old `code3` must not burn fresh `code4`
+    // that reused nameplate "888888".
+    let code3 = b.create_code(Duration::from_secs(60)).await.unwrap();
+    assert_eq!(code3.nameplate, "888888");
+    let wrong = fileshare_core::crypto::PakeCode {
+        nameplate: code3.nameplate.clone(),
+        secret: "wrong-secret-words".into(),
+    };
+    let mut gos = Vec::new();
+    let mut tasks = Vec::new();
+    for i in 0..3 {
+        let (p, ready, go) =
+            hold_before_msg3(&net, &format!("reuse-burn-{i}"), b_addr.clone()).await;
+        let n = a.node.clone();
+        let wrong = wrong.clone();
+        tasks.push(tokio::spawn(
+            async move { n.pair_with_code(&wrong, &[p]).await },
+        ));
+        tokio::time::timeout(Duration::from_secs(3), ready)
+            .await
+            .expect("wrong guess reached msg 2")
+            .unwrap();
+        gos.push(go);
+    }
+    b.revoke_code(&code3.nameplate).await;
+    let code4 = b.create_code(Duration::from_secs(60)).await.unwrap();
+    assert_eq!(code4.nameplate, "888888");
+    for go in gos {
+        let _ = go.send(());
+    }
+    for t in tasks {
+        assert!(t.await.unwrap().is_err());
+    }
+    assert!(
+        !disc.lookup_nameplate("888888").await.unwrap().is_empty(),
+        "old wrong guesses withdrew fresh code4 from discovery"
+    );
+    assert_eq!(
+        c.node.pair_with_code(&code4, &[b_addr]).await.unwrap(),
+        b.peer_id(),
+        "old wrong guesses burned fresh code4"
+    );
+    b.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_address_does_not_abort_code_pairing() {
+    let net = MemNetwork::default();
+    let make_stub = |name: &'static str, nps: &[&str]| {
+        Arc::new(StubClaimDiscovery {
+            name,
+            next_claim: std::sync::Mutex::new(nps.iter().map(|s| (*s).into()).collect()),
+            released: Arc::new(std::sync::Mutex::new(Vec::new())),
+            inner: MemDiscovery::default(),
+        })
+    };
+    let tmp_b = tempfile::tempdir().unwrap();
+    let tmp_c = tempfile::tempdir().unwrap();
+    let tmp_d = tempfile::tempdir().unwrap();
+    let b = NodeBuilder::new(Identity::generate(), cfg(tmp_b.path()))
+        .transport(Arc::new(net.transport("b")))
+        .discovery(make_stub("b-claim", &["555555", "666666"]))
+        .start()
+        .await
+        .unwrap();
+    let c = NodeBuilder::new(Identity::generate(), cfg(tmp_c.path()))
+        .transport(Arc::new(net.transport("c")))
+        .discovery(make_stub("c-claim", &["555555"]))
+        .start()
+        .await
+        .unwrap();
+    let d = NodeBuilder::new(Identity::generate(), cfg(tmp_d.path()))
+        .transport(Arc::new(net.transport("d")))
+        .discovery(make_stub("d-claim", &["666666"]))
+        .start()
+        .await
+        .unwrap();
+    let a = peer(&net, &MemDiscovery::default(), "a").await;
+
+    // 1. Wrong peer `c` holds the same nameplate "555555" with a different secret
+    // and is listed ahead of real holder `b`: `c`'s Error::Auth must not abort `b`.
+    let code_b = b.create_code(Duration::from_secs(60)).await.unwrap();
+    let _code_c = c.create_code(Duration::from_secs(60)).await.unwrap();
+    let paired = a
+        .node
+        .pair_with_code(
+            &code_b,
+            &[
+                c.listen_addresses()[0].clone(),
+                b.listen_addresses()[0].clone(),
+            ],
+        )
+        .await
+        .expect("wrong peer's Auth aborted valid holder");
+    assert_eq!(paired, b.peer_id());
+
+    // 2. Blocked peer `d` holds the same nameplate "666666" ahead of real holder
+    // `b`: `d`'s Error::Refused must not abort `b`.
+    a.node.block_peer(d.peer_id(), true).unwrap();
+    let code_b2 = b.create_code(Duration::from_secs(60)).await.unwrap();
+    let _code_d = d.create_code(Duration::from_secs(60)).await.unwrap();
+    let paired = a
+        .node
+        .pair_with_code(
+            &code_b2,
+            &[
+                d.listen_addresses()[0].clone(),
+                b.listen_addresses()[0].clone(),
+            ],
+        )
+        .await
+        .expect("blocked peer's Refused aborted valid holder");
+    assert_eq!(paired, b.peer_id());
+
+    b.shutdown();
+    c.shutdown();
+    d.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trusted_contact_auto_accepts_into_its_folder() {
     let (_net, _d, a, b, src, files) = setup().await;
     let folder = b.dir.join("from-a");

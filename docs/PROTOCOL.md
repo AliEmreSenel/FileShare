@@ -74,15 +74,16 @@ A failed handshake only counts as a guess when the code's key was actually
 tried, that is the code was wrong: the responder can't decrypt message 3,
 or the initiator can't verify the key confirmation. Both report it as an
 authentication error. Three wrong codes burn the code. The initiator dials
-all the holder's addresses at once but runs the handshakes one at a time,
-and stops at the first wrong-code failure, so one typo costs one try
-however many paths there are. Codes expire after 10 minutes by default.
+the holder's addresses at once and tries the code on one connection per peer
+at a time, stopping at the first wrong-code failure, so one typo costs one
+try however many paths there are while a silent address cannot hold up the
+right one. Codes expire after 10 minutes by default.
 
-Rendezvous servers limit nameplate lookups that find nothing, per IP
-address (IPv6 per /64): 20 per 10 minutes by default
-(`rendezvous.nameplate_misses_per_ip`). Sweeping the million possible
-nameplates to find codes in use, their holders' addresses, and to burn
-them, would take years.
+Rendezvous servers limit nameplate lookups that find nothing (and claims of
+caller-chosen nameplates not already held by the peer), per IP address (IPv6
+per /64): 20 per 10 minutes by default (`rendezvous.nameplate_misses_per_ip`).
+Sweeping the million possible nameplates to find codes in use, their holders'
+addresses, and to burn them, would take years.
 
 **Key confirmation.** After the handshake, the responder sends one transport
 record (nonce 0) containing `"fileshare v2 confirm"`. The initiator must

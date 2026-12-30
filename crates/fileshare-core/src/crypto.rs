@@ -88,10 +88,18 @@ pub struct HandshakeParams {
 
 /// A transfer code `nameplate-secret`, e.g. `4721-violet-otter-tango`.
 /// The nameplate is public routing info; the secret never leaves the device.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PakeCode {
     pub nameplate: String,
     pub secret: String,
+}
+
+impl std::fmt::Debug for PakeCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PakeCode")
+            .field("nameplate", &self.nameplate)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PakeCode {
@@ -129,6 +137,13 @@ impl std::fmt::Display for PakeCode {
     }
 }
 
+/// Called on the initiator after the responder proves its identity and before
+/// sending message 3; holding the returned guard serializes that step per peer.
+#[async_trait]
+pub trait HandshakeGate: Send + Sync {
+    async fn before_finish(&self, remote: PeerId) -> Result<tokio::sync::OwnedMutexGuard<bool>>;
+}
+
 /// A suite runs its handshake after the preamble. `prologue` is the
 /// cleartext negotiation both sides saw (empty for legacy initiators); the
 /// handshake must fail unless both sides saw the same bytes.
@@ -142,6 +157,16 @@ pub trait SecureSuite: Send + Sync + 'static {
         p: &HandshakeParams,
         prologue: &[u8],
     ) -> Result<SecureChannel>;
+    async fn initiate_gated(
+        &self,
+        link: Link,
+        me: &Identity,
+        p: &HandshakeParams,
+        prologue: &[u8],
+        _gate: Option<Arc<dyn HandshakeGate>>,
+    ) -> Result<SecureChannel> {
+        self.initiate(link, me, p, prologue).await
+    }
     async fn respond(
         &self,
         link: Link,
@@ -149,14 +174,36 @@ pub trait SecureSuite: Send + Sync + 'static {
         p: &HandshakeParams,
         prologue: &[u8],
     ) -> Result<SecureChannel>;
+    async fn respond_with(
+        &self,
+        link: Link,
+        me: &Identity,
+        p: &HandshakeParams,
+        prologue: &[u8],
+        _confirm: Option<&(dyn Fn(PeerId) -> Result<()> + Send + Sync)>,
+    ) -> Result<SecureChannel> {
+        self.respond(link, me, p, prologue).await
+    }
 }
 
 /// Run the initiator side: preamble, then the first mutually supported suite.
 pub async fn connect(
     suites: &[Arc<dyn SecureSuite>],
+    link: Link,
+    me: &Identity,
+    p: &HandshakeParams,
+) -> Result<SecureChannel> {
+    connect_gated(suites, link, me, p, None).await
+}
+
+/// Like [`connect`], but asks `gate` after the responder proves its identity
+/// and before sending message 3.
+pub async fn connect_gated(
+    suites: &[Arc<dyn SecureSuite>],
     mut link: Link,
     me: &Identity,
     p: &HandshakeParams,
+    gate: Option<Arc<dyn HandshakeGate>>,
 ) -> Result<SecureChannel> {
     let mut pre = Vec::with_capacity(64);
     pre.extend_from_slice(MAGIC);
@@ -177,7 +224,7 @@ pub async fn connect(
         .find(|s| s.id() == chosen)
         .ok_or_else(|| Error::Handshake("no common secure suite".into()))?;
     put_str(&mut pre, &chosen);
-    let ch = suite.initiate(link, me, p, &pre).await?;
+    let ch = suite.initiate_gated(link, me, p, &pre, gate).await?;
     check_expect(&ch, p)?;
     Ok(ch)
 }
@@ -194,9 +241,21 @@ pub struct Preamble {
 /// parameters (e.g. looks up the code for a nameplate).
 pub async fn accept(
     suites: &[Arc<dyn SecureSuite>],
+    link: Link,
+    me: &Identity,
+    params: impl FnOnce(&Preamble) -> Result<HandshakeParams>,
+) -> Result<SecureChannel> {
+    accept_with(suites, link, me, params, |_| Ok(())).await
+}
+
+/// Like [`accept`], but calls `confirm` after the initiator is verified and
+/// before sending key confirmation.
+pub async fn accept_with(
+    suites: &[Arc<dyn SecureSuite>],
     mut link: Link,
     me: &Identity,
     params: impl FnOnce(&Preamble) -> Result<HandshakeParams>,
+    confirm: impl Fn(PeerId) -> Result<()> + Send + Sync,
 ) -> Result<SecureChannel> {
     let mut magic = [0u8; 4];
     link.io.read_exact(&mut magic).await?;
@@ -243,7 +302,9 @@ pub async fn accept(
         put_str(&mut prologue, &pre.nameplate);
         prologue.extend_from_slice(&reply);
     }
-    let ch = suite.respond(link, me, &p, &prologue).await?;
+    let ch = suite
+        .respond_with(link, me, &p, &prologue, Some(&confirm))
+        .await?;
     check_expect(&ch, &p)?;
     Ok(ch)
 }
@@ -347,7 +408,17 @@ pub mod noise {
             p: &HandshakeParams,
             prologue: &[u8],
         ) -> Result<SecureChannel> {
-            run(link, me, p, prologue, true, Flavor::ChaCha).await
+            run(link, me, p, prologue, true, Flavor::ChaCha, None, None).await
+        }
+        async fn initiate_gated(
+            &self,
+            link: Link,
+            me: &Identity,
+            p: &HandshakeParams,
+            prologue: &[u8],
+            gate: Option<Arc<dyn HandshakeGate>>,
+        ) -> Result<SecureChannel> {
+            run(link, me, p, prologue, true, Flavor::ChaCha, gate, None).await
         }
         async fn respond(
             &self,
@@ -356,7 +427,17 @@ pub mod noise {
             p: &HandshakeParams,
             prologue: &[u8],
         ) -> Result<SecureChannel> {
-            run(link, me, p, prologue, false, Flavor::ChaCha).await
+            run(link, me, p, prologue, false, Flavor::ChaCha, None, None).await
+        }
+        async fn respond_with(
+            &self,
+            link: Link,
+            me: &Identity,
+            p: &HandshakeParams,
+            prologue: &[u8],
+            confirm: Option<&(dyn Fn(PeerId) -> Result<()> + Send + Sync)>,
+        ) -> Result<SecureChannel> {
+            run(link, me, p, prologue, false, Flavor::ChaCha, None, confirm).await
         }
     }
 
@@ -372,7 +453,17 @@ pub mod noise {
             p: &HandshakeParams,
             prologue: &[u8],
         ) -> Result<SecureChannel> {
-            run(link, me, p, prologue, true, Flavor::AesGcm).await
+            run(link, me, p, prologue, true, Flavor::AesGcm, None, None).await
+        }
+        async fn initiate_gated(
+            &self,
+            link: Link,
+            me: &Identity,
+            p: &HandshakeParams,
+            prologue: &[u8],
+            gate: Option<Arc<dyn HandshakeGate>>,
+        ) -> Result<SecureChannel> {
+            run(link, me, p, prologue, true, Flavor::AesGcm, gate, None).await
         }
         async fn respond(
             &self,
@@ -381,7 +472,17 @@ pub mod noise {
             p: &HandshakeParams,
             prologue: &[u8],
         ) -> Result<SecureChannel> {
-            run(link, me, p, prologue, false, Flavor::AesGcm).await
+            run(link, me, p, prologue, false, Flavor::AesGcm, None, None).await
+        }
+        async fn respond_with(
+            &self,
+            link: Link,
+            me: &Identity,
+            p: &HandshakeParams,
+            prologue: &[u8],
+            confirm: Option<&(dyn Fn(PeerId) -> Result<()> + Send + Sync)>,
+        ) -> Result<SecureChannel> {
+            run(link, me, p, prologue, false, Flavor::AesGcm, None, confirm).await
         }
     }
 
@@ -397,7 +498,17 @@ pub mod noise {
             p: &HandshakeParams,
             prologue: &[u8],
         ) -> Result<SecureChannel> {
-            run(link, me, p, prologue, true, Flavor::Older).await
+            run(link, me, p, prologue, true, Flavor::Older, None, None).await
+        }
+        async fn initiate_gated(
+            &self,
+            link: Link,
+            me: &Identity,
+            p: &HandshakeParams,
+            prologue: &[u8],
+            gate: Option<Arc<dyn HandshakeGate>>,
+        ) -> Result<SecureChannel> {
+            run(link, me, p, prologue, true, Flavor::Older, gate, None).await
         }
         async fn respond(
             &self,
@@ -515,6 +626,7 @@ pub mod noise {
         Ok(peer)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         mut link: Link,
         me: &Identity,
@@ -522,6 +634,8 @@ pub mod noise {
         prologue: &[u8],
         initiator: bool,
         flavor: Flavor,
+        gate: Option<Arc<dyn HandshakeGate>>,
+        confirm: Option<&(dyn Fn(PeerId) -> Result<()> + Send + Sync)>,
     ) -> Result<SecureChannel> {
         let psk = match &p.pake {
             Some(code) => Some(pake(&mut link.io, code, initiator).await?),
@@ -554,6 +668,7 @@ pub mod noise {
         };
         let mut buf = vec![0u8; MAX_NOISE];
         let remote: PeerId;
+        let mut done: Option<tokio::sync::OwnedMutexGuard<bool>> = None;
         if initiator {
             // -> e, and that we know who we're calling
             let n = hs.write_message(&[], &mut buf).map_err(hs_err)?;
@@ -573,6 +688,9 @@ pub mod noise {
                 .ok_or_else(|| Error::Handshake("no remote static".into()))?
                 .to_vec();
             remote = verify_identity(&pl[..k], &rs, &transcript)?;
+            if let Some(g) = gate {
+                done = Some(g.before_finish(remote).await?);
+            }
             // -> s, se + initiator identity
             let transcript = hs.get_handshake_hash().to_vec();
             let payload = identity_payload(me, &kp.public, &transcript);
@@ -613,17 +731,30 @@ pub mod noise {
         if initiator {
             // The responder hangs up instead of confirming when the code
             // was wrong.
-            let rec = read_rec(&mut link.io)
-                .await
-                .map_err(|e| wrong_code(with_code, e))?;
-            let mut out = vec![0u8; MAX_NOISE];
-            let n = ts
-                .read_message(0, &rec, &mut out)
-                .map_err(|_| Error::Auth("key confirmation failed (wrong code or MITM)".into()))?;
-            if &out[..n] != CONFIRM {
-                return Err(Error::Auth("bad key confirmation".into()));
+            let res = async {
+                let rec = read_rec(&mut link.io)
+                    .await
+                    .map_err(|e| wrong_code(with_code, e))?;
+                let mut out = vec![0u8; MAX_NOISE];
+                let n = ts.read_message(0, &rec, &mut out).map_err(|_| {
+                    Error::Auth("key confirmation failed (wrong code or MITM)".into())
+                })?;
+                if &out[..n] != CONFIRM {
+                    return Err(Error::Auth("bad key confirmation".into()));
+                }
+                Ok(())
             }
+            .await;
+            if let Some(done) = done.as_deref_mut() {
+                if res.is_ok() || matches!(res, Err(Error::Auth(_))) {
+                    *done = true;
+                }
+            }
+            res?;
         } else {
+            if let Some(confirm) = confirm {
+                confirm(remote)?;
+            }
             let n = ts.write_message(0, CONFIRM, &mut buf).map_err(hs_err)?;
             write_rec(&mut link.io, &buf[..n]).await?;
         }
