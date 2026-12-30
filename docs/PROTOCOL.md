@@ -32,8 +32,7 @@ otherwise. So it's AES only if both are quick at it.
 preamble bytes followed by the reply bytes exactly as sent, as the Noise
 prologue. A man in the middle who removes a suite from the offer, changes
 the reply or clears the flag then makes the handshake fail instead of
-silently downgrading it (the attack the ProVerif model in
-`formal/proverif/handshake_noise_xx.pv` found). Initiators always set it.
+silently downgrading it. Initiators always set it.
 
 Devices with version 0.2 have other suites. Who calls offers one of these last, so
 that both hear of it ([other versions](#other-versions)). Who's called by such a

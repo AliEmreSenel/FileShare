@@ -255,12 +255,8 @@ it began, each for one purpose, one connection or one login (`id.rs`). There's n
 that to prove without the cryptography: it's a check that's made or isn't. So it's tested,
 with real connections and someone in between who changes, repeats, leaves out and makes up
 what's said (`fileshare-netsim`, `malicious.rs`; `crypto.rs`; `fileshare-rendezvous`,
-`proto.rs`; for groups `fileshare-core`, `tests/shares/liars.rs`).
-
-## Pairing with a code: ProVerif
-
-`proverif/` has the older models, among them the only one of the handshake with
-a pairing code. The checks don't run them.
+`proto.rs`; for groups `fileshare-core`, `tests/shares/liars.rs`). Pairing with a code is
+tested with wrong codes and with someone in between, in the first two.
 
 ## What isn't proven
 
