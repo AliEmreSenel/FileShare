@@ -421,13 +421,12 @@ async fn metered_sender_stops_sending_and_a_user_pause_survives_the_release() {
         they_wait(t, Reason::Metered)
     })
     .await;
-    let at = b.node.transfer(&id).unwrap().bytes_done;
-    tokio::time::sleep(Duration::from_millis(800)).await;
-    // Chunks already on the wire may land; nothing new is sent.
-    assert!(
-        b.node.transfer(&id).unwrap().bytes_done <= at + 16 * 4096,
-        "sender kept sending while metered"
-    );
+    let sent = || a.node.transfer_map(&id).unwrap().raw_bytes;
+    let at = sent();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // What was being read just then may still go: at most what may be sent in a second.
+    let more = sent() - at;
+    assert!(more <= 100_000, "{more} more were sent while metered");
 
     // The user pauses too: leaving the metered network must not resume it.
     a.node.pause(id).unwrap();
